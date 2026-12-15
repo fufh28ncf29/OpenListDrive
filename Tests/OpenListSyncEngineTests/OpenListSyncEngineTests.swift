@@ -109,7 +109,8 @@ struct OpenListSyncEngineTests {
             siteID: siteID,
             name: "Live Sync Test",
             localFolderPath: localSyncDir.path,
-            remoteFolderPath: "/syncdrive"
+            remoteFolderPath: "/syncdrive",
+            enabled: false
         )
         try await engine.addFolderSyncTask(task)
 
@@ -131,7 +132,8 @@ struct OpenListSyncEngineTests {
         let conflicts = try await db.fetchConflicts(includeResolved: true)
         #expect(conflicts.count == 1)
         #expect(try String(contentsOf: localSyncDir.appendingPathComponent("notes.txt")) == "remote-v2-other-device-edit")
-        #expect(try String(contentsOfFile: conflicts[0].conflictCopyPath) == "local-v2-important-user-edit")
+        let firstConflict = try #require(conflicts.first)
+        #expect(try String(contentsOfFile: firstConflict.conflictCopyPath) == "local-v2-important-user-edit")
 
         // Cycle 3: Mass-delete guard -> deleting 5 files remotely MUST halt local deletion until approved!
         for i in 1...5 {
@@ -197,7 +199,8 @@ struct OpenListSyncEngineTests {
             name: "中文目录同步",
             localFolderPath: localSyncDir.path,
             remoteFolderPath: "/syncdrive/自动创建的目录/子目录",
-            direction: .bidirectional
+            direction: .bidirectional,
+            enabled: false
         )
         try await engine.addFolderSyncTask(task)
 
