@@ -620,7 +620,7 @@ public final class AppCoordinator {
         let cacheKey = directoryCacheKey(siteID: site.id, path: normPath)
         let ttl = max(15.0, settings.localIndexTTLSeconds)
         var renderedFromCache = false
-        var needsRemoteRefresh = refresh
+        var needsRemoteRefresh = true
 
         // 1. Sub-millisecond RAM cache hit
         if !refresh, let mem = memoryDirectoryCache[cacheKey] {
@@ -640,7 +640,7 @@ public final class AppCoordinator {
             needsRemoteRefresh = Date().timeIntervalSince(disk.indexedAt) >= ttl
         }
 
-        if !needsRemoteRefresh {
+        if renderedFromCache && !needsRemoteRefresh {
             isLoadingDirectory = false
             isRefreshingDirectoryInBackground = false
             return
