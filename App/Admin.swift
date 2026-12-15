@@ -46,6 +46,27 @@ func sensitive(_ key:String)->Bool {
     @Published var draft:AdminDraft?
     @Published var folder = "/"
     @Published var files = [Entry]()
+    @Published var mounts = [DriveMount]()
+    @Published var fileFilter = ""
+    @Published var searching = false
+    @Published var grid = UserDefaults.standard.bool(forKey:"gridMode") {
+        didSet { UserDefaults.standard.set(grid,forKey:"gridMode") }
+    }
+    @Published var createPrompt = false
+    @Published var newName = ""
+    @Published var hoveredPath:String?
+    @Published var transfers = [TransferEvent]()
+    @Published var backStack = [String]()
+    @Published var forwardStack = [String]()
+    @Published var fileSort:FileSort = .name
+    @Published var reverseSort = false
+    @Published var loaded = false
+    func setMounts(_ records:[Record]) {
+        mounts = records.compactMap { DriveMount($0) }.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+    }
+    func refreshMounts() async {
+        if let list = try? await load(.storage), signedIn { setMounts(list) }
+    }
     @Published var pending:Record?
     init(origin:String) {
         self.origin = origin
@@ -59,6 +80,8 @@ func sensitive(_ key:String)->Bool {
     func close() { session.invalidateAndCancel(); clear() }
     func clear() {
         token = ""; password = ""; otp = ""; signedIn = false; rows = []; drivers = [:]
+        mounts = []; transfers = []; fileFilter = ""; searching = false; loaded = false
+        backStack = []; forwardStack = []; hoveredPath = nil; createPrompt = false
         files = []; folder = "/"; draft = nil; pending = nil; search = ""; notice = ""
     }
     func accept(_ value:String) { token = value; signedIn = !value.isEmpty }
@@ -119,6 +142,7 @@ func sensitive(_ key:String)->Bool {
     func reload() async throws {
         let kind = tab
         let data = try await load(kind)
+        if kind == .storage { setMounts(data) }
         if tab == kind { rows = data }
     }
     func edit(_ item:Record = [:]) async throws {
@@ -153,6 +177,7 @@ func sensitive(_ key:String)->Bool {
         if kind == .setting && actual.str("value") != value.str("value") { throw Failure.inconsistent }
         if kind == .storage && actual.str("driver") != value.str("driver") { throw Failure.inconsistent }
         if kind == .user && actual.num("permission") != value.num("permission") { throw Failure.inconsistent }
+        if kind == .storage { setMounts(list) }
         rows = list; draft = nil; search = ""; notice = "已保存并重新读取配置"
     }
     func change(_ item:Record, action:String) async throws {
@@ -168,9 +193,13 @@ func sensitive(_ key:String)->Bool {
         guard signedIn, let url = URL(string:origin) else { throw Failure.invalid }
         return API(Site(endpoint:url,token:token,root:folder,writable:writable))
     }
-    func browse(_ path:String) async throws {
-        let data = try await filesAPI().list(path)
-        files = data; folder = path
+    func browse(_ path:String, history:Bool = true, fresh:Bool = false) async throws {
+        let data = try await filesAPI(fresh).list(path)
+        if path != folder {
+            if history { backStack.append(folder); forwardStack.removeAll() }
+            fileFilter = ""; hoveredPath = nil
+        }
+        files = data; folder = path; loaded = true
     }
     func download(_ entry:Entry,to url:URL) async throws {
         let api = try filesAPI()
@@ -344,25 +373,24 @@ struct WorkspacePane:View {
     }
     var body:some View {
         VStack(spacing:0) {
-            if admin.signedIn {
+            if admin.signedIn && page == 5 {
+                DriveFiles(admin:admin)
+            } else if admin.signedIn && page == 6 {
+                TransfersView(admin:admin)
+            } else if admin.signedIn {
                 HStack(spacing:12) {
-                    if page == 4 {
                         Picker("管理",selection:Binding(get:{admin.tab},set:{ newTab in
                             admin.tab = newTab; admin.rows = []; admin.search = ""; refresh()
                         })) {
                             ForEach(AdminTab.allCases,id:\.self) { Text($0.rawValue).tag($0) }
                         }.labelsHidden().pickerStyle(.segmented).frame(maxWidth:380)
-                    } else {
-                        Button { admin.run { try await admin.browse((admin.folder as NSString).deletingLastPathComponent) } } label:{ Image(systemName:"arrow.up") }.disabled(admin.folder == "/")
-                        Text(admin.folder).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
-                    }
                     Spacer()
                     if admin.busy { ProgressView().controlSize(.small) }
                     Button { refresh() } label: { Image(systemName:"arrow.clockwise") }.keyboardShortcut("r").help("刷新")
                     Button("退出登录") { admin.run { _ = try? await admin.call("auth/logout"); admin.clear() } }
                 }.padding(16)
                 Divider()
-                if page == 4 { management } else { fileList }
+                management
             } else {
                 Spacer()
                 VStack(spacing:14) {
@@ -374,7 +402,7 @@ struct WorkspacePane:View {
                     TextField("两步验证码（如已启用）",text:$admin.otp)
                     Button("登录") { admin.run {
                         try await admin.login()
-                        if page == 4 { try await admin.reload() } else { try await admin.browse("/") }
+                        if page == 4 { try await admin.reload() } else if page == 5 { try await admin.browse("/") }
                     } }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
                         .disabled(admin.password.isEmpty || admin.name.isEmpty)
                     Text("忘记密码可在停机后前往「配置与备份」重置。").font(.callout).foregroundStyle(.secondary)
@@ -385,7 +413,7 @@ struct WorkspacePane:View {
                 Text(admin.problem.isEmpty ? admin.notice : admin.problem).foregroundStyle(admin.problem.isEmpty ? Color.secondary : .red).padding(12).textSelection(.enabled)
             }
         }.disabled(admin.busy)
-        .task(id:page) { if admin.signedIn { refresh() } }
+        .task(id:page) { if admin.signedIn && (page == 4 || (page == 5 && !admin.loaded)) { refresh() } }
         .sheet(item:$admin.draft) { item in AdminEditor(admin:admin,form:item) }
         .confirmationDialog("确认移除「"+(admin.pending?.str(admin.tab.key) ?? "")+"」？",isPresented:Binding(get:{admin.pending != nil},set:{ if !$0 {admin.pending = nil} }),titleVisibility:.visible,presenting:admin.pending) { item in
             Button("移除配置",role:.destructive) { admin.run { try await admin.change(item,action:"delete") } }
@@ -452,41 +480,5 @@ struct WorkspacePane:View {
                 }
             }
         }.buttonStyle(.bordered).padding(.vertical,6)
-    }
-    var fileList:some View {
-        VStack {
-            if admin.files.isEmpty { ContentUnavailableView("此目录暂无文件",systemImage:"folder") }
-            else {
-                List(admin.files,id:\.name) { entry in
-                    HStack {
-                        Image(systemName:entry.is_dir ? "folder.fill":"doc").foregroundStyle(.blue)
-                        Text(entry.name)
-                        Spacer()
-                        if !entry.is_dir { Text(ByteCountFormatter.string(fromByteCount:entry.size,countStyle:.file)).foregroundStyle(.secondary) }
-                        Button(entry.is_dir ? "打开" : "下载…") {
-                            if entry.is_dir { admin.run { try await admin.browse(child(admin.folder,entry.name)) } }
-                            else {
-                                let panel = NSSavePanel(); panel.nameFieldStringValue = entry.name
-                                if panel.runModal() == .OK,let url = panel.url { admin.run { try await admin.download(entry,to:url) } }
-                            }
-                        }
-                    }.padding(.vertical,5)
-                }
-            }
-            HStack {
-                Text("\(admin.files.count) 项").foregroundStyle(.secondary)
-                Spacer()
-                Button("上传新文件…") {
-                    let panel = NSOpenPanel()
-                    if panel.runModal() == .OK,let file = panel.url {
-                        admin.run {
-                            _ = try await admin.filesAPI(true).put(file,name:file.lastPathComponent,replacing:nil)
-                            try await admin.browse(admin.folder)
-                            admin.notice = "已上传并回读校验"
-                        }
-                    }
-                }.disabled(admin.folder == "/")
-            }.padding(12)
-        }
     }
 }

@@ -15,6 +15,9 @@ enum ServiceError: String, LocalizedError {
     let binary: URL
     @Published var port: String
     @Published var page:Int? = 0
+    @Published var dark = (UserDefaults.standard.object(forKey:"driveDark") as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(dark,forKey:"driveDark") }
+    }
     @Published var reset = false
     @Published var reveal = false
     @Published var busy = false
@@ -256,6 +259,18 @@ enum ServiceError: String, LocalizedError {
         try await admin.browse("/test")
         guard server.page == 5,admin.files.first?.name == "样本.txt" else { throw Failure.inconsistent }
         print("PASS native file listing")
+        guard admin.mounts.contains(where:{$0.path == "/test"}) else { throw Failure.inconsistent }
+        try await admin.createFolder("二级目录")
+        guard let sub = admin.files.first(where:{$0.name == "二级目录"}) else { throw Failure.inconsistent }
+        try await admin.enter(sub)
+        guard admin.folder == "/test/二级目录",admin.crumbs.last?.path == admin.folder else { throw Failure.inconsistent }
+        try await admin.goHistory(back:true)
+        admin.fileFilter = "样本"
+        guard admin.folder == "/test",admin.shown.count == 1,admin.shown.first?.name == "样本.txt" else { throw Failure.inconsistent }
+        try await admin.goHistory(back:false)
+        guard admin.folder == "/test/二级目录",admin.fileFilter.isEmpty else { throw Failure.inconsistent }
+        try await admin.browse("/test")
+        print("PASS mounted sidebar, mkdir, enter, breadcrumbs, search and history")
         server.showSection(4)
         guard let row = admin.rows.first else { throw Failure.inconsistent }
         try await admin.edit(row)
@@ -336,7 +351,7 @@ enum ServiceError: String, LocalizedError {
     @StateObject var server = LocalServer()
     @Environment(\.openWindow) var openWindow
     var body: some Scene {
-        Window("OpenList Drive · 0.2.0",id:"main") {
+        Window("OpenList Drive · 0.3.0",id:"main") {
             Console(server:server)
                 .onAppear { lifecycle.service = server }
         }.defaultSize(width:1180,height:760)
@@ -381,23 +396,10 @@ struct Console: View {
     @ObservedObject var server:LocalServer
     var body:some View {
         NavigationSplitView {
-            List(selection:$server.page) {
-                Section("这台 Mac") {
-                    Label("本地服务",systemImage:"server.rack").tag(0)
-                    Label("管理后台",systemImage:"switch.2").tag(4)
-                    Label("我的文件",systemImage:"folder").tag(5)
-                    Label("配置与备份",systemImage:"slider.horizontal.3").tag(1)
-                    Label("运行记录",systemImage:"clock.arrow.circlepath").tag(2)
-                }
-                Section("其他服务器") { Label("远程连接",systemImage:"network").tag(3) }
-            }.listStyle(.sidebar)
-            .safeAreaInset(edge:.bottom) {
-                HStack { Circle().fill(server.online ? Color.green : .secondary).frame(width:8,height:8)
-                    Text("0.2.0  ·  " + server.state).font(.callout); Spacer()
-                }.padding()
-            }.navigationSplitViewColumnWidth(min:165,ideal:184)
+            DriveSidebar(server:server)
+                .navigationSplitViewColumnWidth(min:198,ideal:226,max:300)
         } detail: {
-            if let page = server.page, page == 4 || page == 5 {
+            if let page = server.page, page == 4 || page == 5 || page == 6 {
                 Group {
                     if server.online, let portal = server.portal {
                         WorkspacePane(admin:portal,page:page)
@@ -413,7 +415,7 @@ struct Console: View {
                             Button("返回本地服务") { server.page = 0 }
                         }
                     }
-                }.navigationTitle(page == 4 ? "管理后台" : "我的文件")
+                }.navigationTitle(page == 4 ? "管理后台" : "OpenList Drive")
             } else if server.page == 3 { Connection().navigationTitle("远程连接") }
             else {
                 ScrollView {
@@ -429,6 +431,7 @@ struct Console: View {
                 }.navigationTitle(server.page == 1 ? "配置与备份" : server.page == 2 ? "运行记录" : "本地服务")
             }
         }.frame(minWidth:940,minHeight:590)
+        .preferredColorScheme(server.dark ? .dark : .light)
         .task { await server.monitor() }
         .confirmationDialog("重置管理员密码？旧密码将失效。",isPresented:$server.reset,titleVisibility:.visible) {
             Button("重置密码",role:.destructive) { Task { await server.start(resetOnly:true) } }
@@ -441,7 +444,7 @@ struct Console: View {
                     .frame(width:62,height:62).background(.blue.gradient,in:RoundedRectangle(cornerRadius:15))
                 VStack(alignment:.leading,spacing:5) {
                     Text("OpenList").font(.title.bold())
-                    Text("原生版 0.2.0   ·   OpenList 4.2.10").foregroundStyle(.secondary)
+                    Text("原生版 0.3.0   ·   OpenList 4.2.10").foregroundStyle(.secondary)
                 }
                 Spacer()
                 if server.busy { ProgressView().controlSize(.small) }
@@ -493,6 +496,7 @@ struct Console: View {
     }
     var settings:some View {
         VStack(alignment:.leading,spacing:16) {
+            Toggle("深色外观",isOn:$server.dark)
             Text("服务配置").font(.title2.bold())
             LabeledContent("本机 HTTP 端口") { TextField("5244",text:$server.port).frame(width:100) }
                 .disabled(server.process != nil || server.busy)
