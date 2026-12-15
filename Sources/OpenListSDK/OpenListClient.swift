@@ -174,7 +174,8 @@ public actor OpenListClient {
             method: "POST",
             path: "/api/fs/list",
             bodyObject: body,
-            requiresAuth: true
+            requiresAuth: true,
+            timeoutInterval: 180
         )
         let provider = data.provider ?? ""
         let canWrite = data.write ?? false
@@ -195,8 +196,28 @@ public actor OpenListClient {
     public func listAllEntries(
         path: String,
         password: String = "",
-        perPage: Int = 200,
+        perPage: Int = 250,
         refresh: Bool = false
+    ) async throws -> DirectoryListing {
+        try await listAllEntriesProgressive(
+            path: path,
+            password: password,
+            perPage: perPage,
+            refresh: refresh,
+            onBatch: nil
+        )
+    }
+
+    /// Progressive paginated listing optimized for huge cloud folders (thousands of items):
+    /// - Uses extended 180s request timeout for OpenList upstream cloud-drive pagination
+    /// - Retries a transient timeout on any page once before failing
+    /// - Emits partial batches immediately via `onBatch` so the UI displays Page 1 right away!
+    public func listAllEntriesProgressive(
+        path: String,
+        password: String = "",
+        perPage: Int = 250,
+        refresh: Bool = false,
+        onBatch: (@Sendable (DirectoryListing, Int) -> Void)? = nil
     ) async throws -> DirectoryListing {
         var page = 1
         var allItems: [RemoteFileItem] = []
@@ -207,19 +228,46 @@ public actor OpenListClient {
 
         while true {
             try Task.checkCancellation()
-            let batch = try await listDirectory(
-                path: path,
-                password: password,
-                page: page,
-                perPage: perPage,
-                refresh: page == 1 ? refresh : false
-            )
+            let batch: DirectoryListing
+            do {
+                batch = try await listDirectory(
+                    path: path,
+                    password: password,
+                    page: page,
+                    perPage: perPage,
+                    refresh: page == 1 ? refresh : false
+                )
+            } catch OpenListError.networkError {
+                // Retry once on transient timeout/reset for huge upstream cloud directories
+                try Task.checkCancellation()
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                try Task.checkCancellation()
+                batch = try await listDirectory(
+                    path: path,
+                    password: password,
+                    page: page,
+                    perPage: perPage,
+                    refresh: false
+                )
+            }
+
             provider = batch.provider
             canWrite = batch.canWrite
-            readme = batch.readme
-            total = batch.total
+            if page == 1 { readme = batch.readme }
+            total = max(batch.total, allItems.count + batch.items.count)
             allItems.append(contentsOf: batch.items)
-            if batch.items.isEmpty || allItems.count >= total || batch.items.count < perPage {
+
+            let partial = DirectoryListing(
+                path: path,
+                items: allItems,
+                total: total,
+                provider: provider,
+                canWrite: canWrite,
+                readme: readme
+            )
+            onBatch?(partial, page)
+
+            if batch.items.isEmpty || allItems.count >= batch.total || batch.items.count < perPage {
                 break
             }
             page += 1
@@ -676,13 +724,15 @@ public actor OpenListClient {
         method: String,
         path: String,
         bodyObject: [String: Any]?,
-        requiresAuth: Bool
+        requiresAuth: Bool,
+        timeoutInterval: TimeInterval? = nil
     ) async throws -> T {
         let result: T? = try await requestOptionalJSON(
             method: method,
             path: path,
             bodyObject: bodyObject,
-            requiresAuth: requiresAuth
+            requiresAuth: requiresAuth,
+            timeoutInterval: timeoutInterval
         )
         guard let value = result else {
             throw OpenListError.decodingError("接口 \(path) 返回了空的 data 字段")
@@ -694,13 +744,17 @@ public actor OpenListClient {
         method: String,
         path: String,
         bodyObject: [String: Any]?,
-        requiresAuth: Bool
+        requiresAuth: Bool,
+        timeoutInterval: TimeInterval? = nil
     ) async throws -> T? {
         guard let url = URL(string: path, relativeTo: baseURL) else {
             throw OpenListError.invalidURL(baseURL.absoluteString + path)
         }
         var request = URLRequest(url: url)
         request.httpMethod = method
+        if let timeoutInterval {
+            request.timeoutInterval = timeoutInterval
+        }
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if requiresAuth, let token = authToken, !token.isEmpty {
             request.setValue(token, forHTTPHeaderField: "Authorization")

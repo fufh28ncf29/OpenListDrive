@@ -24,7 +24,6 @@ struct FileBrowserView: View {
     @ViewState private var sortDescending: Bool = false
     @ViewState private var showInspector: Bool = true
     @ViewState private var revealHiddenSidecars: Bool = false
-    @ViewState private var hoveredPath: String?
     @ViewState private var showNewFolderAlert = false
     @ViewState private var newFolderName = ""
     @ViewState private var renameTarget: RemoteFileItem?
@@ -33,7 +32,7 @@ struct FileBrowserView: View {
     @ViewState private var showMoveAlert = false
     @ViewState private var moveDestinationPath = "/"
     @ViewState private var migrateTarget: RemoteFileItem?
-    @ViewState private var previewTarget: RemoteFileItem?
+    @ViewState private var previewSession: MediaGallerySession?
     @ViewState private var isDropTargeted = false
 
     private var mediaSidecarAnalysis: MediaSidecarAnalysis {
@@ -94,7 +93,7 @@ struct FileBrowserView: View {
                             VStack(spacing: 12) {
                                 ProgressView()
                                     .controlSize(.large)
-                                Text("正在读取云端目录…")
+                                Text(coordinator.directoryLoadProgressText ?? "正在读取云端目录…")
                                     .font(.callout)
                                     .foregroundStyle(.secondary)
                             }
@@ -158,7 +157,7 @@ struct FileBrowserView: View {
                     coordinator: coordinator,
                     mediaSidecarAnalysis: mediaSidecarAnalysis
                 ) { item in
-                    previewTarget = item
+                    openMediaGallery(startingAt: item)
                 }
                 .frame(minWidth: 256, idealWidth: 286, maxWidth: 340)
             }
@@ -306,8 +305,12 @@ struct FileBrowserView: View {
         .sheet(item: $migrateTarget) { item in
             CrossDriveMigrateSheet(coordinator: coordinator, item: item)
         }
-        .sheet(item: $previewTarget) { item in
-            OnlineMediaPreviewSheet(coordinator: coordinator, item: item)
+        .sheet(item: $previewSession) { session in
+            OnlineMediaPreviewSheet(
+                coordinator: coordinator,
+                items: session.items,
+                initialItem: session.initialItem
+            )
         }
     }
 
@@ -359,7 +362,18 @@ struct FileBrowserView: View {
                     }
             }
 
-            if coordinator.isRefreshingDirectoryInBackground {
+            if let progress = coordinator.directoryLoadProgressText, !sortedItems.isEmpty {
+                HStack(spacing: 5) {
+                    ProgressView().controlSize(.mini)
+                    Text(progress)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(Color.accentColor.opacity(0.10), in: Capsule())
+            } else if coordinator.isRefreshingDirectoryInBackground {
                 ProgressView()
                     .controlSize(.mini)
                     .help("正在后台刷新目录最新变更")
@@ -584,90 +598,29 @@ struct FileBrowserView: View {
                 spacing: 18
             ) {
                 ForEach(sortedItems) { item in
-                    let isSelected = coordinator.selectedItemPaths.contains(item.path)
-                    let isHovered = hoveredPath == item.path
-                    let pairedPoster = analysis.poster(forVideoPath: item.path)
-
-                    VStack(spacing: 9) {
-                        ZStack(alignment: .topTrailing) {
-                            MediaThumbnailView(
-                                item: item,
-                                overridePoster: pairedPoster,
-                                client: activeClient,
-                                database: coordinator.database,
-                                siteID: siteID,
-                                allowVideoFrameFallback: allowVideoFrames,
-                                large: true
-                            )
-                            .scaleEffect(isHovered ? 1.035 : 1.0)
-                            .animation(.spring(response: 0.24, dampingFraction: 0.78), value: isHovered)
-
-                            if coordinator.favorites.contains(item.path) {
-                                Image(systemName: "star.fill")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.yellow)
-                                    .padding(5)
-                                    .background(.ultraThinMaterial, in: Circle())
-                                    .shadow(color: .black.opacity(0.12), radius: 3, x: 0, y: 1)
-                                    .offset(x: -4, y: 4)
-                            }
-                        }
-
-                        VStack(spacing: 3) {
-                            Text(item.name)
-                                .font(.callout.weight(isSelected ? .semibold : .medium))
-                                .foregroundStyle(isSelected ? .white : .primary)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.center)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 2.5)
-                                .background(
-                                    isSelected ? Color.accentColor : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                )
-
-                            Text(item.isDir ? "文件夹" : Formatters.byteCount(item.size))
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 12)
-                    .frame(maxWidth: .infinity)
-                    .background(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(
-                                isSelected
-                                    ? Color.accentColor.opacity(0.11)
-                                    : (isHovered ? Color.primary.opacity(0.045) : Color.clear)
-                            )
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(
-                                isSelected
-                                    ? Color.accentColor.opacity(0.38)
-                                    : (isHovered ? Color.primary.opacity(0.10) : Color.clear),
-                                lineWidth: 1
-                            )
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .onHover { hovering in
-                        hoveredPath = hovering ? item.path : (hoveredPath == item.path ? nil : hoveredPath)
-                    }
-                    .onTapGesture(count: 2) { openItem(item) }
-                    .onTapGesture {
-                        if NSEvent.modifierFlags.contains(.command) {
-                            if coordinator.selectedItemPaths.contains(item.path) {
-                                coordinator.selectedItemPaths.remove(item.path)
+                    FileGridItemCard(
+                        item: item,
+                        overridePoster: analysis.poster(forVideoPath: item.path),
+                        isSelected: coordinator.selectedItemPaths.contains(item.path),
+                        isFavorite: coordinator.favorites.contains(item.path),
+                        client: activeClient,
+                        database: coordinator.database,
+                        siteID: siteID,
+                        allowVideoFrameFallback: allowVideoFrames,
+                        onSelect: {
+                            if NSEvent.modifierFlags.contains(.command) {
+                                if coordinator.selectedItemPaths.contains(item.path) {
+                                    coordinator.selectedItemPaths.remove(item.path)
+                                } else {
+                                    coordinator.selectedItemPaths.insert(item.path)
+                                }
                             } else {
-                                coordinator.selectedItemPaths.insert(item.path)
+                                coordinator.selectedItemPaths = [item.path]
                             }
-                        } else {
-                            coordinator.selectedItemPaths = [item.path]
-                        }
-                        coordinator.inspectedItem = item
-                    }
+                            coordinator.inspectedItem = item
+                        },
+                        onOpen: { openItem(item) }
+                    )
                     .contextMenu { itemContextMenu(item) }
                 }
             }
@@ -745,7 +698,7 @@ struct FileBrowserView: View {
             Button("递归下载到默认下载目录") { Task { await coordinator.downloadItemToDefaultFolder(item) } }
         } else {
             if MediaKind.classify(item).supportsInlineStreamPreview {
-                Button("在线预览 / 播放") { previewTarget = item }
+                Button("在线预览 / 播放") { openMediaGallery(startingAt: item) }
             }
             Button("系统快速查看 (空格 Quick Look)") { Task { await coordinator.quickLookItem(item) } }
             Button("下载到默认目录") { Task { await coordinator.downloadItemToDefaultFolder(item) } }
@@ -782,10 +735,25 @@ struct FileBrowserView: View {
         if item.isDir {
             Task { await coordinator.loadDirectory(path: item.path, recordHistory: true, refresh: false) }
         } else if MediaKind.classify(item).supportsInlineStreamPreview && coordinator.selectedSite?.isWebDAV != true {
-            previewTarget = item
+            openMediaGallery(startingAt: item)
         } else {
             Task { await coordinator.quickLookItem(item) }
         }
+    }
+
+    private func openMediaGallery(startingAt item: RemoteFileItem) {
+        let targetKind = MediaKind.classify(item)
+        let siblings: [RemoteFileItem]
+        if targetKind == .photo {
+            siblings = sortedItems.filter { MediaKind.classify($0) == .photo }
+        } else {
+            siblings = sortedItems.filter {
+                let k = MediaKind.classify($0)
+                return k == .video || k == .audio
+            }
+        }
+        let gallery = siblings.contains(where: { $0.path == item.path }) ? siblings : [item]
+        previewSession = MediaGallerySession(items: gallery, initialItem: item)
     }
 
     private func pickAndUpload(directories: Bool) {
@@ -1144,5 +1112,92 @@ struct FavoritesAndRecentsView: View {
             .padding(20)
         }
         .navigationTitle(mode == .favorites ? "收藏夹" : "最近使用")
+    }
+}
+
+/// Isolated grid cell with local hover state so moving the pointer across huge folders (thousands of items)
+/// NEVER triggers parent `FileBrowserView` re-sorting or sidecar re-analysis.
+private struct FileGridItemCard: View {
+    let item: RemoteFileItem
+    let overridePoster: RemoteFileItem?
+    let isSelected: Bool
+    let isFavorite: Bool
+    let client: OpenListClient?
+    let database: MetadataDatabase?
+    let siteID: UUID?
+    let allowVideoFrameFallback: Bool
+    let onSelect: () -> Void
+    let onOpen: () -> Void
+
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        VStack(spacing: 9) {
+            ZStack(alignment: .topTrailing) {
+                MediaThumbnailView(
+                    item: item,
+                    overridePoster: overridePoster,
+                    client: client,
+                    database: database,
+                    siteID: siteID,
+                    allowVideoFrameFallback: allowVideoFrameFallback,
+                    large: true
+                )
+                .scaleEffect(isHovered ? 1.035 : 1.0)
+                .animation(.spring(response: 0.22, dampingFraction: 0.80), value: isHovered)
+
+                if isFavorite {
+                    Image(systemName: "star.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.yellow)
+                        .padding(5)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .shadow(color: .black.opacity(0.12), radius: 3, x: 0, y: 1)
+                        .offset(x: -4, y: 4)
+                }
+            }
+
+            VStack(spacing: 3) {
+                Text(item.name)
+                    .font(.callout.weight(isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? .white : .primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        isSelected ? Color.accentColor : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+
+                Text(item.isDir ? "文件夹" : Formatters.byteCount(item.size))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(
+                    isSelected
+                        ? Color.accentColor.opacity(0.11)
+                        : (isHovered ? Color.primary.opacity(0.045) : Color.clear)
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(
+                    isSelected
+                        ? Color.accentColor.opacity(0.38)
+                        : (isHovered ? Color.primary.opacity(0.10) : Color.clear),
+                    lineWidth: 1
+                )
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .onHover { isHovered = $0 }
+        .onTapGesture(count: 2) { onOpen() }
+        .onTapGesture { onSelect() }
     }
 }

@@ -61,6 +61,7 @@ public final class AppCoordinator {
     public var recentItems: [(path: String, name: String, isDir: Bool, accessedAt: Date)] = []
     public var isLoadingDirectory: Bool = false
     public var isRefreshingDirectoryInBackground: Bool = false
+    public var directoryLoadProgressText: String? = nil
     public var searchQuery: String = ""
     public var searchScopeGlobal: Bool = false
     public var isSearching: Bool = false
@@ -643,16 +644,19 @@ public final class AppCoordinator {
         if renderedFromCache && !needsRemoteRefresh {
             isLoadingDirectory = false
             isRefreshingDirectoryInBackground = false
+            directoryLoadProgressText = nil
             return
         }
 
         if renderedFromCache {
             isLoadingDirectory = false
             isRefreshingDirectoryInBackground = true
+            directoryLoadProgressText = nil
         } else {
             directoryItems = []
             isLoadingDirectory = true
             isRefreshingDirectoryInBackground = false
+            directoryLoadProgressText = "正在读取云端目录（大型云盘首次读取可能需稍候）…"
         }
 
         let targetSiteID = site.id
@@ -667,6 +671,7 @@ public final class AppCoordinator {
                     guard let self, self.selectedSiteID == targetSiteID, self.currentPath == normPath else { return }
                     self.isLoadingDirectory = false
                     self.isRefreshingDirectoryInBackground = false
+                    self.directoryLoadProgressText = nil
                 }
             }
             do {
@@ -674,7 +679,25 @@ public final class AppCoordinator {
                 if isWebDAV, let dav = davClient {
                     listing = try await dav.listDirectory(path: normPath)
                 } else if let client = openListClient {
-                    listing = try await client.listAllEntries(path: normPath, refresh: refresh)
+                    listing = try await client.listAllEntriesProgressive(
+                        path: normPath,
+                        perPage: 250,
+                        refresh: refresh
+                    ) { [weak self] partial, _ in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.selectedSiteID == targetSiteID, self.currentPath == normPath else { return }
+                            self.directoryItems = partial.items
+                            self.currentProvider = partial.provider
+                            self.currentDirectoryCanWrite = partial.canWrite
+                            self.isLoadingDirectory = false
+                            if partial.items.count < partial.total {
+                                self.isRefreshingDirectoryInBackground = true
+                                self.directoryLoadProgressText = "已加载 \(partial.items.count) / \(partial.total) 项…"
+                            } else {
+                                self.directoryLoadProgressText = nil
+                            }
+                        }
+                    }
                 } else {
                     return
                 }
@@ -691,6 +714,7 @@ public final class AppCoordinator {
                         self.directoryItems = listing.items
                         self.currentProvider = listing.provider
                         self.currentDirectoryCanWrite = listing.canWrite
+                        self.directoryLoadProgressText = nil
                     }
                 }
                 await self?.refreshLocalIndexStats(siteID: targetSiteID)
@@ -707,14 +731,16 @@ public final class AppCoordinator {
             } catch {
                 await MainActor.run {
                     guard let self, self.selectedSiteID == targetSiteID, self.currentPath == normPath else { return }
-                    if !renderedFromCache {
+                    if !renderedFromCache && self.directoryItems.isEmpty {
                         self.bannerError = "加载目录失败: \(error.localizedDescription)"
                     }
                 }
             }
         }
         directoryLoadTask = task
-        await task.value
+        if !renderedFromCache {
+            await task.value
+        }
     }
 
     /// Background polite BFS indexer that caches subfolder metadata into SQLite WAL

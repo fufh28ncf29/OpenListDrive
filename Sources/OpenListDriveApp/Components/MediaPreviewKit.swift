@@ -362,41 +362,78 @@ struct MediaThumbnailView: View {
     }
 }
 
-/// Built-in native online media player (AVPlayer for Video/Audio + Hi-DPI Image Viewer)
-/// paired with one-click native Quick Look (`QLPreviewPanel`) for PDF/Office/Code/Archives.
+/// Payload for opening the gallery-enabled media preview sheet with sibling navigation.
+struct MediaGallerySession: Identifiable {
+    let id = UUID()
+    let items: [RemoteFileItem]
+    let initialItem: RemoteFileItem
+}
+
+/// Built-in native online media gallery & player (Hi-DPI Image Gallery with Left/Right prev/next
+/// navigation & adjacent prefetching + AVPlayer for Video/Audio + one-click Quick Look).
 struct OnlineMediaPreviewSheet: View {
     @Bindable var coordinator: AppCoordinator
-    let item: RemoteFileItem
+    let items: [RemoteFileItem]
+    let initialItem: RemoteFileItem
     @Environment(\.dismiss) private var dismiss
 
+    @ViewState private var currentIndex: Int = 0
     @ViewState private var image: NSImage?
     @ViewState private var player: AVPlayer?
     @ViewState private var errorMessage: String?
     @ViewState private var isLoading = true
+    @ViewState private var prefetchedImages: [String: NSImage] = [:]
+
+    private var currentItem: RemoteFileItem {
+        guard items.indices.contains(currentIndex) else { return initialItem }
+        return items[currentIndex]
+    }
+
+    private var hasPrevious: Bool { currentIndex > 0 }
+    private var hasNext: Bool { currentIndex < items.count - 1 }
+
+    init(coordinator: AppCoordinator, items: [RemoteFileItem], initialItem: RemoteFileItem) {
+        self.coordinator = coordinator
+        let effectiveItems = items.isEmpty ? [initialItem] : items
+        self.items = effectiveItems
+        self.initialItem = initialItem
+        let startIdx = effectiveItems.firstIndex(where: { $0.path == initialItem.path }) ?? 0
+        self._currentIndex = ViewState(initialValue: startIdx)
+    }
 
     var body: some View {
-        let kind = MediaKind.classify(item)
+        let activeItem = currentItem
+        let kind = MediaKind.classify(activeItem)
         VStack(spacing: 0) {
+            // Top Bar
             HStack(spacing: 12) {
-                Image(nsImage: NativeFinderIconProvider.icon(for: item))
+                Image(nsImage: NativeFinderIconProvider.icon(for: activeItem))
                     .resizable()
                     .scaledToFit()
                     .frame(width: 28, height: 28)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(item.name)
+                    Text(activeItem.name)
                         .font(.headline)
                         .lineLimit(1)
-                    Text("\(kind.displayName) · \(Formatters.byteCount(item.size))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        if items.count > 1 {
+                            Text("\(currentIndex + 1) / \(items.count)")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(Color.accentColor)
+                            Text("·").foregroundStyle(.tertiary)
+                        }
+                        Text("\(kind.displayName) · \(Formatters.byteCount(activeItem.size))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
                 Button("使用 Quick Look 打开") {
                     dismiss()
-                    Task { await coordinator.quickLookItem(item) }
+                    Task { await coordinator.quickLookItem(activeItem) }
                 }
                 Button("下载到本地") {
-                    Task { await coordinator.downloadItemToDefaultFolder(item) }
+                    Task { await coordinator.downloadItemToDefaultFolder(activeItem) }
                 }
                 Button("关闭") { dismiss() }
                     .keyboardShortcut(.cancelAction)
@@ -405,13 +442,17 @@ struct OnlineMediaPreviewSheet: View {
 
             Divider()
 
+            // Main Gallery / Player Canvas with Floating Liquid Glass Prev/Next Controls
             ZStack {
+                Color.black.opacity(kind == .photo ? 0.92 : 0.96)
+
                 if let errorMessage {
                     ContentUnavailableView(
                         "无法在线预览",
                         systemImage: "exclamationmark.triangle",
                         description: Text(errorMessage)
                     )
+                    .environment(\.colorScheme, .dark)
                 } else if let player {
                     VideoPlayer(player: player)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -420,48 +461,168 @@ struct OnlineMediaPreviewSheet: View {
                         .resizable()
                         .scaledToFit()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color.black.opacity(0.92))
+                        .padding(.horizontal, items.count > 1 ? 64 : 16)
+                        .padding(.vertical, 16)
+                        .transition(.opacity)
                 } else if isLoading {
-                    ProgressView("正在加载在线媒体流…")
+                    VStack(spacing: 10) {
+                        ProgressView()
+                            .controlSize(.large)
+                        Text("正在加载 \(activeItem.name)…")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    .environment(\.colorScheme, .dark)
+                }
+
+                // Floating Left / Right Chevron Arrows
+                if items.count > 1 {
+                    HStack {
+                        Button {
+                            stepPrevious()
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 20, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 44, height: 44)
+                                .liquidGlassCapsule(interactive: true)
+                                .environment(\.colorScheme, .dark)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!hasPrevious)
+                        .opacity(hasPrevious ? 0.95 : 0.25)
+                        .help("上一张 (←)")
+                        .padding(.leading, 18)
+
+                        Spacer()
+
+                        Button {
+                            stepNext()
+                        } label: {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 20, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 44, height: 44)
+                                .liquidGlassCapsule(interactive: true)
+                                .environment(\.colorScheme, .dark)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!hasNext)
+                        .opacity(hasNext ? 0.95 : 0.25)
+                        .help("下一张 (→)")
+                        .padding(.trailing, 18)
+                    }
+                }
+
+                // Bottom Floating Liquid Glass Gallery Pill (Photos only so video scrub bar stays unobstructed)
+                if items.count > 1 && kind == .photo {
+                    VStack {
+                        Spacer()
+                        HStack(spacing: 14) {
+                            Button {
+                                stepPrevious()
+                            } label: {
+                                Label("上一张", systemImage: "chevron.left")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!hasPrevious)
+                            .opacity(hasPrevious ? 1 : 0.35)
+
+                            Text("\(currentIndex + 1) / \(items.count)")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .frame(minWidth: 52)
+
+                            Button {
+                                stepNext()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text("下一张")
+                                    Image(systemName: "chevron.right")
+                                }
+                                .font(.caption.weight(.medium))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!hasNext)
+                            .opacity(hasNext ? 1 : 0.35)
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .liquidGlassCapsule(interactive: true)
+                        .environment(\.colorScheme, .dark)
+                        .padding(.bottom, 16)
+                    }
                 }
             }
-            .frame(minWidth: 820, minHeight: 500)
+            .frame(minWidth: 880, minHeight: 540)
+            .focusable()
+            .onKeyPress(.leftArrow) {
+                stepPrevious()
+                return .handled
+            }
+            .onKeyPress(.rightArrow) {
+                stepNext()
+                return .handled
+            }
         }
-        .task {
-            await loadMedia()
+        .task(id: currentItem.path) {
+            await loadMedia(for: currentItem)
         }
         .onDisappear {
             player?.pause()
             player?.replaceCurrentItem(with: nil)
             player = nil
+            prefetchedImages.removeAll()
         }
     }
 
-    private func loadMedia() async {
+    private func stepPrevious() {
+        guard hasPrevious else { return }
+        currentIndex -= 1
+    }
+
+    private func stepNext() {
+        guard hasNext else { return }
+        currentIndex += 1
+    }
+
+    private func loadMedia(for target: RemoteFileItem) async {
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        player = nil
+        errorMessage = nil
+
+        let kind = MediaKind.classify(target)
+        if kind == .photo, let cached = prefetchedImages[target.path] {
+            image = cached
+            isLoading = false
+            prefetchNeighbors(around: currentIndex)
+            return
+        }
+
+        image = nil
         isLoading = true
         defer { isLoading = false }
+
         guard let site = coordinator.selectedSite,
               let client = coordinator.client(for: site.id) else {
             errorMessage = "当前站点不支持在线流媒体预览，请点击上方「使用 Quick Look 打开」。"
             return
         }
 
-        let kind = MediaKind.classify(item)
         do {
-            let fullItem = try await client.getItem(path: item.path)
-            let streamURL: URL
-            if let proxy = client.proxyStreamURL(for: item.path, sign: fullItem.sign) {
-                streamURL = proxy
-            } else if let raw = fullItem.rawURL, let u = URL(string: raw) {
-                streamURL = u
-            } else {
-                errorMessage = "无法获取媒体流地址"
-                return
-            }
+            let streamURL = try await resolveStreamURL(for: target, client: client)
+            try Task.checkCancellation()
 
             if kind == .photo {
                 let cg = try await MediaCoverCache.loadImageThumbnail(from: streamURL, maxPixels: 4096, maxBytes: 64 * 1024 * 1024)
-                image = NSImage(cgImage: cg, size: .zero)
+                try Task.checkCancellation()
+                let img = NSImage(cgImage: cg, size: .zero)
+                image = img
+                prefetchedImages[target.path] = img
+                trimPrefetchWindow(around: currentIndex)
+                prefetchNeighbors(around: currentIndex)
             } else if kind == .video || kind == .audio {
                 let avItem = AVPlayerItem(url: streamURL)
                 avItem.preferredForwardBufferDuration = 8
@@ -471,8 +632,51 @@ struct OnlineMediaPreviewSheet: View {
             } else {
                 errorMessage = "此格式支持通过系统 Quick Look 预览（支持 PDF、Word/Excel/PPT、代码与压缩包）。"
             }
+        } catch is CancellationError {
+            return
         } catch {
             errorMessage = "加载失败: \(error.localizedDescription)"
         }
+    }
+
+    private func resolveStreamURL(for target: RemoteFileItem, client: OpenListClient) async throws -> URL {
+        // Fast path: if sign is already present, use proxyStreamURL directly without an extra /api/fs/get round trip!
+        if !target.sign.isEmpty, let proxy = client.proxyStreamURL(for: target.path, sign: target.sign) {
+            return proxy
+        }
+        let fullItem = try await client.getItem(path: target.path)
+        if let proxy = client.proxyStreamURL(for: target.path, sign: fullItem.sign) {
+            return proxy
+        }
+        if let raw = fullItem.rawURL, let u = URL(string: raw) {
+            return u
+        }
+        throw OpenListError.driverUnsupported("无法获取媒体流地址")
+    }
+
+    private func prefetchNeighbors(around index: Int) {
+        guard let site = coordinator.selectedSite,
+              let client = coordinator.client(for: site.id) else { return }
+        let neighborIndices = [index + 1, index - 1].filter { items.indices.contains($0) }
+        for nIdx in neighborIndices {
+            let neighbor = items[nIdx]
+            guard MediaKind.classify(neighbor) == .photo,
+                  prefetchedImages[neighbor.path] == nil else { continue }
+            Task {
+                if let url = try? await resolveStreamURL(for: neighbor, client: client),
+                   let cg = try? await MediaCoverCache.loadImageThumbnail(from: url, maxPixels: 4096, maxBytes: 64 * 1024 * 1024) {
+                    prefetchedImages[neighbor.path] = NSImage(cgImage: cg, size: .zero)
+                    trimPrefetchWindow(around: currentIndex)
+                }
+            }
+        }
+    }
+
+    private func trimPrefetchWindow(around index: Int) {
+        guard prefetchedImages.count > 5 else { return }
+        let keep = Set(
+            max(0, index - 2)...min(items.count - 1, index + 2)
+        ).map { items[$0].path }
+        prefetchedImages = prefetchedImages.filter { keep.contains($0.key) }
     }
 }
