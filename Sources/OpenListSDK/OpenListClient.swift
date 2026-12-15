@@ -457,10 +457,18 @@ public actor OpenListClient {
         try validateHTTPAndEnvelope(data: data, response: response)
         progressHandler?(fileSize, fileSize, Double(fileSize) / max(0.001, Date().timeIntervalSince(startTime)))
 
-        // Upload Confirmation: re-read metadata from OpenList to prove persistence before marking synced!
+        // Upload Confirmation: re-read metadata from OpenList to prove persistence before marking synced.
+        // Cloud drives with eventual consistency or cached listings may need one refresh retry.
         let confirmed: RemoteFileItem
         do {
             confirmed = try await getItem(path: normPath)
+        } catch OpenListError.notFound {
+            _ = try? await listDirectory(path: OpenListPath.parent(of: normPath), page: 1, perPage: 1, refresh: true)
+            do {
+                confirmed = try await getItem(path: normPath)
+            } catch {
+                throw OpenListError.uploadVerificationFailed("上传返回成功，但云端确认读取失败: \(error.localizedDescription)")
+            }
         } catch {
             throw OpenListError.uploadVerificationFailed("上传返回成功，但云端确认读取失败: \(error.localizedDescription)")
         }
@@ -511,13 +519,15 @@ public actor OpenListClient {
         if let raw = item.rawURL, !raw.isEmpty, let u = URL(string: raw) {
             downloadURL = u
         } else {
-            let encoded = OpenListPath.normalize(remotePath)
-                .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? remotePath
-            var components = URLComponents(url: baseURL.appendingPathComponent("d" + encoded), resolvingAgainstBaseURL: false)
-            if !item.sign.isEmpty {
-                components?.queryItems = [URLQueryItem(name: "sign", value: item.sign)]
+            guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+                throw OpenListError.invalidURL(remotePath)
             }
-            guard let constructed = components?.url else {
+            components.path = "/d" + OpenListPath.normalize(remotePath)
+            if !item.sign.isEmpty {
+                components.queryItems = [URLQueryItem(name: "sign", value: item.sign)]
+                components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+            }
+            guard let constructed = components.url else {
                 throw OpenListError.invalidURL(remotePath)
             }
             downloadURL = constructed
@@ -540,6 +550,9 @@ public actor OpenListClient {
 
         var request = URLRequest(url: downloadURL)
         request.httpMethod = "GET"
+        if downloadURL.host == baseURL.host, let token = authToken, !token.isEmpty {
+            request.setValue(token, forHTTPHeaderField: "Authorization")
+        }
         if existingOffset > 0 {
             request.setValue("bytes=\(existingOffset)-", forHTTPHeaderField: "Range")
         }

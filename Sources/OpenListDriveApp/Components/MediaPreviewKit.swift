@@ -21,18 +21,20 @@ public enum MediaKind: String, Sendable {
     public static func classify(_ item: RemoteFileItem) -> MediaKind {
         if item.isDir { return .folder }
         let ext = (item.name as NSString).pathExtension.lowercased()
-        switch ext {
-        case "jpg", "jpeg", "png", "bmp", "webp", "avif", "gif", "heic", "heif", "tif", "tiff", "jxl", "svg":
-            return .photo
-        case "mp4", "mov", "m4v", "mkv", "avi", "ts", "webm", "m3u8", "mpg", "mpeg", "flv", "mts", "m2ts", "3gp":
+        if MediaSidecarMatcher.videoExtensions.contains(ext) {
             return .video
+        }
+        if MediaSidecarMatcher.imageExtensions.contains(ext) || ext == "gif" || ext == "svg" {
+            return .photo
+        }
+        switch ext {
         case "aac", "flac", "mp3", "m4a", "wav", "aiff", "alac", "ogg", "opus":
             return .audio
         case "pdf":
             return .pdf
         case "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pages", "numbers", "key", "rtf":
             return .office
-        case "txt", "md", "markdown", "json", "yaml", "yml", "xml", "swift", "py", "js", "tsx", "go", "rs", "c", "cpp", "h", "sh", "html", "css", "sql", "log", "toml", "ini":
+        case "txt", "md", "markdown", "json", "yaml", "yml", "xml", "swift", "py", "js", "tsx", "go", "rs", "c", "cpp", "h", "sh", "html", "css", "sql", "log", "toml", "ini", "nfo":
             return .codeText
         case "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "dmg":
             return .archive
@@ -106,49 +108,129 @@ public enum NativeFinderIconProvider {
     }
 }
 
-/// Concurrent-limited in-memory thumbnail & folder cover cache supporting:
-/// - Image thumbnails via ImageIO (`CGImageSourceCreateThumbnailAtIndex`)
-/// - Video frame thumbnails via `AVAssetImageGenerator`
-/// - Folder media covers (auto-detects poster/cover/video/photo inside folder)
+/// Fast, navigation-cancellation-aware thumbnail & poster cover cache:
+/// - Paired video + NFO + Poster: loads ONLY the lightweight poster image (ZERO video frame extraction!)
+/// - Folder covers: checks local SQLite index first with ZERO extra directory RPCs (NEVER runs AVAssetImageGenerator for folders!)
+/// - Cancels pending requests immediately on subfolder navigation so browsing never lags.
 @MainActor
 public final class MediaCoverCache {
     public static let shared = MediaCoverCache()
 
     private let cache = NSCache<NSString, NSImage>()
-    private var activeJobs = 0
+    private var activeImageJobs = 0
+    private var activeVideoFrameJobs = 0
     public var generation = UUID()
+    public var navigationEpoch: Int = 0
 
     private init() {
-        cache.countLimit = 256
-        cache.totalCostLimit = 64 * 1024 * 1024
+        cache.countLimit = 400
+        cache.totalCostLimit = 96 * 1024 * 1024
     }
 
     public func reset() {
         cache.removeAllObjects()
         generation = UUID()
+        navigationEpoch &+= 1
     }
 
-    public func loadCover(for item: RemoteFileItem, client: OpenListClient) async -> NSImage? {
+    /// Cancels stale pending thumbnail jobs from the previous folder without flushing cached images.
+    public func cancelPendingForNavigation() {
+        navigationEpoch &+= 1
+    }
+
+    public func loadCover(
+        for item: RemoteFileItem,
+        overridePoster: RemoteFileItem? = nil,
+        client: OpenListClient,
+        database: MetadataDatabase? = nil,
+        siteID: UUID? = nil,
+        allowVideoFrameFallback: Bool = true
+    ) async -> NSImage? {
+        // 1. If a paired same-stem Poster exists (video + NFO + poster), ALWAYS load the poster directly
+        //    and NEVER invoke AVAssetImageGenerator on the video!
+        if let poster = overridePoster {
+            return await loadLightweightImage(for: poster, client: client)
+        }
+
         let kind = MediaKind.classify(item)
-        guard kind == .photo || kind == .video || kind == .folder || !item.thumb.isEmpty else {
+
+        // 2. For folders: ONLY use explicit item.thumb OR zero-network local SQLite index lookup!
+        //    NEVER fire recursive listDirectory or video frame extraction per folder row (that caused subfolder lag!).
+        if kind == .folder {
+            if !item.thumb.isEmpty {
+                return await loadLightweightImage(for: item, client: client)
+            }
+            if let database, let siteID,
+               let indexedPoster = try? await database.findFolderPosterInIndex(siteID: siteID, folderPath: item.path) {
+                return await loadLightweightImage(for: indexedPoster, client: client)
+            }
             return nil
         }
 
-        let cacheKey = "\(item.path)|\(item.size)|\(item.modified?.timeIntervalSince1970 ?? 0)" as NSString
+        // 3. Photos or items with server-provided thumb
+        if kind == .photo || !item.thumb.isEmpty {
+            return await loadLightweightImage(for: item, client: client)
+        }
+
+        // 4. Video without paired poster: optional lightweight fallback (strictly capped to 2 concurrent jobs)
+        if kind == .video && allowVideoFrameFallback {
+            return await loadVideoFrame(for: item, client: client)
+        }
+
+        return nil
+    }
+
+    private func loadLightweightImage(for item: RemoteFileItem, client: OpenListClient) async -> NSImage? {
+        let cacheKey = "img|\(item.path)|\(item.size)|\(item.modified?.timeIntervalSince1970 ?? 0)" as NSString
         if let hit = cache.object(forKey: cacheKey) {
             return hit
         }
 
+        let startEpoch = navigationEpoch
         let currentGen = generation
-        while activeJobs >= 4 && !Task.isCancelled {
+        while activeImageJobs >= 4 && !Task.isCancelled && startEpoch == navigationEpoch {
+            try? await Task.sleep(nanoseconds: 40_000_000)
+        }
+        guard !Task.isCancelled, startEpoch == navigationEpoch, currentGen == generation else { return nil }
+
+        activeImageJobs += 1
+        defer { activeImageJobs -= 1 }
+
+        var cgImage: CGImage?
+        if !item.thumb.isEmpty, let thumbURL = URL(string: item.thumb, relativeTo: client.baseURL) {
+            cgImage = try? await Self.loadImageThumbnail(from: thumbURL, maxPixels: 480, maxBytes: 4 * 1024 * 1024)
+        }
+        if cgImage == nil,
+           !item.isDir,
+           item.size <= 16 * 1024 * 1024,
+           let streamURL = client.proxyStreamURL(for: item.path, sign: item.sign) {
+            cgImage = try? await Self.loadImageThumbnail(from: streamURL, maxPixels: 480, maxBytes: 16 * 1024 * 1024)
+        }
+
+        guard let cg = cgImage, !Task.isCancelled, currentGen == generation else { return nil }
+        let image = NSImage(cgImage: cg, size: .zero)
+        cache.setObject(image, forKey: cacheKey, cost: cg.bytesPerRow * cg.height)
+        return image
+    }
+
+    private func loadVideoFrame(for item: RemoteFileItem, client: OpenListClient) async -> NSImage? {
+        let cacheKey = "vid|\(item.path)|\(item.size)|\(item.modified?.timeIntervalSince1970 ?? 0)" as NSString
+        if let hit = cache.object(forKey: cacheKey) {
+            return hit
+        }
+
+        let startEpoch = navigationEpoch
+        let currentGen = generation
+        while activeVideoFrameJobs >= 2 && !Task.isCancelled && startEpoch == navigationEpoch {
             try? await Task.sleep(nanoseconds: 80_000_000)
         }
-        guard !Task.isCancelled, currentGen == generation else { return nil }
+        guard !Task.isCancelled, startEpoch == navigationEpoch, currentGen == generation else { return nil }
 
-        activeJobs += 1
-        defer { activeJobs -= 1 }
+        activeVideoFrameJobs += 1
+        defer { activeVideoFrameJobs -= 1 }
 
-        guard let cg = try? await fetchCGImage(for: item, kind: kind, client: client),
+        guard let streamURL = client.proxyStreamURL(for: item.path, sign: item.sign),
+              let cg = try? await Self.extractVideoFrame(from: streamURL),
               !Task.isCancelled, currentGen == generation else {
             return nil
         }
@@ -157,51 +239,11 @@ public final class MediaCoverCache {
         return image
     }
 
-    private func fetchCGImage(for item: RemoteFileItem, kind: MediaKind, client: OpenListClient) async throws -> CGImage {
-        if !item.thumb.isEmpty, let thumbURL = URL(string: item.thumb, relativeTo: client.baseURL) {
-            if let cg = try? await Self.loadImageThumbnail(from: thumbURL, maxPixels: 480, maxBytes: 4 * 1024 * 1024) {
-                return cg
-            }
-        }
-
-        switch kind {
-        case .folder:
-            let listing = try await client.listDirectory(path: item.path, page: 1, perPage: 24, refresh: false)
-            let photos = listing.items.filter { MediaKind.classify($0) == .photo }
-            let posters = photos.filter {
-                ["poster", "cover", "folder", "fanart"].contains(($0.name as NSString).deletingPathExtension.lowercased())
-            }
-            let videos = listing.items.filter { MediaKind.classify($0) == .video }
-            for candidate in Array(posters.prefix(1)) + Array(videos.prefix(1)) + Array(photos.prefix(1)) {
-                try Task.checkCancellation()
-                if let cg = try? await fetchCGImage(for: candidate, kind: MediaKind.classify(candidate), client: client) {
-                    return cg
-                }
-            }
-            throw OpenListError.notFound("目录无封面媒体")
-
-        case .photo:
-            guard item.size <= 16 * 1024 * 1024,
-                  let streamURL = client.proxyStreamURL(for: item.path, sign: item.sign) else {
-                throw OpenListError.driverUnsupported("图片过大或无代理流地址")
-            }
-            return try await Self.loadImageThumbnail(from: streamURL, maxPixels: 480, maxBytes: 16 * 1024 * 1024)
-
-        case .video:
-            guard let streamURL = client.proxyStreamURL(for: item.path, sign: item.sign) else {
-                throw OpenListError.driverUnsupported("视频无代理流地址")
-            }
-            return try await Self.extractVideoFrame(from: streamURL)
-
-        default:
-            throw OpenListError.driverUnsupported("非媒体项")
-        }
-    }
-
     public nonisolated static func loadImageThumbnail(from url: URL, maxPixels: Int, maxBytes: Int) async throws -> CGImage {
         var req = URLRequest(url: url)
-        req.timeoutInterval = 18
+        req.timeoutInterval = 12
         let (data, response) = try await URLSession.shared.data(for: req)
+        try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse, http.statusCode == 200, data.count <= maxBytes else {
             throw OpenListError.networkError("缩略图下载失败")
         }
@@ -231,14 +273,36 @@ public final class MediaCoverCache {
 }
 
 /// High-DPI Finder-native icon & media cover renderer.
-/// Renders full-res macOS Finder 3D folders & document icons when no media cover exists,
-/// and rounded glass-bordered media thumbnails with floating play/folder pills for media items.
+/// - Renders full-res macOS Finder 3D folders & document icons when no media cover exists
+/// - Uses paired poster artwork directly when a video has matching `.nfo` + poster (skipping video frame extraction!)
 struct MediaThumbnailView: View {
     let item: RemoteFileItem
+    let overridePoster: RemoteFileItem?
     let client: OpenListClient?
+    let database: MetadataDatabase?
+    let siteID: UUID?
+    let allowVideoFrameFallback: Bool
     let large: Bool
 
     @ViewState private var thumbnail: NSImage?
+
+    init(
+        item: RemoteFileItem,
+        overridePoster: RemoteFileItem? = nil,
+        client: OpenListClient?,
+        database: MetadataDatabase? = nil,
+        siteID: UUID? = nil,
+        allowVideoFrameFallback: Bool = true,
+        large: Bool
+    ) {
+        self.item = item
+        self.overridePoster = overridePoster
+        self.client = client
+        self.database = database
+        self.siteID = siteID
+        self.allowVideoFrameFallback = allowVideoFrameFallback
+        self.large = large
+    }
 
     var body: some View {
         let kind = MediaKind.classify(item)
@@ -270,7 +334,6 @@ struct MediaThumbnailView: View {
                         }
                     }
             } else {
-                // Crisp native macOS Finder 3D folder / UTType document icon!
                 let nativeIcon = NativeFinderIconProvider.icon(for: item)
                 let iconSize: CGFloat = large ? (item.isDir ? 82 : 74) : 28
                 Image(nsImage: nativeIcon)
@@ -282,12 +345,19 @@ struct MediaThumbnailView: View {
             }
         }
         .frame(width: boxWidth, height: boxHeight)
-        .task(id: "\(item.path)|\(item.size)|\(MediaCoverCache.shared.generation.uuidString)") {
+        .task(id: "\(item.path)|\(overridePoster?.path ?? "")|\(item.size)|\(MediaCoverCache.shared.generation.uuidString)") {
             thumbnail = nil
             guard let client else { return }
-            try? await Task.sleep(nanoseconds: 80_000_000)
+            try? await Task.sleep(nanoseconds: 35_000_000)
             guard !Task.isCancelled else { return }
-            thumbnail = await MediaCoverCache.shared.loadCover(for: item, client: client)
+            thumbnail = await MediaCoverCache.shared.loadCover(
+                for: item,
+                overridePoster: overridePoster,
+                client: client,
+                database: database,
+                siteID: siteID,
+                allowVideoFrameFallback: allowVideoFrameFallback
+            )
         }
     }
 }

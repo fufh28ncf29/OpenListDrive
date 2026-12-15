@@ -163,40 +163,76 @@ struct SyncManagerView: View {
                     } else {
                         LazyVStack(spacing: 10) {
                             ForEach(coordinator.folderSyncTasks) { task in
+                                let isRunning = coordinator.runningSyncTaskIDs.contains(task.id)
                                 HStack(spacing: 14) {
-                                    Image(nsImage: NativeFinderIconProvider.folderIcon())
-                                        .resizable()
-                                        .scaledToFit()
-                                        .frame(width: 42, height: 42)
+                                    ZStack(alignment: .bottomTrailing) {
+                                        Image(nsImage: NativeFinderIconProvider.folderIcon())
+                                            .resizable()
+                                            .scaledToFit()
+                                            .frame(width: 44, height: 44)
+                                            .opacity(task.enabled ? 1.0 : 0.5)
+                                        if isRunning {
+                                            ProgressView()
+                                                .controlSize(.mini)
+                                                .padding(3)
+                                                .background(.ultraThinMaterial, in: Circle())
+                                        }
+                                    }
+
                                     VStack(alignment: .leading, spacing: 4) {
                                         HStack(spacing: 8) {
                                             Text(task.name).font(.body.weight(.semibold))
-                                            StatusBadge(task.direction.displayName, color: .accentColor)
+                                            StatusBadge(task.direction.displayName, color: task.enabled ? .accentColor : .secondary)
+                                            if isRunning {
+                                                StatusBadge("同步中", color: .blue)
+                                            } else if !task.enabled {
+                                                StatusBadge("已停用", color: .secondary)
+                                            }
                                         }
                                         Text("本地: \(task.localFolderPath)")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
-                                        Text("云端: \(task.remoteFolderPath) · \(task.lastStatus)")
+                                        Text("云端: \(task.remoteFolderPath)")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
+                                        Text(task.lastStatus)
+                                            .font(.caption)
+                                            .foregroundStyle(
+                                                task.lastStatus.contains("失败") || task.lastStatus.contains("失效") || task.lastStatus.contains("无效") || task.lastStatus.contains("未连接")
+                                                    ? Color.orange
+                                                    : Color.secondary
+                                            )
+                                            .lineLimit(2)
                                     }
+
                                     Spacer()
+
                                     HStack(spacing: 6) {
+                                        Button(task.enabled ? "停用" : "启用") {
+                                            Task { await coordinator.toggleFolderSyncTaskEnabled(task) }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+
                                         Button("访达中打开") {
                                             NSWorkspace.shared.open(URL(fileURLWithPath: task.localFolderPath))
                                         }
                                         .buttonStyle(.bordered)
                                         .controlSize(.small)
 
-                                        Button("立即同步") {
-                                            Task {
-                                                _ = try? await coordinator.syncEngine?.runFolderSync(task: task, forceRemoteRefresh: true)
-                                                await coordinator.refreshLocalMetadataSnapshots()
+                                        Button {
+                                            Task { await coordinator.runFolderSyncNow(task) }
+                                        } label: {
+                                            if isRunning {
+                                                Text("同步中…")
+                                            } else {
+                                                Text("立即同步")
                                             }
                                         }
-                                        .buttonStyle(.bordered)
+                                        .disabled(isRunning)
+                                        .buttonStyle(.borderedProminent)
                                         .controlSize(.small)
 
                                         Button(role: .destructive) {
@@ -305,12 +341,20 @@ struct AddFolderSyncTaskSheet: View {
 
     @ViewState private var name = ""
     @ViewState private var siteID: UUID?
+    @ViewState private var selectedMountPrefix = ""
     @ViewState private var localPath = ""
     @ViewState private var remotePath = "/Documents"
     @ViewState private var direction: FolderSyncTask.SyncDirection = .bidirectional
     @ViewState private var selectiveText = ""
     @ViewState private var ignoreRulesText = IgnoreRuleMatcher.defaultPatterns.joined(separator: "\n")
     @ViewState private var validationError: String?
+
+    private var availableMounts: [StorageMountInfo] {
+        guard let sid = siteID ?? coordinator.selectedSiteID ?? coordinator.sites.first(where: { !$0.isWebDAV })?.id else {
+            return []
+        }
+        return (coordinator.storagesBySite[sid] ?? []).filter { !$0.disabled }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -322,6 +366,19 @@ struct AddFolderSyncTaskSheet: View {
                 Picker("目标 OpenList 站点", selection: $siteID) {
                     ForEach(coordinator.sites.filter { !$0.isWebDAV }) { site in
                         Text(site.name).tag(Optional(site.id))
+                    }
+                }
+                if !availableMounts.isEmpty {
+                    Picker("快捷填入云盘挂载路径", selection: $selectedMountPrefix) {
+                        Text("手动输入完整路径").tag("")
+                        ForEach(availableMounts) { mount in
+                            Text("\(mount.mountPath) (\(mount.driver))").tag(mount.mountPath)
+                        }
+                    }
+                    .onChange(of: selectedMountPrefix) { _, newPrefix in
+                        guard !newPrefix.isEmpty else { return }
+                        let sub = preset?.remotePath ?? ("/" + (name.isEmpty ? "Sync" : name))
+                        remotePath = OpenListPath.joining(newPrefix, sub)
                     }
                 }
                 HStack {
@@ -337,7 +394,12 @@ struct AddFolderSyncTaskSheet: View {
                         }
                     }
                 }
-                TextField("云端目标路径（如 /天翼云盘/Documents 或 /crypt/Documents）", text: $remotePath)
+                TextField("云端目标路径（须位于已挂载存储下，如 /local/Documents）", text: $remotePath)
+                if availableMounts.isEmpty {
+                    Text("提示：请先在「原生管理后台」挂载至少一个存储（如本地盘 / 天翼云盘 / 夸克），并确保云端路径以对应挂载路径开头。")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
                 Picker("同步方式", selection: $direction) {
                     ForEach(FolderSyncTask.SyncDirection.allCases, id: \.self) { dir in
                         Text(dir.displayName).tag(dir)
@@ -404,11 +466,15 @@ struct AddFolderSyncTaskSheet: View {
         .frame(width: 560)
         .onAppear {
             siteID = coordinator.selectedSiteID ?? coordinator.sites.first(where: { !$0.isWebDAV })?.id
+            let defaultMount = availableMounts.first?.mountPath ?? ""
+            selectedMountPrefix = defaultMount
             if let preset {
                 name = preset.title
                 localPath = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(preset.localSubpath).path
-                remotePath = preset.remotePath
+                remotePath = defaultMount.isEmpty ? preset.remotePath : OpenListPath.joining(defaultMount, preset.remotePath)
                 direction = preset.direction
+            } else if !defaultMount.isEmpty {
+                remotePath = OpenListPath.joining(defaultMount, "Sync")
             }
         }
     }

@@ -263,18 +263,43 @@ struct SettingsView: View {
 
         case .cache:
             Form {
-                LabeledContent("当前本地缓存占用", value: Formatters.byteCount(coordinator.cacheUsageBytes))
-                Slider(value: $coordinator.settings.cacheLimitGB, in: 1...200, step: 1) {
-                    Text("缓存上限：\(Int(coordinator.settings.cacheLimitGB)) GB")
-                }
-                Stepper("自动释放未固定缓存天数：\(coordinator.settings.autoEvictUnpinnedDays) 天", value: $coordinator.settings.autoEvictUnpinnedDays, in: 1...90)
-                HStack {
-                    Button("安全清理已同步缓存") {
-                        Task { await coordinator.clearSafeCacheForAllSites() }
+                Section("本地高速目录索引（推荐开启）") {
+                    Toggle("启用 SQLite 本地目录索引（秒开已访问/已索引子文件夹与本地秒搜）", isOn: $coordinator.settings.enableLocalDirectoryIndex)
+                    Stepper("索引后台自动刷新周期：\(Int(coordinator.settings.localIndexTTLSeconds)) 秒", value: $coordinator.settings.localIndexTTLSeconds, in: 30...3600, step: 30)
+                    LabeledContent("当前站点已索引", value: "\(coordinator.localIndexDirectoryCount) 个目录 · \(coordinator.localIndexItemCount) 个项目")
+                    HStack(spacing: 10) {
+                        Button(coordinator.isBuildingLocalIndex ? "停止建立索引" : "立即索引当前站点") {
+                            if coordinator.isBuildingLocalIndex {
+                                coordinator.stopLocalDirectoryIndexing()
+                            } else {
+                                coordinator.startLocalDirectoryIndexing(fromPath: "/")
+                            }
+                        }
+                        Button("清空本地索引", role: .destructive) {
+                            Task { await coordinator.clearLocalDirectoryIndex() }
+                        }
                     }
-                    Text("自动跳过未上传文件及离线固定文件")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                }
+
+                Section("智能媒体库与海报缩略图") {
+                    Toggle("视频存在同名 .nfo 和海报时自动加载海报并隐藏 NFO/海报文件", isOn: $coordinator.settings.enableSmartMediaSidecars)
+                    Toggle("无同名海报的视频自动提取视频首帧缩略图", isOn: $coordinator.settings.enableVideoFrameThumbnails)
+                }
+
+                Section("文件缓存空间") {
+                    LabeledContent("当前本地缓存占用", value: Formatters.byteCount(coordinator.cacheUsageBytes))
+                    Slider(value: $coordinator.settings.cacheLimitGB, in: 1...200, step: 1) {
+                        Text("缓存上限：\(Int(coordinator.settings.cacheLimitGB)) GB")
+                    }
+                    Stepper("自动释放未固定缓存天数：\(coordinator.settings.autoEvictUnpinnedDays) 天", value: $coordinator.settings.autoEvictUnpinnedDays, in: 1...90)
+                    HStack {
+                        Button("安全清理已同步缓存") {
+                            Task { await coordinator.clearSafeCacheForAllSites() }
+                        }
+                        Text("自动跳过未上传文件及离线固定文件")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
             .formStyle(.grouped)

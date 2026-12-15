@@ -60,15 +60,23 @@ public final class AppCoordinator {
     public var favorites: Set<String> = []
     public var recentItems: [(path: String, name: String, isDir: Bool, accessedAt: Date)] = []
     public var isLoadingDirectory: Bool = false
+    public var isRefreshingDirectoryInBackground: Bool = false
     public var searchQuery: String = ""
     public var searchScopeGlobal: Bool = false
     public var isSearching: Bool = false
     public var selectedItemPaths: Set<String> = []
     public var inspectedItem: RemoteFileItem?
 
+    // Local Directory Index state (instant subfolder switching & offline search)
+    public var localIndexDirectoryCount: Int = 0
+    public var localIndexItemCount: Int = 0
+    public var isBuildingLocalIndex: Bool = false
+    public var localIndexProgressText: String = ""
+
     // Sync & Transfer state
     public var syncStatus: SyncEngineStatus = .idle
     public var folderSyncTasks: [FolderSyncTask] = []
+    public var runningSyncTaskIDs: Set<UUID> = []
     public var conflicts: [SyncConflictRecord] = []
     public var transfers: [TransferTaskRecord] = []
     public var uploadSpeedBps: Double = 0
@@ -90,6 +98,9 @@ public final class AppCoordinator {
     // Runtime clients (OpenList + standalone WebDAV)
     private var clients: [UUID: OpenListClient] = [:]
     private var webdavClients: [UUID: WebDAVClient] = [:]
+    private var memoryDirectoryCache: [String: (listing: DirectoryListing, fetchedAt: Date)] = [:]
+    private var directoryLoadTask: Task<Void, Never>?
+    private var localIndexTask: Task<Void, Never>?
     private var syncTimerTask: Task<Void, Never>?
 
     public init(container: SharedContainer = SharedContainer()) {
@@ -219,6 +230,19 @@ public final class AppCoordinator {
                     }
                 }
             }
+            await syncEngine.setTaskUpdatedCallback { [weak self] updatedTask, isRunning in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if isRunning {
+                        self.runningSyncTaskIDs.insert(updatedTask.id)
+                    } else {
+                        self.runningSyncTaskIDs.remove(updatedTask.id)
+                    }
+                    if let idx = self.folderSyncTasks.firstIndex(where: { $0.id == updatedTask.id }) {
+                        self.folderSyncTasks[idx] = updatedTask
+                    }
+                }
+            }
         }
 
         if sites.isEmpty {
@@ -243,7 +267,15 @@ public final class AppCoordinator {
         await syncEngine?.startAllWatchers()
         startPeriodicSyncLoop()
 
+        if !folderSyncTasks.filter(\.enabled).isEmpty {
+            Task { [weak self] in
+                await self?.triggerManualSyncAll(showEmptyHint: false)
+            }
+        }
+
         if let site = selectedSite {
+            await refreshSiteFavoritesAndRecents(siteID: site.id)
+            await refreshLocalIndexStats(siteID: site.id)
             await loadDirectory(path: site.rootPath, recordHistory: false, refresh: false)
         }
     }
@@ -532,9 +564,11 @@ public final class AppCoordinator {
     public func client(for siteID: UUID) -> OpenListClient? { clients[siteID] }
     public func webdavClient(for siteID: UUID) -> WebDAVClient? { webdavClients[siteID] }
 
-    // MARK: - File Browser + Back/Forward History + Global Search
+    // MARK: - File Browser + Instant Local Directory Index + Hybrid Search
 
     public func selectSite(_ site: SiteProfile) async {
+        directoryLoadTask?.cancel()
+        stopLocalDirectoryIndexing()
         selectedSiteID = site.id
         backStack.removeAll()
         forwardStack.removeAll()
@@ -542,8 +576,22 @@ public final class AppCoordinator {
         selectedItemPaths.removeAll()
         inspectedItem = nil
         MediaCoverCache.shared.reset()
-        await loadDirectory(path: site.rootPath, recordHistory: false, refresh: false)
         await refreshSiteFavoritesAndRecents(siteID: site.id)
+        await refreshLocalIndexStats(siteID: site.id)
+        await loadDirectory(path: site.rootPath, recordHistory: false, refresh: false)
+    }
+
+    private func directoryCacheKey(siteID: UUID, path: String) -> String {
+        "\(siteID.uuidString)::\(OpenListPath.normalize(path))"
+    }
+
+    public func invalidateDirectoryCache(siteID: UUID, path: String? = nil) {
+        if let path {
+            memoryDirectoryCache.removeValue(forKey: directoryCacheKey(siteID: siteID, path: path))
+        } else {
+            let prefix = "\(siteID.uuidString)::"
+            memoryDirectoryCache = memoryDirectoryCache.filter { !$0.key.hasPrefix(prefix) }
+        }
     }
 
     public func loadDirectory(path: String, recordHistory: Bool = true, refresh: Bool = false) async {
@@ -556,32 +604,219 @@ public final class AppCoordinator {
             backStack.append(currentPath)
             forwardStack.removeAll()
         }
+
+        // Cancel any previous in-flight folder request & thumbnail jobs immediately!
+        directoryLoadTask?.cancel()
+        MediaCoverCache.shared.cancelPendingForNavigation()
+
         currentPath = normPath
-        isLoadingDirectory = true
-        defer { isLoadingDirectory = false }
+        selectedItemPaths.removeAll()
+        inspectedItem = nil
+        if refresh {
+            MediaCoverCache.shared.reset()
+            invalidateDirectoryCache(siteID: site.id, path: normPath)
+        }
 
-        if refresh { MediaCoverCache.shared.reset() }
+        let cacheKey = directoryCacheKey(siteID: site.id, path: normPath)
+        let ttl = max(15.0, settings.localIndexTTLSeconds)
+        var renderedFromCache = false
+        var needsRemoteRefresh = refresh
 
-        do {
-            if site.isWebDAV, let dav = webdavClients[site.id] {
-                let listing = try await dav.listDirectory(path: normPath)
-                directoryItems = listing.items
-                currentProvider = "WebDav"
-                currentDirectoryCanWrite = true
-            } else if let client = clients[site.id] {
-                let listing = try await client.listAllEntries(path: normPath, refresh: refresh)
-                directoryItems = listing.items
-                currentProvider = listing.provider
-                currentDirectoryCanWrite = listing.canWrite
-            } else {
-                directoryItems = []
+        // 1. Sub-millisecond RAM cache hit
+        if !refresh, let mem = memoryDirectoryCache[cacheKey] {
+            directoryItems = mem.listing.items
+            currentProvider = mem.listing.provider
+            currentDirectoryCanWrite = mem.listing.canWrite
+            renderedFromCache = true
+            needsRemoteRefresh = Date().timeIntervalSince(mem.fetchedAt) >= ttl
+        } else if !refresh, settings.enableLocalDirectoryIndex, let database,
+                  let disk = try? await database.fetchCachedDirectoryListing(siteID: site.id, dirPath: normPath) {
+            // 2. <2ms SQLite local directory index hit (survives app restarts!)
+            memoryDirectoryCache[cacheKey] = (disk.listing, disk.indexedAt)
+            directoryItems = disk.listing.items
+            currentProvider = disk.listing.provider
+            currentDirectoryCanWrite = disk.listing.canWrite
+            renderedFromCache = true
+            needsRemoteRefresh = Date().timeIntervalSince(disk.indexedAt) >= ttl
+        }
+
+        if !needsRemoteRefresh {
+            isLoadingDirectory = false
+            isRefreshingDirectoryInBackground = false
+            return
+        }
+
+        if renderedFromCache {
+            isLoadingDirectory = false
+            isRefreshingDirectoryInBackground = true
+        } else {
+            directoryItems = []
+            isLoadingDirectory = true
+            isRefreshingDirectoryInBackground = false
+        }
+
+        let targetSiteID = site.id
+        let isWebDAV = site.isWebDAV
+        let davClient = webdavClients[targetSiteID]
+        let openListClient = clients[targetSiteID]
+        let enableIndex = settings.enableLocalDirectoryIndex
+
+        let task = Task { [weak self] in
+            defer {
+                Task { @MainActor [weak self] in
+                    guard let self, self.selectedSiteID == targetSiteID, self.currentPath == normPath else { return }
+                    self.isLoadingDirectory = false
+                    self.isRefreshingDirectoryInBackground = false
+                }
             }
-            await refreshSiteFavoritesAndRecents(siteID: site.id)
-        } catch let olErr as OpenListError where olErr.isAuthFailure {
-            updateSiteAuthState(site.id, state: .expired)
-            bannerError = "站点「\(site.name)」认证已失效，请检查密码或重新连接"
-        } catch {
-            bannerError = "加载目录失败: \(error.localizedDescription)"
+            do {
+                let listing: DirectoryListing
+                if isWebDAV, let dav = davClient {
+                    listing = try await dav.listDirectory(path: normPath)
+                } else if let client = openListClient {
+                    listing = try await client.listAllEntries(path: normPath, refresh: refresh)
+                } else {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+
+                if enableIndex, let db = self?.database {
+                    try? await db.saveDirectoryListing(siteID: targetSiteID, dirPath: normPath, listing: listing)
+                }
+
+                await MainActor.run {
+                    guard let self, !Task.isCancelled else { return }
+                    self.memoryDirectoryCache[cacheKey] = (listing, Date())
+                    if self.selectedSiteID == targetSiteID && self.currentPath == normPath {
+                        self.directoryItems = listing.items
+                        self.currentProvider = listing.provider
+                        self.currentDirectoryCanWrite = listing.canWrite
+                    }
+                }
+                await self?.refreshLocalIndexStats(siteID: targetSiteID)
+            } catch is CancellationError {
+                return
+            } catch OpenListError.cancelled {
+                return
+            } catch let olErr as OpenListError where olErr.isAuthFailure {
+                await MainActor.run {
+                    guard let self, self.selectedSiteID == targetSiteID else { return }
+                    self.updateSiteAuthState(targetSiteID, state: .expired)
+                    self.bannerError = "站点「\(site.name)」认证已失效，请检查密码或重新连接"
+                }
+            } catch {
+                await MainActor.run {
+                    guard let self, self.selectedSiteID == targetSiteID, self.currentPath == normPath else { return }
+                    if !renderedFromCache {
+                        self.bannerError = "加载目录失败: \(error.localizedDescription)"
+                    }
+                }
+            }
+        }
+        directoryLoadTask = task
+        await task.value
+    }
+
+    /// Background polite BFS indexer that caches subfolder metadata into SQLite WAL
+    /// so subsequent subfolder clicks open in <2ms and offline/instant search works everywhere.
+    public func startLocalDirectoryIndexing(fromPath: String? = nil) {
+        guard let site = selectedSite, !site.isWebDAV,
+              let client = clients[site.id], let database else {
+            bannerError = "请先连接到一个 OpenList 站点再建立本地索引"
+            return
+        }
+        stopLocalDirectoryIndexing()
+
+        let startRoot = OpenListPath.normalize(fromPath ?? currentPath)
+        let targetSiteID = site.id
+        isBuildingLocalIndex = true
+        localIndexProgressText = "正在索引 \(startRoot)…"
+
+        localIndexTask = Task.detached(priority: .utility) { [weak self] in
+            var queue: [String] = [startRoot]
+            var visited: Set<String> = []
+            var indexedDirs = 0
+            var indexedFiles = 0
+            let maxDirsPerRun = 1500
+
+            while !queue.isEmpty && indexedDirs < maxDirsPerRun && !Task.isCancelled {
+                let dir = queue.removeFirst()
+                guard visited.insert(dir).inserted else { continue }
+
+                // Yield politely when the user is actively navigating a folder in the foreground
+                if await MainActor.run(body: { self?.isLoadingDirectory == true }) {
+                    try? await Task.sleep(nanoseconds: 180_000_000)
+                }
+                if Task.isCancelled { break }
+
+                do {
+                    let listing = try await client.listAllEntries(path: dir, refresh: false)
+                    try? await database.saveDirectoryListing(siteID: targetSiteID, dirPath: dir, listing: listing)
+                    indexedDirs += 1
+                    indexedFiles += listing.items.count
+
+                    for item in listing.items where item.isDir {
+                        if !visited.contains(item.path) {
+                            queue.append(item.path)
+                        }
+                    }
+
+                    let dirSnapshot = indexedDirs
+                    let fileSnapshot = indexedFiles
+                    let currentName = dir
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        self.memoryDirectoryCache[self.directoryCacheKey(siteID: targetSiteID, path: dir)] = (listing, Date())
+                        self.localIndexProgressText = "已索引 \(dirSnapshot) 目录 / \(fileSnapshot) 项（\(currentName)）"
+                    }
+                    if indexedDirs % 8 == 0 {
+                        await self?.refreshLocalIndexStats(siteID: targetSiteID)
+                    }
+                    // Polite rate-limit pause so cloud drive APIs aren't throttled
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                } catch {
+                    // Skip unreadable/restricted subfolders and keep indexing the rest
+                    continue
+                }
+            }
+
+            await self?.refreshLocalIndexStats(siteID: targetSiteID)
+            let finalDirs = indexedDirs
+            let finalFiles = indexedFiles
+            let wasCancelled = Task.isCancelled
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isBuildingLocalIndex = false
+                self.localIndexProgressText = ""
+                if !wasCancelled {
+                    self.bannerInfo = "本地索引完成：已缓存 \(finalDirs) 个目录、\(finalFiles) 个项目，子目录切换将毫秒响应"
+                }
+            }
+        }
+    }
+
+    public func stopLocalDirectoryIndexing() {
+        localIndexTask?.cancel()
+        localIndexTask = nil
+        isBuildingLocalIndex = false
+        localIndexProgressText = ""
+    }
+
+    public func clearLocalDirectoryIndex() async {
+        stopLocalDirectoryIndexing()
+        if let site = selectedSite {
+            invalidateDirectoryCache(siteID: site.id)
+            try? await database?.clearLocalIndex(siteID: site.id)
+            await refreshLocalIndexStats(siteID: site.id)
+            bannerInfo = "已清空当前站点的本地目录索引"
+        }
+    }
+
+    public func refreshLocalIndexStats(siteID: UUID) async {
+        guard let database else { return }
+        if let stats = try? await database.localIndexStats(siteID: siteID) {
+            localIndexDirectoryCount = stats.directoryCount
+            localIndexItemCount = stats.itemCount
         }
     }
 
@@ -603,18 +838,44 @@ public final class AppCoordinator {
             await loadDirectory(path: currentPath, recordHistory: false, refresh: false)
             return
         }
-        guard let site = selectedSite, let client = clients[site.id] else {
-            // Local filter fallback for standalone WebDAV
-            directoryItems = directoryItems.filter { $0.name.localizedCaseInsensitiveContains(query) }
-            return
-        }
+        guard let site = selectedSite else { return }
+        let searchParent = searchScopeGlobal ? "/" : currentPath
         isSearching = true
         defer { isSearching = false }
-        let searchParent = searchScopeGlobal ? "/" : currentPath
+
+        // 1. Instant <3ms local SQLite index search first!
+        var localHits: [RemoteFileItem] = []
+        if settings.enableLocalDirectoryIndex, let database,
+           let hits = try? await database.searchLocalIndex(siteID: site.id, parentPath: searchParent, keywords: query) {
+            localHits = hits
+            if !hits.isEmpty {
+                directoryItems = hits
+            }
+        }
+
+        // 2. Supplement with remote OpenList search when available (never overwrite good local hits with a server-index-disabled error!)
+        guard let client = clients[site.id] else {
+            if localHits.isEmpty {
+                directoryItems = directoryItems.filter { $0.name.localizedCaseInsensitiveContains(query) }
+            }
+            return
+        }
         do {
-            directoryItems = try await client.search(parent: searchParent, keywords: query)
+            let remoteHits = try await client.search(parent: searchParent, keywords: query)
+            if !remoteHits.isEmpty {
+                var merged = localHits
+                let seen = Set(localHits.map(\.path))
+                for r in remoteHits where !seen.contains(r.path) {
+                    merged.append(r)
+                }
+                directoryItems = merged
+            } else if localHits.isEmpty {
+                directoryItems = []
+            }
         } catch {
-            bannerError = "搜索失败（如需全盘索引搜索，请在 OpenList 后台 → 索引中开启）: \(error.localizedDescription)"
+            if localHits.isEmpty {
+                bannerError = "搜索未命中（建议点击工具栏「本地索引」建立本地高速索引，或在 OpenList 后台开启服务端索引）"
+            }
         }
     }
 
@@ -899,32 +1160,87 @@ public final class AppCoordinator {
     public func addFolderSyncTask(_ task: FolderSyncTask) async {
         guard let syncEngine else { return }
         do {
+            // Ensure the target site is connected & registered with SyncEngine before running!
+            if clients[task.siteID] == nil, let site = sites.first(where: { $0.id == task.siteID }) {
+                await connectSite(site)
+            }
             try await syncEngine.addFolderSyncTask(task)
             await refreshLocalMetadataSnapshots()
-            bannerInfo = "已添加本地目录同步任务「\(task.name)」"
+            bannerInfo = "已创建本地目录同步任务「\(task.name)」，正在开始首次同步…"
+            // Immediately run the first sync pass instead of leaving it idle!
+            Task { [weak self] in
+                await self?.runFolderSyncNow(task)
+            }
         } catch {
             bannerError = error.localizedDescription
+        }
+    }
+
+    public func toggleFolderSyncTaskEnabled(_ task: FolderSyncTask) async {
+        guard let syncEngine else { return }
+        do {
+            let next = !task.enabled
+            try await syncEngine.setFolderSyncTaskEnabled(id: task.id, enabled: next)
+            await refreshLocalMetadataSnapshots()
+            if next, let refreshed = folderSyncTasks.first(where: { $0.id == task.id }) {
+                await runFolderSyncNow(refreshed)
+            }
+        } catch {
+            bannerError = "切换同步任务状态失败: \(error.localizedDescription)"
         }
     }
 
     public func removeFolderSyncTask(_ task: FolderSyncTask) async {
         guard let syncEngine else { return }
         try? await syncEngine.removeFolderSyncTask(id: task.id)
+        runningSyncTaskIDs.remove(task.id)
         await refreshLocalMetadataSnapshots()
     }
 
-    public func triggerManualSyncAll() async {
+    public func runFolderSyncNow(_ task: FolderSyncTask) async {
         guard let syncEngine else { return }
-        for task in folderSyncTasks where task.enabled {
-            let summary = try? await syncEngine.runFolderSync(task: task, forceRemoteRefresh: true)
-            if let summary, summary.conflictCount > 0, settings.notifyOnConflict {
+        // If user explicitly clicks sync while paused, resume cleanly first
+        if syncStatus == .pausedByUser {
+            await syncEngine.resume()
+            syncStatus = .idle
+        }
+        // Auto-connect site if client wasn't registered yet
+        if clients[task.siteID] == nil, let site = sites.first(where: { $0.id == task.siteID }) {
+            await connectSite(site)
+        }
+        do {
+            let summary = try await syncEngine.runFolderSync(task: task, forceRemoteRefresh: true)
+            if summary.conflictCount > 0 && settings.notifyOnConflict {
                 SystemNotificationManager.notify(
                     title: "OpenList Drive 冲突保护",
                     body: "任务「\(task.name)」检测到 \(summary.conflictCount) 个并发冲突，已自动保留冲突副本"
                 )
             }
+            if summary.uploadedCount > 0 || summary.downloadedCount > 0 {
+                invalidateDirectoryCache(siteID: task.siteID)
+            }
+        } catch {
+            bannerError = "同步「\(task.name)」失败: \(error.localizedDescription)"
         }
         await refreshLocalMetadataSnapshots()
+    }
+
+    public func triggerManualSyncAll(showEmptyHint: Bool = true) async {
+        guard let syncEngine else { return }
+        let enabledTasks = folderSyncTasks.filter(\.enabled)
+        guard !enabledTasks.isEmpty else {
+            if showEmptyHint {
+                bannerInfo = "当前没有启用的本地目录同步任务"
+            }
+            return
+        }
+        if syncStatus == .pausedByUser {
+            await syncEngine.resume()
+            syncStatus = .idle
+        }
+        for task in enabledTasks {
+            await runFolderSyncNow(task)
+        }
     }
 
     public func togglePauseSync() async {
@@ -1032,7 +1348,7 @@ public final class AppCoordinator {
                 try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
                 guard !Task.isCancelled else { return }
                 if self.syncStatus != .pausedByUser && self.syncStatus != .pausedAuthExpired && self.syncStatus != .pausedMassDeleteGuard {
-                    await self.triggerManualSyncAll()
+                    await self.triggerManualSyncAll(showEmptyHint: false)
                 }
             }
         }

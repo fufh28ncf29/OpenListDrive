@@ -58,9 +58,13 @@ public struct AppSettings: Codable, Hashable, Sendable {
     public var maxRetryCount: Int = 3
     public var enableResumableDownloads: Bool = true
 
-    // 4. Local Cache
+    // 4. Local Cache & Local Directory Indexing & Smart Media
     public var cacheLimitGB: Double = 20.0
     public var autoEvictUnpinnedDays: Int = 14
+    public var enableLocalDirectoryIndex: Bool = true
+    public var localIndexTTLSeconds: TimeInterval = 180
+    public var enableSmartMediaSidecars: Bool = true
+    public var enableVideoFrameThumbnails: Bool = true
 
     // 5. Finder WebDAV & Sync Integration (Zero Developer-Signing Required)
     public var autoMountLocalWebDAV: Bool = false
@@ -99,4 +103,67 @@ public struct AppSettings: Codable, Hashable, Sendable {
     public var logRetentionDays: Int = 14
 
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = AppSettings()
+        operationMode = try c.decodeIfPresent(OperationMode.self, forKey: .operationMode) ?? d.operationMode
+        launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? d.launchAtLogin
+        showMenuBarIcon = try c.decodeIfPresent(Bool.self, forKey: .showMenuBarIcon) ?? d.showMenuBarIcon
+        keepRunningWhenWindowClosed = try c.decodeIfPresent(Bool.self, forKey: .keepRunningWhenWindowClosed) ?? d.keepRunningWhenWindowClosed
+        theme = try c.decodeIfPresent(AppThemePreference.self, forKey: .theme) ?? d.theme
+        hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? d.hasCompletedOnboarding
+
+        syncIntervalSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .syncIntervalSeconds) ?? d.syncIntervalSeconds
+        massDeleteThresholdCount = try c.decodeIfPresent(Int.self, forKey: .massDeleteThresholdCount) ?? d.massDeleteThresholdCount
+        massDeleteThresholdRatio = try c.decodeIfPresent(Double.self, forKey: .massDeleteThresholdRatio) ?? d.massDeleteThresholdRatio
+        autoPauseOnAuthFailure = try c.decodeIfPresent(Bool.self, forKey: .autoPauseOnAuthFailure) ?? d.autoPauseOnAuthFailure
+        preserveConflictCopies = try c.decodeIfPresent(Bool.self, forKey: .preserveConflictCopies) ?? d.preserveConflictCopies
+        verifyChecksumWhenSupported = try c.decodeIfPresent(Bool.self, forKey: .verifyChecksumWhenSupported) ?? d.verifyChecksumWhenSupported
+        defaultIgnorePatterns = try c.decodeIfPresent([String].self, forKey: .defaultIgnorePatterns) ?? d.defaultIgnorePatterns
+
+        defaultDownloadDirectory = try c.decodeIfPresent(String.self, forKey: .defaultDownloadDirectory) ?? d.defaultDownloadDirectory
+        maxConcurrentUploads = try c.decodeIfPresent(Int.self, forKey: .maxConcurrentUploads) ?? d.maxConcurrentUploads
+        maxConcurrentDownloads = try c.decodeIfPresent(Int.self, forKey: .maxConcurrentDownloads) ?? d.maxConcurrentDownloads
+        uploadSpeedLimitKBps = try c.decodeIfPresent(Int.self, forKey: .uploadSpeedLimitKBps) ?? d.uploadSpeedLimitKBps
+        downloadSpeedLimitKBps = try c.decodeIfPresent(Int.self, forKey: .downloadSpeedLimitKBps) ?? d.downloadSpeedLimitKBps
+        maxRetryCount = try c.decodeIfPresent(Int.self, forKey: .maxRetryCount) ?? d.maxRetryCount
+        enableResumableDownloads = try c.decodeIfPresent(Bool.self, forKey: .enableResumableDownloads) ?? d.enableResumableDownloads
+
+        cacheLimitGB = try c.decodeIfPresent(Double.self, forKey: .cacheLimitGB) ?? d.cacheLimitGB
+        autoEvictUnpinnedDays = try c.decodeIfPresent(Int.self, forKey: .autoEvictUnpinnedDays) ?? d.autoEvictUnpinnedDays
+        enableLocalDirectoryIndex = try c.decodeIfPresent(Bool.self, forKey: .enableLocalDirectoryIndex) ?? d.enableLocalDirectoryIndex
+        localIndexTTLSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .localIndexTTLSeconds) ?? d.localIndexTTLSeconds
+        enableSmartMediaSidecars = try c.decodeIfPresent(Bool.self, forKey: .enableSmartMediaSidecars) ?? d.enableSmartMediaSidecars
+        enableVideoFrameThumbnails = try c.decodeIfPresent(Bool.self, forKey: .enableVideoFrameThumbnails) ?? d.enableVideoFrameThumbnails
+
+        autoMountLocalWebDAV = try c.decodeIfPresent(Bool.self, forKey: .autoMountLocalWebDAV) ?? d.autoMountLocalWebDAV
+        enableLANWebDAVSharing = try c.decodeIfPresent(Bool.self, forKey: .enableLANWebDAVSharing) ?? d.enableLANWebDAVSharing
+
+        proxyMode = try c.decodeIfPresent(ProxyMode.self, forKey: .proxyMode) ?? d.proxyMode
+        proxyHost = try c.decodeIfPresent(String.self, forKey: .proxyHost) ?? d.proxyHost
+        proxyPort = try c.decodeIfPresent(Int.self, forKey: .proxyPort) ?? d.proxyPort
+        requestTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .requestTimeoutSeconds) ?? d.requestTimeoutSeconds
+
+        clearTempFilesOnExit = try c.decodeIfPresent(Bool.self, forKey: .clearTempFilesOnExit) ?? d.clearTempFilesOnExit
+        allowSelfSignedLocalTLS = try c.decodeIfPresent(Bool.self, forKey: .allowSelfSignedLocalTLS) ?? d.allowSelfSignedLocalTLS
+
+        localOpenListAutoStart = try c.decodeIfPresent(Bool.self, forKey: .localOpenListAutoStart) ?? d.localOpenListAutoStart
+        localOpenListPort = try c.decodeIfPresent(Int.self, forKey: .localOpenListPort) ?? d.localOpenListPort
+        localOpenListAllowLAN = try c.decodeIfPresent(Bool.self, forKey: .localOpenListAllowLAN) ?? d.localOpenListAllowLAN
+        autoBackupDatabaseBeforeKernelUpgrade = try c.decodeIfPresent(Bool.self, forKey: .autoBackupDatabaseBeforeKernelUpgrade) ?? d.autoBackupDatabaseBeforeKernelUpgrade
+        kernelReleaseChannel = try c.decodeIfPresent(String.self, forKey: .kernelReleaseChannel) ?? d.kernelReleaseChannel
+
+        notifyOnSyncError = try c.decodeIfPresent(Bool.self, forKey: .notifyOnSyncError) ?? d.notifyOnSyncError
+        notifyOnConflict = try c.decodeIfPresent(Bool.self, forKey: .notifyOnConflict) ?? d.notifyOnConflict
+        notifyOnAuthExpired = try c.decodeIfPresent(Bool.self, forKey: .notifyOnAuthExpired) ?? d.notifyOnAuthExpired
+        notifyOnTransferComplete = try c.decodeIfPresent(Bool.self, forKey: .notifyOnTransferComplete) ?? d.notifyOnTransferComplete
+
+        autoCheckAppUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckAppUpdates) ?? d.autoCheckAppUpdates
+        appUpdateFeedURL = try c.decodeIfPresent(String.self, forKey: .appUpdateFeedURL) ?? d.appUpdateFeedURL
+        autoCheckKernelUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckKernelUpdates) ?? d.autoCheckKernelUpdates
+
+        enableVerboseLogging = try c.decodeIfPresent(Bool.self, forKey: .enableVerboseLogging) ?? d.enableVerboseLogging
+        logRetentionDays = try c.decodeIfPresent(Int.self, forKey: .logRetentionDays) ?? d.logRetentionDays
+    }
 }

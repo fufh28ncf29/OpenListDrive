@@ -162,6 +162,37 @@ public actor MetadataDatabase {
             detail TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(timestamp DESC);
+
+        CREATE TABLE IF NOT EXISTS dir_index_meta (
+            site_id TEXT NOT NULL,
+            dir_path TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            can_write INTEGER NOT NULL DEFAULT 1,
+            indexed_at REAL NOT NULL,
+            item_count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(site_id, dir_path)
+        );
+
+        CREATE TABLE IF NOT EXISTS dir_index_entries (
+            site_id TEXT NOT NULL,
+            dir_path TEXT NOT NULL,
+            remote_path TEXT NOT NULL,
+            name TEXT NOT NULL,
+            is_dir INTEGER NOT NULL,
+            size INTEGER NOT NULL,
+            modified REAL,
+            created REAL,
+            sign TEXT NOT NULL DEFAULT '',
+            thumb TEXT NOT NULL DEFAULT '',
+            file_type INTEGER NOT NULL DEFAULT 0,
+            provider TEXT,
+            can_write INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY(site_id, remote_path)
+        );
+        CREATE INDEX IF NOT EXISTS idx_dir_entries_parent
+            ON dir_index_entries(site_id, dir_path, is_dir DESC, name COLLATE NOCASE ASC);
+        CREATE INDEX IF NOT EXISTS idx_dir_entries_name
+            ON dir_index_entries(site_id, name COLLATE NOCASE);
         """)
     }
 
@@ -648,6 +679,252 @@ public actor MetadataDatabase {
             ))
         }
         return entries
+    }
+
+    // MARK: - Local Directory Index (Instant Subfolder Navigation & Offline Search)
+
+    public func saveDirectoryListing(siteID: UUID, dirPath: String, listing: DirectoryListing) throws {
+        guard let db else { throw DatabaseError.openFailed("数据库已关闭") }
+        let normDir = OpenListPath.normalize(dirPath)
+        try Self.execRaw(db, "BEGIN IMMEDIATE;")
+        do {
+            let delStmt = try prepare("DELETE FROM dir_index_entries WHERE site_id = ?1 AND dir_path = ?2;")
+            defer { sqlite3_finalize(delStmt) }
+            bindText(delStmt, 1, siteID.uuidString)
+            bindText(delStmt, 2, normDir)
+            guard sqlite3_step(delStmt) == SQLITE_DONE else {
+                throw DatabaseError.stepFailed(lastErrorMessage())
+            }
+
+            let insStmt = try prepare("""
+                INSERT OR REPLACE INTO dir_index_entries (
+                    site_id, dir_path, remote_path, name, is_dir, size,
+                    modified, created, sign, thumb, file_type, provider, can_write
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13);
+            """)
+            defer { sqlite3_finalize(insStmt) }
+
+            for item in listing.items {
+                sqlite3_reset(insStmt)
+                sqlite3_clear_bindings(insStmt)
+                bindText(insStmt, 1, siteID.uuidString)
+                bindText(insStmt, 2, normDir)
+                bindText(insStmt, 3, item.path)
+                bindText(insStmt, 4, item.name)
+                sqlite3_bind_int(insStmt, 5, item.isDir ? 1 : 0)
+                sqlite3_bind_int64(insStmt, 6, item.size)
+                bindOptionalDate(insStmt, 7, item.modified)
+                bindOptionalDate(insStmt, 8, item.created)
+                bindText(insStmt, 9, item.sign)
+                bindText(insStmt, 10, item.thumb)
+                sqlite3_bind_int(insStmt, 11, Int32(item.fileType))
+                bindOptionalText(insStmt, 12, item.provider ?? listing.provider)
+                sqlite3_bind_int(insStmt, 13, item.canWrite ? 1 : 0)
+                guard sqlite3_step(insStmt) == SQLITE_DONE else {
+                    throw DatabaseError.stepFailed(lastErrorMessage())
+                }
+            }
+
+            let metaStmt = try prepare("""
+                INSERT INTO dir_index_meta(site_id, dir_path, provider, can_write, indexed_at, item_count)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ON CONFLICT(site_id, dir_path) DO UPDATE SET
+                    provider = excluded.provider,
+                    can_write = excluded.can_write,
+                    indexed_at = excluded.indexed_at,
+                    item_count = excluded.item_count;
+            """)
+            defer { sqlite3_finalize(metaStmt) }
+            bindText(metaStmt, 1, siteID.uuidString)
+            bindText(metaStmt, 2, normDir)
+            bindText(metaStmt, 3, listing.provider)
+            sqlite3_bind_int(metaStmt, 4, listing.canWrite ? 1 : 0)
+            sqlite3_bind_double(metaStmt, 5, Date().timeIntervalSince1970)
+            sqlite3_bind_int(metaStmt, 6, Int32(listing.items.count))
+            guard sqlite3_step(metaStmt) == SQLITE_DONE else {
+                throw DatabaseError.stepFailed(lastErrorMessage())
+            }
+
+            try Self.execRaw(db, "COMMIT;")
+        } catch {
+            try? Self.execRaw(db, "ROLLBACK;")
+            throw error
+        }
+    }
+
+    public func fetchCachedDirectoryListing(
+        siteID: UUID,
+        dirPath: String
+    ) throws -> (listing: DirectoryListing, indexedAt: Date)? {
+        let normDir = OpenListPath.normalize(dirPath)
+        let metaStmt = try prepare("""
+            SELECT provider, can_write, indexed_at
+            FROM dir_index_meta
+            WHERE site_id = ?1 AND dir_path = ?2
+            LIMIT 1;
+        """)
+        defer { sqlite3_finalize(metaStmt) }
+        bindText(metaStmt, 1, siteID.uuidString)
+        bindText(metaStmt, 2, normDir)
+        guard sqlite3_step(metaStmt) == SQLITE_ROW else {
+            return nil
+        }
+        let provider = readText(metaStmt, 0) ?? ""
+        let canWrite = sqlite3_column_int(metaStmt, 1) != 0
+        let indexedAt = Date(timeIntervalSince1970: sqlite3_column_double(metaStmt, 2))
+
+        let rowsStmt = try prepare("""
+            SELECT remote_path, name, is_dir, size, modified, created, sign, thumb, file_type, provider, can_write, dir_path
+            FROM dir_index_entries
+            WHERE site_id = ?1 AND dir_path = ?2
+            ORDER BY is_dir DESC, name COLLATE NOCASE ASC;
+        """)
+        defer { sqlite3_finalize(rowsStmt) }
+        bindText(rowsStmt, 1, siteID.uuidString)
+        bindText(rowsStmt, 2, normDir)
+
+        var items: [RemoteFileItem] = []
+        while sqlite3_step(rowsStmt) == SQLITE_ROW {
+            if let item = readDirIndexEntry(rowsStmt) {
+                items.append(item)
+            }
+        }
+        let listing = DirectoryListing(
+            path: normDir,
+            items: items,
+            total: items.count,
+            provider: provider,
+            canWrite: canWrite
+        )
+        return (listing, indexedAt)
+    }
+
+    public func searchLocalIndex(
+        siteID: UUID,
+        parentPath: String = "/",
+        keywords: String,
+        limit: Int = 200
+    ) throws -> [RemoteFileItem] {
+        let trimmed = keywords.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let normParent = OpenListPath.normalize(parentPath)
+        let likePattern = "%\(trimmed)%"
+
+        let stmt: OpaquePointer
+        if normParent == "/" {
+            stmt = try prepare("""
+                SELECT remote_path, name, is_dir, size, modified, created, sign, thumb, file_type, provider, can_write, dir_path
+                FROM dir_index_entries
+                WHERE site_id = ?1 AND name LIKE ?2 ESCAPE '\\'
+                ORDER BY is_dir DESC, name COLLATE NOCASE ASC
+                LIMIT ?3;
+            """)
+            bindText(stmt, 1, siteID.uuidString)
+            bindText(stmt, 2, likePattern)
+            sqlite3_bind_int(stmt, 3, Int32(limit))
+        } else {
+            stmt = try prepare("""
+                SELECT remote_path, name, is_dir, size, modified, created, sign, thumb, file_type, provider, can_write, dir_path
+                FROM dir_index_entries
+                WHERE site_id = ?1 AND (dir_path = ?2 OR dir_path LIKE ?3) AND name LIKE ?4 ESCAPE '\\'
+                ORDER BY is_dir DESC, name COLLATE NOCASE ASC
+                LIMIT ?5;
+            """)
+            bindText(stmt, 1, siteID.uuidString)
+            bindText(stmt, 2, normParent)
+            bindText(stmt, 3, normParent + "/%")
+            bindText(stmt, 4, likePattern)
+            sqlite3_bind_int(stmt, 5, Int32(limit))
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        var results: [RemoteFileItem] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let item = readDirIndexEntry(stmt) {
+                results.append(item)
+            }
+        }
+        return results
+    }
+
+    /// Zero-network-call lookup of a folder's poster/cover image from the local SQLite directory index.
+    public func findFolderPosterInIndex(siteID: UUID, folderPath: String) throws -> RemoteFileItem? {
+        let normDir = OpenListPath.normalize(folderPath)
+        let stmt = try prepare("""
+            SELECT remote_path, name, is_dir, size, modified, created, sign, thumb, file_type, provider, can_write, dir_path
+            FROM dir_index_entries
+            WHERE site_id = ?1 AND dir_path = ?2 AND is_dir = 0
+            LIMIT 64;
+        """)
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, siteID.uuidString)
+        bindText(stmt, 2, normDir)
+
+        var images: [RemoteFileItem] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let item = readDirIndexEntry(stmt), MediaSidecarMatcher.isPosterImageFileName(item.name) {
+                images.append(item)
+            }
+        }
+        guard !images.isEmpty else { return nil }
+        // Priority: poster / cover / folder / *-poster / first photo
+        if let exact = images.first(where: {
+            let stem = ($0.name as NSString).deletingPathExtension.lowercased()
+            return stem == "poster" || stem == "folder" || stem == "cover" || stem.hasSuffix("-poster") || stem.hasSuffix("_poster")
+        }) {
+            return exact
+        }
+        return images.first
+    }
+
+    public func localIndexStats(siteID: UUID) throws -> (directoryCount: Int, itemCount: Int) {
+        let dStmt = try prepare("SELECT COUNT(*) FROM dir_index_meta WHERE site_id = ?1;")
+        defer { sqlite3_finalize(dStmt) }
+        bindText(dStmt, 1, siteID.uuidString)
+        let dirs = sqlite3_step(dStmt) == SQLITE_ROW ? Int(sqlite3_column_int64(dStmt, 0)) : 0
+
+        let iStmt = try prepare("SELECT COUNT(*) FROM dir_index_entries WHERE site_id = ?1;")
+        defer { sqlite3_finalize(iStmt) }
+        bindText(iStmt, 1, siteID.uuidString)
+        let items = sqlite3_step(iStmt) == SQLITE_ROW ? Int(sqlite3_column_int64(iStmt, 0)) : 0
+        return (dirs, items)
+    }
+
+    public func clearLocalIndex(siteID: UUID? = nil) throws {
+        if let siteID {
+            let s1 = try prepare("DELETE FROM dir_index_entries WHERE site_id = ?1;")
+            defer { sqlite3_finalize(s1) }
+            bindText(s1, 1, siteID.uuidString)
+            _ = sqlite3_step(s1)
+
+            let s2 = try prepare("DELETE FROM dir_index_meta WHERE site_id = ?1;")
+            defer { sqlite3_finalize(s2) }
+            bindText(s2, 1, siteID.uuidString)
+            _ = sqlite3_step(s2)
+        } else if let db {
+            try Self.execRaw(db, "DELETE FROM dir_index_entries; DELETE FROM dir_index_meta;")
+        }
+    }
+
+    private func readDirIndexEntry(_ stmt: OpaquePointer) -> RemoteFileItem? {
+        guard let remotePath = readText(stmt, 0),
+              let name = readText(stmt, 1) else { return nil }
+        return RemoteFileItem(
+            name: name,
+            path: remotePath,
+            parentPath: readText(stmt, 11),
+            size: sqlite3_column_int64(stmt, 3),
+            isDir: sqlite3_column_int(stmt, 2) != 0,
+            modified: readOptionalDate(stmt, 4),
+            created: readOptionalDate(stmt, 5),
+            sign: readText(stmt, 6) ?? "",
+            thumb: readText(stmt, 7) ?? "",
+            fileType: Int(sqlite3_column_int(stmt, 8)),
+            hashInfo: [:],
+            provider: readText(stmt, 9),
+            rawURL: nil,
+            canWrite: sqlite3_column_int(stmt, 10) != 0
+        )
     }
 
     // MARK: - Helpers

@@ -146,4 +146,72 @@ struct OpenListSyncEngineTests {
         #expect(FileManager.default.fileExists(atPath: localSyncDir.appendingPathComponent("notes.txt").path))
         #expect(FileManager.default.fileExists(atPath: localSyncDir.appendingPathComponent("cloud.txt").path))
     }
+
+    @Test("Live folder sync auto-creates missing remote root and handles Chinese filenames cleanly")
+    func liveSyncAutoCreatesRemoteRootAndChineseNames() async throws {
+        guard FileManager.default.isExecutableFile(atPath: Self.openListBinaryURL.path) else {
+            return
+        }
+        let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("sync-cjk-\(UUID().uuidString)")
+        let dataDir = tmpRoot.appendingPathComponent("data", isDirectory: true)
+        let mountDir = tmpRoot.appendingPathComponent("remote_mount", isDirectory: true)
+        let localSyncDir = tmpRoot.appendingPathComponent("local_sync", isDirectory: true)
+        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: mountDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: localSyncDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let port = Int.random(in: 26801...27400)
+        let container = SharedContainer(rootURL: tmpRoot.appendingPathComponent("container"))
+        let db = try MetadataDatabase(databaseURL: container.databaseURL)
+        let svc = OpenListProcessManager(container: container, customBinaryURL: Self.openListBinaryURL, dataDirectoryURL: dataDir)
+
+        do {
+            try await svc.start(port: port, allowLAN: false, initialAdminPassword: "CJKTest#2026")
+        } catch {
+            if ProcessInfo.processInfo.environment["OPENLIST_REQUIRE_LIVE"] == "1" {
+                throw error
+            }
+            return
+        }
+        defer { Task { await svc.stop() } }
+
+        let siteID = UUID()
+        let client = OpenListClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!)
+        _ = try await client.login(username: "admin", password: "CJKTest#2026")
+        _ = try await client.createLocalStorage(mountPath: "/syncdrive", rootFolderPath: mountDir.path)
+
+        let engine = SyncEngine(database: db, container: container)
+        await engine.registerClient(client, for: siteID)
+
+        // Seed a local Chinese-named file, targeting a remote subfolder that does NOT exist yet!
+        try Data("本地中文内容-2026".utf8).write(to: localSyncDir.appendingPathComponent("中文测试报告.txt"))
+        let task = FolderSyncTask(
+            siteID: siteID,
+            name: "中文目录同步",
+            localFolderPath: localSyncDir.path,
+            remoteFolderPath: "/syncdrive/自动创建的目录/子目录",
+            direction: .bidirectional
+        )
+        try await engine.addFolderSyncTask(task)
+
+        // Pass 1: Should auto-create `/syncdrive/自动创建的目录/子目录` and upload `中文测试报告.txt`!
+        let s1 = try await engine.runFolderSync(task: task, forceRemoteRefresh: true)
+        #expect(s1.isFullyClean)
+        #expect(s1.uploadedCount == 1)
+
+        // Verify persisted task status updated cleanly (never stuck at "等待首次同步")
+        let savedTasks = try await db.fetchFolderSyncTasks()
+        #expect(savedTasks.first?.lastStatus.contains("已同步") == true)
+
+        // Pass 2: Put a Chinese-named file on the remote side and verify download works with zero double-encoding 404!
+        let remoteTargetDir = mountDir.appendingPathComponent("自动创建的目录/子目录", isDirectory: true)
+        try Data("云端中文内容-2026".utf8).write(to: remoteTargetDir.appendingPathComponent("云端电影 说明.txt"))
+
+        let s2 = try await engine.runFolderSync(task: task, forceRemoteRefresh: true)
+        #expect(s2.isFullyClean)
+        #expect(s2.downloadedCount == 1)
+        let downloadedText = try String(contentsOf: localSyncDir.appendingPathComponent("云端电影 说明.txt"), encoding: .utf8)
+        #expect(downloadedText == "云端中文内容-2026")
+    }
 }

@@ -26,9 +26,9 @@ public enum SyncEngineError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .overlappingFileProviderDirectory(let path):
-            return "禁止对 File Provider 管理的云盘目录 (\(path)) 创建重复的本地目录同步任务"
+            return "本地目录冲突或不允许同步：\(path)"
         case .clientNotRegistered(let id):
-            return "站点 (\(id.uuidString)) 尚未连接"
+            return "目标站点 (\(id.uuidString.prefix(8))) 尚未连接，请先启动本地服务或检查远程站点连接"
         case .massDeleteGuardTriggered(let count, let total):
             return "触发大规模删除保护：检测到 \(count)/\(total) 个文件待删除，同步已自动暂停等待人工确认"
         }
@@ -36,7 +36,8 @@ public enum SyncEngineError: Error, LocalizedError, Sendable {
 }
 
 /// Persistent, standalone bidirectional Sync Engine built over OpenListClient & SQLite MetadataDatabase.
-/// Coordinates FSEvents local folder sync tasks without ever colliding with File Provider domains.
+/// Features per-task re-entrancy locking, FSEvents self-write suppression, auto-creation of missing
+/// remote sync roots, live task status reporting, conflict copy preservation, and mass-delete protection.
 public actor SyncEngine {
     public let database: MetadataDatabase
     public let container: SharedContainer
@@ -45,11 +46,16 @@ public actor SyncEngine {
 
     private var clients: [UUID: OpenListClient] = [:]
     private var watchers: [UUID: LocalFSEventsWatcher] = [:]
+    private var runningTaskIDs: Set<UUID> = []
+    private var pendingRerunTaskIDs: Set<UUID> = []
+    private var recentlyWrittenLocalPaths: [String: Date] = [:]
+
     private var status: SyncEngineStatus = .idle
     private var isPausedByUser: Bool = false
     private var settings: AppSettings = AppSettings()
     private var approvedMassDeleteTaskIDs: Set<UUID> = []
     private var onStatusChanged: (@Sendable (SyncEngineStatus) -> Void)?
+    private var onTaskUpdated: (@Sendable (FolderSyncTask, Bool) -> Void)?
 
     public init(database: MetadataDatabase, container: SharedContainer) {
         self.database = database
@@ -62,6 +68,10 @@ public actor SyncEngine {
         self.onStatusChanged = callback
     }
 
+    public func setTaskUpdatedCallback(_ callback: (@Sendable (FolderSyncTask, Bool) -> Void)?) {
+        self.onTaskUpdated = callback
+    }
+
     public func updateSettings(_ newSettings: AppSettings) {
         self.settings = newSettings
     }
@@ -71,6 +81,7 @@ public actor SyncEngine {
     }
 
     public func currentStatus() -> SyncEngineStatus { status }
+    public func activeTaskIDsSnapshot() -> Set<UUID> { runningTaskIDs }
 
     public func pause() {
         isPausedByUser = true
@@ -98,15 +109,35 @@ public actor SyncEngine {
         guard validation.valid else {
             throw SyncEngineError.overlappingFileProviderDirectory(validation.reason ?? task.localFolderPath)
         }
+        try FileManager.default.createDirectory(
+            at: URL(fileURLWithPath: task.localFolderPath, isDirectory: true),
+            withIntermediateDirectories: true
+        )
         try await database.saveFolderSyncTask(task)
         if task.enabled {
             startWatcher(for: task)
         }
     }
 
+    public func setFolderSyncTaskEnabled(id: UUID, enabled: Bool) async throws {
+        let tasks = try await database.fetchFolderSyncTasks()
+        guard var task = tasks.first(where: { $0.id == id }) else { return }
+        task.enabled = enabled
+        task.lastStatus = enabled ? "已启用，等待同步" : "已停用"
+        try await database.saveFolderSyncTask(task)
+        onTaskUpdated?(task, false)
+        if enabled {
+            startWatcher(for: task)
+        } else {
+            watchers[id]?.stop()
+            watchers.removeValue(forKey: id)
+        }
+    }
+
     public func removeFolderSyncTask(id: UUID) async throws {
         watchers[id]?.stop()
         watchers.removeValue(forKey: id)
+        pendingRerunTaskIDs.remove(id)
         try await database.deleteFolderSyncTask(id: id)
     }
 
@@ -126,46 +157,103 @@ public actor SyncEngine {
 
     private func startWatcher(for task: FolderSyncTask) {
         watchers[task.id]?.stop()
-        let watcher = LocalFSEventsWatcher(path: task.localFolderPath) { [weak self] _ in
+        let taskID = task.id
+        let watcher = LocalFSEventsWatcher(path: task.localFolderPath) { [weak self] changedPaths in
             Task {
-                _ = try? await self?.runFolderSync(task: task, forceRemoteRefresh: false)
+                await self?.handleFSEvents(for: taskID, changedPaths: changedPaths)
             }
         }
         watcher.start()
         watchers[task.id] = watcher
     }
 
+    private func handleFSEvents(for taskID: UUID, changedPaths: [String]) async {
+        guard !isPausedByUser else { return }
+        pruneExpiredSelfWrites()
+
+        // Filter out events triggered purely by our own recent downloads / temp files
+        let meaningful = changedPaths.filter { raw in
+            let std = URL(fileURLWithPath: raw).standardizedFileURL.path
+            if raw.contains(".openlistdrive.tmp") { return false }
+            if let ts = recentlyWrittenLocalPaths[std], Date().timeIntervalSince(ts) < 3.0 {
+                return false
+            }
+            return true
+        }
+        guard !meaningful.isEmpty else { return }
+
+        guard let tasks = try? await database.fetchFolderSyncTasks(),
+              let latestTask = tasks.first(where: { $0.id == taskID && $0.enabled }) else {
+            return
+        }
+
+        _ = try? await runFolderSync(task: latestTask, forceRemoteRefresh: false)
+    }
+
     // MARK: - Bidirectional Folder Sync Algorithm
 
     /// Executes one full, deterministic, crash-recoverable sync cycle for a standalone `FolderSyncTask`.
-    /// Enforces:
-    /// - Ignore rules & selective subpaths
-    /// - Network/server errors NEVER trigger local deletions
-    /// - Auth expiry pauses sync immediately
-    /// - Mass-delete safety guard pauses sync before deleting large batches
-    /// - Conflict copy preservation (never silently overwrites local edits)
-    /// - Post-upload confirmation before marking `.synced`
     public func runFolderSync(task: FolderSyncTask, forceRemoteRefresh: Bool = true) async throws -> SyncCycleSummary {
-        guard !isPausedByUser else {
+        // Coalesce concurrent triggers for the same task instead of overlapping!
+        if runningTaskIDs.contains(task.id) {
+            pendingRerunTaskIDs.insert(task.id)
             return SyncCycleSummary(
                 uploadedCount: 0, downloadedCount: 0, deletedLocalCount: 0, deletedRemoteCount: 0,
                 conflictCount: 0, skippedErrorCount: 0, blockedByMassDeleteGuard: false,
                 blockedByAuthExpiry: false, completedAt: Date()
             )
         }
+
+        if isPausedByUser {
+            await persistTaskStatus(task, statusText: "同步已暂停（请点击恢复同步）", isRunning: false)
+            return SyncCycleSummary(
+                uploadedCount: 0, downloadedCount: 0, deletedLocalCount: 0, deletedRemoteCount: 0,
+                conflictCount: 0, skippedErrorCount: 0, blockedByMassDeleteGuard: false,
+                blockedByAuthExpiry: false, completedAt: Date()
+            )
+        }
+
         let validation = LocalSyncPathValidator.validatePath(task.localFolderPath)
         guard validation.valid else {
-            throw SyncEngineError.overlappingFileProviderDirectory(validation.reason ?? task.localFolderPath)
+            let reason = validation.reason ?? task.localFolderPath
+            await persistTaskStatus(task, statusText: "配置无效：\(reason)", isRunning: false)
+            throw SyncEngineError.overlappingFileProviderDirectory(reason)
         }
+
         guard let client = clients[task.siteID] else {
+            await persistTaskStatus(task, statusText: "站点未连接，请检查服务器状态后重试", isRunning: false)
             throw SyncEngineError.clientNotRegistered(task.siteID)
         }
 
-        setStatus(.syncing)
-        let localRoot = URL(fileURLWithPath: task.localFolderPath, isDirectory: true)
-        try FileManager.default.createDirectory(at: localRoot, withIntermediateDirectories: true)
+        runningTaskIDs.insert(task.id)
+        defer {
+            runningTaskIDs.remove(task.id)
+            if pendingRerunTaskIDs.remove(task.id) != nil {
+                let rerunID = task.id
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    guard let self else { return }
+                    if let tasks = try? await self.database.fetchFolderSyncTasks(),
+                       let latest = tasks.first(where: { $0.id == rerunID && $0.enabled }) {
+                        _ = try? await self.runFolderSync(task: latest, forceRemoteRefresh: false)
+                    }
+                }
+            }
+        }
 
-        // 1. Fetch remote listing (if this fails due to network/auth/5xx, abort WITHOUT deleting any local file!)
+        setStatus(.syncing)
+        await persistTaskStatus(task, statusText: "正在扫描本地与云端目录…", isRunning: true)
+
+        let localRoot = URL(fileURLWithPath: task.localFolderPath, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: localRoot, withIntermediateDirectories: true)
+        } catch {
+            await persistTaskStatus(task, statusText: "无法访问本地目录：\(error.localizedDescription)", isRunning: false)
+            setStatus(.error)
+            throw error
+        }
+
+        // 1. Fetch remote listing (auto-create remote root directory if missing & writable; NEVER delete local files on failure!)
         let remoteEntries: [String: RemoteFileItem]
         do {
             remoteEntries = try await collectRemoteTree(
@@ -175,8 +263,42 @@ public actor SyncEngine {
                 ignorePatterns: task.ignorePatterns,
                 refresh: forceRemoteRefresh
             )
+        } catch OpenListError.notFound {
+            if task.direction != .downloadOnly {
+                do {
+                    try await ensureRemoteDirectoryChain(client: client, remoteDir: task.remoteFolderPath)
+                    remoteEntries = [:]
+                } catch {
+                    let msg = "云端目录「\(task.remoteFolderPath)」不存在且无法创建（请确认路径位于已挂载存储下）：\(error.localizedDescription)"
+                    await persistTaskStatus(task, statusText: msg, isRunning: false)
+                    setStatus(.error)
+                    try? await database.appendAuditLog(
+                        siteID: task.siteID,
+                        category: "Sync",
+                        action: "RemoteRootCreateFailed",
+                        targetPath: task.remoteFolderPath,
+                        outcome: "error",
+                        detail: msg
+                    )
+                    return SyncCycleSummary(
+                        uploadedCount: 0, downloadedCount: 0, deletedLocalCount: 0, deletedRemoteCount: 0,
+                        conflictCount: 0, skippedErrorCount: 1, blockedByMassDeleteGuard: false,
+                        blockedByAuthExpiry: false, completedAt: Date()
+                    )
+                }
+            } else {
+                let msg = "云端目录「\(task.remoteFolderPath)」不存在，无法执行单向下载"
+                await persistTaskStatus(task, statusText: msg, isRunning: false)
+                setStatus(.error)
+                return SyncCycleSummary(
+                    uploadedCount: 0, downloadedCount: 0, deletedLocalCount: 0, deletedRemoteCount: 0,
+                    conflictCount: 0, skippedErrorCount: 1, blockedByMassDeleteGuard: false,
+                    blockedByAuthExpiry: false, completedAt: Date()
+                )
+            }
         } catch let olErr as OpenListError where olErr.isAuthFailure {
             setStatus(.pausedAuthExpired)
+            await persistTaskStatus(task, statusText: "站点认证已失效，请重新认证", isRunning: false)
             try? await database.appendAuditLog(
                 siteID: task.siteID,
                 category: "Sync",
@@ -192,6 +314,8 @@ public actor SyncEngine {
             )
         } catch {
             // Network/server error -> NEVER delete local files, NEVER report "All Synced"!
+            let msg = "云端读取失败（已保护本地文件）：\(error.localizedDescription)"
+            await persistTaskStatus(task, statusText: msg, isRunning: false)
             setStatus(error is OpenListError ? .offline : .error)
             try? await database.appendAuditLog(
                 siteID: task.siteID,
@@ -199,7 +323,7 @@ public actor SyncEngine {
                 action: "RemoteScanFailed",
                 targetPath: task.remoteFolderPath,
                 outcome: "error",
-                detail: "远程目录读取失败，已保护本地文件不被删除: \(error.localizedDescription)"
+                detail: msg
             )
             return SyncCycleSummary(
                 uploadedCount: 0, downloadedCount: 0, deletedLocalCount: 0, deletedRemoteCount: 0,
@@ -235,13 +359,11 @@ public actor SyncEngine {
             let baseline = baselineByRelPath[rel]
 
             if let localInfo, remoteInfo == nil, let baseline {
-                // Previously synced, now missing on remote -> candidate local delete (ONLY in bidirectional or downloadOnly!)
                 let localModifiedSinceSync = isLocalModified(localInfo: localInfo, baseline: baseline)
                 if !localModifiedSinceSync && (task.direction == .bidirectional || task.direction == .downloadOnly) {
                     pendingLocalDeletes.append((rel, localInfo.url, baseline))
                 }
             } else if localInfo == nil, let remoteInfo, !remoteInfo.isDir, let baseline {
-                // Previously synced, now deleted locally -> candidate remote delete (NEVER in autoBackup or downloadOnly!)
                 let remoteModifiedSinceSync = remoteInfo.contentVersionFingerprint != baseline.contentVersion
                 if !remoteModifiedSinceSync && (task.direction == .bidirectional || task.direction == .uploadOnly) {
                     pendingRemoteDeletes.append((rel, remoteInfo, baseline))
@@ -258,6 +380,11 @@ public actor SyncEngine {
 
         if exceedsThreshold && !approvedMassDeleteTaskIDs.contains(task.id) {
             setStatus(.pausedMassDeleteGuard)
+            await persistTaskStatus(
+                task,
+                statusText: "已触发安全保护：拦截 \(totalPendingDeletes) 个批量删除，等待确认",
+                isRunning: false
+            )
             try? await database.appendAuditLog(
                 siteID: task.siteID,
                 category: "SyncSafety",
@@ -281,10 +408,13 @@ public actor SyncEngine {
         var deletedRemote = 0
         var conflicts = 0
         var errors = 0
+        var lastErrorSample: String?
 
-        // Ensure remote directories exist before uploading files
         let fm = FileManager.default
-        for rel in allRelPaths.sorted() {
+        let sortedRels = allRelPaths.sorted()
+        let totalCandidates = sortedRels.count
+
+        for (index, rel) in sortedRels.enumerated() {
             let localInfo = localFiles[rel]
             let remoteInfo = remoteEntries[rel]
             let baseline = baselineByRelPath[rel]
@@ -296,6 +426,7 @@ public actor SyncEngine {
                 case let (local?, nil, nil):
                     // New local file -> Upload
                     guard task.direction != .downloadOnly else { continue }
+                    await emitLiveProgress(task, text: "正在上传 (\(index + 1)/\(totalCandidates))：\(local.url.lastPathComponent)")
                     try await ensureRemoteParentDirs(client: client, remotePath: fullRemotePath, root: task.remoteFolderPath)
                     let confirmed = try await client.uploadFileStream(
                         localFileURL: local.url,
@@ -308,11 +439,14 @@ public actor SyncEngine {
                 case let (nil, remote?, nil):
                     // New remote file -> Download (skipped in uploadOnly and autoBackup)
                     guard !remote.isDir, task.direction == .bidirectional || task.direction == .downloadOnly else { continue }
+                    await emitLiveProgress(task, text: "正在下载 (\(index + 1)/\(totalCandidates))：\(remote.name)")
+                    markSelfWrite(localURL)
                     let downloadedMeta = try await client.downloadFileStream(
                         remotePath: remote.path,
                         destinationURL: localURL,
                         verifyChecksum: settings.verifyChecksumWhenSupported
                     )
+                    markSelfWrite(localURL)
                     try await recordSyncedState(siteID: task.siteID, remote: downloadedMeta, localURL: localURL)
                     downloaded += 1
 
@@ -322,8 +456,9 @@ public actor SyncEngine {
                     let remoteChanged = remote.contentVersionFingerprint != baseline.contentVersion
 
                     if localChanged && remoteChanged {
-                        // BOTH changed -> Conflict! Preserve local conflict copy, then download remote to original path.
+                        await emitLiveProgress(task, text: "处理并发冲突：\(local.url.lastPathComponent)")
                         let conflictURL = try ConflictResolver.preserveLocalConflictCopy(at: local.url)
+                        markSelfWrite(conflictURL)
                         let conflictRemotePath = OpenListPath.joining(
                             OpenListPath.parent(of: fullRemotePath),
                             conflictURL.lastPathComponent
@@ -335,11 +470,13 @@ public actor SyncEngine {
                                 verifyChecksum: settings.verifyChecksumWhenSupported
                             )
                         }
+                        markSelfWrite(local.url)
                         let downloadedMeta = try await client.downloadFileStream(
                             remotePath: remote.path,
                             destinationURL: local.url,
                             verifyChecksum: settings.verifyChecksumWhenSupported
                         )
+                        markSelfWrite(local.url)
                         try await recordSyncedState(siteID: task.siteID, remote: downloadedMeta, localURL: local.url)
                         let conflictRec = SyncConflictRecord(
                             siteID: task.siteID,
@@ -350,6 +487,7 @@ public actor SyncEngine {
                         try await database.saveConflict(conflictRec)
                         conflicts += 1
                     } else if localChanged && task.direction != .downloadOnly {
+                        await emitLiveProgress(task, text: "上传更新：\(local.url.lastPathComponent)")
                         let confirmed = try await client.uploadFileStream(
                             localFileURL: local.url,
                             remotePath: fullRemotePath,
@@ -357,12 +495,15 @@ public actor SyncEngine {
                         )
                         try await recordSyncedState(siteID: task.siteID, remote: confirmed, localURL: local.url)
                         uploaded += 1
-                    } else if remoteChanged && task.direction != .uploadOnly {
+                    } else if remoteChanged && task.direction != .uploadOnly && task.direction != .autoBackup {
+                        await emitLiveProgress(task, text: "下载更新：\(remote.name)")
+                        markSelfWrite(local.url)
                         let downloadedMeta = try await client.downloadFileStream(
                             remotePath: remote.path,
                             destinationURL: local.url,
                             verifyChecksum: settings.verifyChecksumWhenSupported
                         )
+                        markSelfWrite(local.url)
                         try await recordSyncedState(siteID: task.siteID, remote: downloadedMeta, localURL: local.url)
                         downloaded += 1
                     }
@@ -371,7 +512,6 @@ public actor SyncEngine {
                     // Both exist with no baseline (initial sync join)
                     guard !remote.isDir else { continue }
                     if local.size == remote.size {
-                        // Same size: if driver provides hash, verify equality before assuming synced
                         if let rHash = remote.preferredHash {
                             let same = (try? ChecksumVerifier.verify(
                                 fileURL: local.url,
@@ -389,11 +529,14 @@ public actor SyncEngine {
                     }
                     // Differing contents without baseline -> preserve local conflict copy safely!
                     let conflictURL = try ConflictResolver.preserveLocalConflictCopy(at: local.url)
+                    markSelfWrite(conflictURL)
+                    markSelfWrite(local.url)
                     let downloadedMeta = try await client.downloadFileStream(
                         remotePath: remote.path,
                         destinationURL: local.url,
                         verifyChecksum: settings.verifyChecksumWhenSupported
                     )
+                    markSelfWrite(local.url)
                     try await recordSyncedState(siteID: task.siteID, remote: downloadedMeta, localURL: local.url)
                     try await database.saveConflict(SyncConflictRecord(
                         siteID: task.siteID,
@@ -404,9 +547,7 @@ public actor SyncEngine {
                     conflicts += 1
 
                 case let (local?, nil, baseline?):
-                    // Remote deleted, local still present
                     if isLocalModified(localInfo: local, baseline: baseline) || task.direction == .autoBackup {
-                        // Protect user's local edits (or autoBackup policy): re-upload instead of deleting!
                         if task.direction != .downloadOnly {
                             try await ensureRemoteParentDirs(client: client, remotePath: fullRemotePath, root: task.remoteFolderPath)
                             let confirmed = try await client.uploadFileStream(
@@ -418,26 +559,25 @@ public actor SyncEngine {
                             uploaded += 1
                         }
                     } else if task.direction == .bidirectional || task.direction == .downloadOnly {
+                        markSelfWrite(local.url)
                         try fm.removeItem(at: local.url)
                         try await database.deleteItem(id: baseline.id)
                         deletedLocal += 1
                     }
 
                 case let (nil, remote?, baseline?):
-                    // Local deleted, remote still present
                     guard !remote.isDir else { continue }
-                    if task.direction == .autoBackup {
-                        // Auto-backup NEVER deletes remote files when local is deleted!
-                        continue
-                    }
+                    if task.direction == .autoBackup { continue }
                     let remoteChanged = remote.contentVersionFingerprint != baseline.contentVersion
                     if remoteChanged {
                         if task.direction == .bidirectional || task.direction == .downloadOnly {
+                            markSelfWrite(localURL)
                             let downloadedMeta = try await client.downloadFileStream(
                                 remotePath: remote.path,
                                 destinationURL: localURL,
                                 verifyChecksum: settings.verifyChecksumWhenSupported
                             )
+                            markSelfWrite(localURL)
                             try await recordSyncedState(siteID: task.siteID, remote: downloadedMeta, localURL: localURL)
                             downloaded += 1
                         }
@@ -458,6 +598,7 @@ public actor SyncEngine {
                 }
             } catch let olErr as OpenListError where olErr.isAuthFailure {
                 setStatus(.pausedAuthExpired)
+                await persistTaskStatus(task, statusText: "同步中断：站点认证已失效", isRunning: false)
                 return SyncCycleSummary(
                     uploadedCount: uploaded, downloadedCount: downloaded, deletedLocalCount: deletedLocal,
                     deletedRemoteCount: deletedRemote, conflictCount: conflicts, skippedErrorCount: errors + 1,
@@ -465,19 +606,45 @@ public actor SyncEngine {
                 )
             } catch {
                 errors += 1
+                lastErrorSample = error.localizedDescription
                 DiagnosticLogger.shared.error("SyncEngine", "Failed syncing \(rel): \(error.localizedDescription)")
+                try? await database.appendAuditLog(
+                    siteID: task.siteID,
+                    category: "Sync",
+                    action: "FileSyncError",
+                    targetPath: fullRemotePath,
+                    outcome: "error",
+                    detail: error.localizedDescription
+                )
             }
         }
 
-        // Update task metadata
-        var updatedTask = task
-        updatedTask.lastSyncAt = Date()
-        updatedTask.lastStatus = errors == 0
-            ? "已同步（↑\(uploaded) ↓\(downloaded) 冲突\(conflicts)）"
-            : "部分失败（\(errors) 个错误）"
-        try? await database.saveFolderSyncTask(updatedTask)
+        // Persist final task status & notify UI immediately!
+        let timeStr = Date().formatted(date: .omitted, time: .shortened)
+        let finalStatus: String
+        if errors == 0 {
+            if uploaded == 0 && downloaded == 0 && deletedLocal == 0 && deletedRemote == 0 && conflicts == 0 {
+                finalStatus = "已是最新（共 \(localFiles.count) 个本地文件 · \(timeStr)）"
+            } else {
+                finalStatus = "已同步（↑\(uploaded) ↓\(downloaded) 删除\(deletedLocal + deletedRemote) 冲突\(conflicts) · \(timeStr)）"
+            }
+        } else {
+            finalStatus = "部分失败（\(errors) 个错误：\(lastErrorSample ?? "请查看审计日志")）"
+        }
 
-        // NEVER report `.idle` ("All Synced") if any error occurred or unuploaded items remain!
+        await persistTaskStatus(task, statusText: finalStatus, isRunning: false, syncedAt: Date())
+
+        if uploaded > 0 || downloaded > 0 || deletedLocal > 0 || deletedRemote > 0 || conflicts > 0 {
+            try? await database.appendAuditLog(
+                siteID: task.siteID,
+                category: "Sync",
+                action: "CycleCompleted",
+                targetPath: task.remoteFolderPath,
+                outcome: errors == 0 ? "success" : "partial",
+                detail: "任务「\(task.name)」\(finalStatus)"
+            )
+        }
+
         let remainingUnuploaded = (try? await database.fetchItemsWithUnuploadedChanges(siteID: task.siteID)) ?? []
         if errors > 0 || !remainingUnuploaded.isEmpty {
             setStatus(.error)
@@ -499,6 +666,31 @@ public actor SyncEngine {
     }
 
     // MARK: - Helpers
+
+    private func persistTaskStatus(_ task: FolderSyncTask, statusText: String, isRunning: Bool, syncedAt: Date? = nil) async {
+        var updated = task
+        updated.lastStatus = statusText
+        if let syncedAt {
+            updated.lastSyncAt = syncedAt
+        }
+        try? await database.saveFolderSyncTask(updated)
+        onTaskUpdated?(updated, isRunning)
+    }
+
+    private func emitLiveProgress(_ task: FolderSyncTask, text: String) async {
+        var transient = task
+        transient.lastStatus = text
+        onTaskUpdated?(transient, true)
+    }
+
+    private func markSelfWrite(_ url: URL) {
+        recentlyWrittenLocalPaths[url.standardizedFileURL.path] = Date()
+    }
+
+    private func pruneExpiredSelfWrites() {
+        let now = Date()
+        recentlyWrittenLocalPaths = recentlyWrittenLocalPaths.filter { now.timeIntervalSince($0.value) < 5.0 }
+    }
 
     private struct LocalFileEntry {
         let url: URL
@@ -567,6 +759,30 @@ public actor SyncEngine {
         return result
     }
 
+    /// Ensures the remote root folder chain itself exists (e.g. `/local/Backup/Documents`).
+    private func ensureRemoteDirectoryChain(client: OpenListClient, remoteDir: String) async throws {
+        let norm = OpenListPath.normalize(remoteDir)
+        guard norm != "/" else { return }
+        let parts = norm.split(separator: "/").map(String.init)
+        var current = ""
+        for part in parts {
+            current += "/\(part)"
+            if (try? await client.getItem(path: current)) != nil {
+                continue
+            }
+            do {
+                try await client.mkdir(path: current)
+            } catch OpenListError.alreadyExists {
+                continue
+            } catch {
+                if (try? await client.getItem(path: current)) != nil {
+                    continue
+                }
+                throw error
+            }
+        }
+    }
+
     private func ensureRemoteParentDirs(client: OpenListClient, remotePath: String, root: String) async throws {
         let parent = OpenListPath.parent(of: remotePath)
         let normRoot = OpenListPath.normalize(root)
@@ -580,7 +796,6 @@ public actor SyncEngine {
             } catch OpenListError.alreadyExists {
                 continue
             } catch {
-                // Ignore if already exists on drivers that return generic 500 for existing dir
                 if (try? await client.getItem(path: current)) != nil {
                     continue
                 }

@@ -23,6 +23,7 @@ struct FileBrowserView: View {
     @ViewState private var sortOrder: FileSortOrder = .name
     @ViewState private var sortDescending: Bool = false
     @ViewState private var showInspector: Bool = true
+    @ViewState private var revealHiddenSidecars: Bool = false
     @ViewState private var hoveredPath: String?
     @ViewState private var showNewFolderAlert = false
     @ViewState private var newFolderName = ""
@@ -35,8 +36,16 @@ struct FileBrowserView: View {
     @ViewState private var previewTarget: RemoteFileItem?
     @ViewState private var isDropTargeted = false
 
+    private var mediaSidecarAnalysis: MediaSidecarAnalysis {
+        MediaSidecarMatcher.analyze(
+            coordinator.directoryItems,
+            enabled: coordinator.settings.enableSmartMediaSidecars,
+            hideMatchedSidecars: !revealHiddenSidecars
+        )
+    }
+
     private var sortedItems: [RemoteFileItem] {
-        let items = coordinator.directoryItems
+        let items = mediaSidecarAnalysis.visibleItems
         return items.sorted { a, b in
             if a.isDir != b.isDir { return a.isDir && !b.isDir }
             let asc: Bool
@@ -145,7 +154,10 @@ struct FileBrowserView: View {
             .frame(minWidth: 560)
 
             if showInspector {
-                FileInspectorPane(coordinator: coordinator) { item in
+                FileInspectorPane(
+                    coordinator: coordinator,
+                    mediaSidecarAnalysis: mediaSidecarAnalysis
+                ) { item in
                     previewTarget = item
                 }
                 .frame(minWidth: 256, idealWidth: 286, maxWidth: 340)
@@ -208,6 +220,24 @@ struct FileBrowserView: View {
                     Task { await coordinator.loadDirectory(path: coordinator.currentPath, recordHistory: false, refresh: true) }
                 } label: {
                     Label("刷新", systemImage: "arrow.clockwise")
+                }
+
+                if coordinator.settings.enableLocalDirectoryIndex, coordinator.selectedSite?.isWebDAV != true {
+                    Button {
+                        if coordinator.isBuildingLocalIndex {
+                            coordinator.stopLocalDirectoryIndexing()
+                        } else {
+                            coordinator.startLocalDirectoryIndexing(fromPath: coordinator.currentPath)
+                        }
+                    } label: {
+                        Label(
+                            coordinator.isBuildingLocalIndex ? "停止索引" : "本地索引",
+                            systemImage: coordinator.isBuildingLocalIndex ? "stop.circle.fill" : "bolt.horizontal.circle"
+                        )
+                    }
+                    .help(coordinator.isBuildingLocalIndex
+                        ? "停止后台建立本地目录索引"
+                        : "在后台为当前目录树建立 SQLite 本地索引，大幅加速子文件夹切换与离线搜索")
                 }
 
                 if let site = coordinator.selectedSite {
@@ -327,6 +357,51 @@ struct FileBrowserView: View {
                     .onChange(of: coordinator.searchScopeGlobal) { _, _ in
                         Task { await coordinator.performSearch() }
                     }
+            }
+
+            if coordinator.isRefreshingDirectoryInBackground {
+                ProgressView()
+                    .controlSize(.mini)
+                    .help("正在后台刷新目录最新变更")
+            }
+
+            if coordinator.isBuildingLocalIndex {
+                HStack(spacing: 5) {
+                    ProgressView().controlSize(.mini)
+                    Text(coordinator.localIndexProgressText)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(Color.accentColor.opacity(0.10), in: Capsule())
+            } else if coordinator.settings.enableLocalDirectoryIndex && coordinator.localIndexDirectoryCount > 0 {
+                Text("本地索引 \(coordinator.localIndexItemCount) 项")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(Color.primary.opacity(0.05), in: Capsule())
+                    .help("已本地缓存 \(coordinator.localIndexDirectoryCount) 个目录，切换瞬间响应")
+            }
+
+            if mediaSidecarAnalysis.hiddenCount > 0 {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        revealHiddenSidecars.toggle()
+                    }
+                } label: {
+                    StatusBadge(
+                        revealHiddenSidecars
+                            ? "显示中 (\(mediaSidecarAnalysis.hiddenCount) NFO/海报)"
+                            : "已隐藏 \(mediaSidecarAnalysis.hiddenCount) NFO/海报",
+                        color: .purple,
+                        systemImage: revealHiddenSidecars ? "eye.fill" : "sparkles"
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("视频已自动使用同名海报作为缩略图；点击可临时显示或隐藏配对的 NFO 与海报文件")
             }
 
             Text("\(sortedItems.count) 项")
@@ -500,6 +575,9 @@ struct FileBrowserView: View {
 
     private var gridContent: some View {
         let activeClient = coordinator.selectedSite.flatMap { coordinator.client(for: $0.id) }
+        let siteID = coordinator.selectedSite?.id
+        let analysis = mediaSidecarAnalysis
+        let allowVideoFrames = coordinator.settings.enableVideoFrameThumbnails
         return ScrollView {
             LazyVGrid(
                 columns: [GridItem(.adaptive(minimum: 154, maximum: 184), spacing: 18)],
@@ -508,12 +586,21 @@ struct FileBrowserView: View {
                 ForEach(sortedItems) { item in
                     let isSelected = coordinator.selectedItemPaths.contains(item.path)
                     let isHovered = hoveredPath == item.path
+                    let pairedPoster = analysis.poster(forVideoPath: item.path)
 
                     VStack(spacing: 9) {
                         ZStack(alignment: .topTrailing) {
-                            MediaThumbnailView(item: item, client: activeClient, large: true)
-                                .scaleEffect(isHovered ? 1.035 : 1.0)
-                                .animation(.spring(response: 0.24, dampingFraction: 0.78), value: isHovered)
+                            MediaThumbnailView(
+                                item: item,
+                                overridePoster: pairedPoster,
+                                client: activeClient,
+                                database: coordinator.database,
+                                siteID: siteID,
+                                allowVideoFrameFallback: allowVideoFrames,
+                                large: true
+                            )
+                            .scaleEffect(isHovered ? 1.035 : 1.0)
+                            .animation(.spring(response: 0.24, dampingFraction: 0.78), value: isHovered)
 
                             if coordinator.favorites.contains(item.path) {
                                 Image(systemName: "star.fill")
@@ -592,10 +679,21 @@ struct FileBrowserView: View {
 
     private var listContent: some View {
         let activeClient = coordinator.selectedSite.flatMap { coordinator.client(for: $0.id) }
+        let siteID = coordinator.selectedSite?.id
+        let analysis = mediaSidecarAnalysis
+        let allowVideoFrames = coordinator.settings.enableVideoFrameThumbnails
         return Table(sortedItems, selection: $coordinator.selectedItemPaths) {
             TableColumn("名称") { item in
                 HStack(spacing: 12) {
-                    MediaThumbnailView(item: item, client: activeClient, large: false)
+                    MediaThumbnailView(
+                        item: item,
+                        overridePoster: analysis.poster(forVideoPath: item.path),
+                        client: activeClient,
+                        database: coordinator.database,
+                        siteID: siteID,
+                        allowVideoFrameFallback: allowVideoFrames,
+                        large: false
+                    )
                     Text(item.name)
                         .font(.body)
                         .lineLimit(1)
@@ -736,16 +834,28 @@ struct FileBrowserView: View {
 
 struct FileInspectorPane: View {
     @Bindable var coordinator: AppCoordinator
+    let mediaSidecarAnalysis: MediaSidecarAnalysis
     let onInlinePreview: (RemoteFileItem) -> Void
 
     var body: some View {
         let activeClient = coordinator.selectedSite.flatMap { coordinator.client(for: $0.id) }
+        let siteID = coordinator.selectedSite?.id
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 if let item = coordinator.inspectedItem {
+                    let pairedPoster = mediaSidecarAnalysis.poster(forVideoPath: item.path)
+                    let pairedNFO = mediaSidecarAnalysis.nfo(forVideoPath: item.path)
                     // Hero Preview Card
                     VStack(spacing: 12) {
-                        MediaThumbnailView(item: item, client: activeClient, large: true)
+                        MediaThumbnailView(
+                            item: item,
+                            overridePoster: pairedPoster,
+                            client: activeClient,
+                            database: coordinator.database,
+                            siteID: siteID,
+                            allowVideoFrameFallback: coordinator.settings.enableVideoFrameThumbnails,
+                            large: true
+                        )
 
                         VStack(spacing: 4) {
                             Text(item.name)
@@ -756,6 +866,14 @@ struct FileInspectorPane: View {
                                 "\(MediaKind.classify(item).displayName) · \(item.isDir ? "目录" : Formatters.byteCount(item.size))",
                                 color: .accentColor
                             )
+                            if let pairedPoster, let pairedNFO {
+                                StatusBadge(
+                                    "海报封面 · \(pairedPoster.name)",
+                                    color: .purple,
+                                    systemImage: "sparkles"
+                                )
+                                .help("已匹配同名元数据 \(pairedNFO.name) 与海报 \(pairedPoster.name)，跳过视频抽帧以降低负载")
+                            }
                         }
 
                         if !item.isDir {
