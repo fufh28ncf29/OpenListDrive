@@ -56,6 +56,9 @@ func sensitive(_ key:String)->Bool {
     @Published var newName = ""
     @Published var hoveredPath:String?
     @Published var transfers = [TransferEvent]()
+    @Published var inspect:Inspection?
+    let covers = CoverCache()
+    var downloads = [UUID:Task<Void,Never>]()
     @Published var backStack = [String]()
     @Published var forwardStack = [String]()
     @Published var fileSort:FileSort = .name
@@ -79,6 +82,9 @@ func sensitive(_ key:String)->Bool {
     }
     func close() { session.invalidateAndCancel(); clear() }
     func clear() {
+        inspect = nil
+        for t in downloads.values { t.cancel() }
+        downloads.removeAll(); covers.reset()
         token = ""; password = ""; otp = ""; signedIn = false; rows = []; drivers = [:]
         mounts = []; transfers = []; fileFilter = ""; searching = false; loaded = false
         backStack = []; forwardStack = []; hoveredPath = nil; createPrompt = false
@@ -199,14 +205,10 @@ func sensitive(_ key:String)->Bool {
             if history { backStack.append(folder); forwardStack.removeAll() }
             fileFilter = ""; hoveredPath = nil
         }
+        if fresh { covers.reset() }
         files = data; folder = path; loaded = true
     }
-    func download(_ entry:Entry,to url:URL) async throws {
-        let api = try filesAPI()
-        let info = try await api.get(child(folder,entry.name))
-        try await api.download(info,to:url)
-        notice = "已下载 "+entry.name
-    }
+
 }
 
 @MainActor final class AdminDraft:ObservableObject, Identifiable {

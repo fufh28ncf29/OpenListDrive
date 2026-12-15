@@ -273,6 +273,7 @@ enum ServiceError: String, LocalizedError {
         guard admin.folder == "/test/二级目录",admin.fileFilter.isEmpty else { throw Failure.inconsistent }
         try await admin.browse("/test")
         print("PASS mounted sidebar, mkdir, enter, breadcrumbs, search and history")
+        try await MediaProbe.test(admin,root:root)
         server.showSection(4)
         guard let row = admin.rows.first else { throw Failure.inconsistent }
         try await admin.edit(row)
@@ -353,7 +354,7 @@ enum ServiceError: String, LocalizedError {
     @StateObject var server = LocalServer()
     @Environment(\.openWindow) var openWindow
     var body: some Scene {
-        Window("OpenList Drive · 0.3.0",id:"main") {
+        Window("OpenList Drive · 0.4.0",id:"main") {
             Console(server:server)
                 .onAppear { lifecycle.service = server }
         }.defaultSize(width:1180,height:760)
@@ -445,7 +446,7 @@ struct Console: View {
                     .frame(width:62,height:62).background(.blue.gradient,in:RoundedRectangle(cornerRadius:15))
                 VStack(alignment:.leading,spacing:5) {
                     Text("OpenList").font(.title.bold())
-                    Text("原生版 0.3.0   ·   OpenList 4.2.10").foregroundStyle(.secondary)
+                    Text("原生版 0.4.0   ·   OpenList 4.2.10").foregroundStyle(.secondary)
                 }
                 Spacer()
                 if server.busy { ProgressView().controlSize(.small) }

@@ -69,6 +69,11 @@ struct Entry: Decodable {
     let modified: String
     let is_dir: Bool
     let raw_url: String?
+    let thumb: String?
+    let sign: String?
+    let created: String?
+    let provider: String?
+    let type: Int?
     let hash_info: [String:String]?
 
     var sha: String? {
@@ -164,6 +169,12 @@ final class API {
             guard entries.count < batch.total, batch.content?.isEmpty == false else { throw Failure.inconsistent }
         }
         throw Failure.unsupported
+    }
+
+    func firstPage(_ path:String, limit:Int = 32) async throws -> ([Entry],Int) {
+        let data = try await call("fs/list", ["path":path,"page":1,"per_page":limit,"refresh":false])
+        let page = try JSONDecoder().decode(Payload<Page>.self,from:data).data
+        return (Array((page.content ?? []).prefix(limit)),page.total)
     }
 
     func get(_ path: String) async throws -> Entry {
