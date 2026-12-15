@@ -35,3 +35,6 @@
 Actions 校验 OpenList v4.2.10 的官方 darwin-arm64 归档摘要，临时签名后用成品中的内核运行 SMOKE。仅在临时目录验证 API、端口冲突、管理员登录和重启，结果以该提交的 Actions 记录为准。未使用个人存储。
 
 v4.2.10 空库启动后尚未创建管理员，admin random 只适用于重置。先读 /api/public/init_status，再按需调用 /api/public/init/setup。已有账号跳过初始化。
+
+## 应用内 WebKit
+按 v4.2.10 OpenList-Frontend 的 sidemenu_items、routes 和 utils/request 对照路由及会话。SMOKE 使用空白临时库与内置服务，检查添加存储、站点设置、文件主页和存储列表是否渲染。无真实云盘写入。受限本地命令行无法绑定测试端口，执行结果以 Actions 为准。

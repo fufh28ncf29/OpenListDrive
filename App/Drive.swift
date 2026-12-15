@@ -1,3 +1,205 @@
+import WebKit
+
+// One isolated WebKit session per local server process.
+@MainActor final class Portal: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+    let origin: String
+    let view: WKWebView
+    @Published var issue = ""
+    @Published var loading = false
+    @Published var host = ""
+    var section = 0
+    var activeDownloads = [ObjectIdentifier:WKDownload]()
+    init(origin:String) {
+        self.origin = origin
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        view = WKWebView(frame:NSRect(x:0,y:0,width:1080,height:720),configuration:config)
+        super.init()
+        view.navigationDelegate = self
+        view.uiDelegate = self
+        view.allowsBackForwardNavigationGestures = true
+    }
+    // The official frontend reads this session value before rendering its first route.
+    func seedFirstSession(_ token:String) {
+        guard let data = try? JSONEncoder().encode(token) else { return }
+        let js = """
+        if (location.origin === '\(origin)') {
+            localStorage.setItem('token', \(String(decoding:data,as:UTF8.self)));
+        }
+        """
+        view.configuration.userContentController.addUserScript(WKUserScript(source:js,injectionTime:.atDocumentStart,forMainFrameOnly:true))
+    }
+    func local(_ url:URL?) -> Bool {
+        guard let url, let base = URL(string:origin) else { return false }
+        return url.scheme == "http" && url.host == "127.0.0.1" && url.port == base.port && url.user == nil && url.password == nil
+    }
+    func visit(_ page:Int, path:String? = nil) {
+        if page == section && path == nil && view.url != nil && issue.isEmpty { return }
+        section = page
+        issue = ""
+        let route = path ?? (page == 4 ? "/@manage" : "/")
+        guard let url = URL(string:origin + route), local(url) else { return }
+        view.load(URLRequest(url:url))
+    }
+    func refresh() {
+        issue = ""
+        if view.url != nil { view.reload() } else { visit(section) }
+    }
+    func close() {
+        view.stopLoading()
+        view.navigationDelegate = nil
+        view.uiDelegate = nil
+        view.configuration.userContentController.removeAllUserScripts()
+        for d in activeDownloads.values { d.cancel { _ in } }
+        activeDownloads.removeAll()
+    }
+    func webView(_ webView:WKWebView, didStartProvisionalNavigation navigation:WKNavigation!) {
+        loading = true
+        issue = ""
+    }
+    func webView(_ webView:WKWebView, didCommit navigation:WKNavigation!) {
+        host = local(webView.url) ? "" : webView.url?.host ?? ""
+    }
+    func webView(_ webView:WKWebView, didFinish navigation:WKNavigation!) {
+        view.configuration.userContentController.removeAllUserScripts()
+        loading = false
+    }
+    func failed(_ error:Error) {
+        loading = false
+        let e = error as NSError
+        if e.code != NSURLErrorCancelled && !(e.domain == "WebKitErrorDomain" && e.code == 102) {
+            issue = "页面加载失败，请检查服务状态后重试。"
+        }
+    }
+    func webView(_ webView:WKWebView, didFail navigation:WKNavigation!,withError error:Error) { failed(error) }
+    func webView(_ webView:WKWebView, didFailProvisionalNavigation navigation:WKNavigation!,withError error:Error) { failed(error) }
+    func webViewWebContentProcessDidTerminate(_ webView:WKWebView) {
+        loading = false
+        issue = "页面进程已停止，请重新载入。"
+    }
+    func webView(_ webView:WKWebView, decidePolicyFor action:WKNavigationAction,
+                 decisionHandler:@escaping (WKNavigationActionPolicy)->Void) {
+        guard let url = action.request.url,
+              local(url) || ["https","blob","about","data"].contains(url.scheme ?? "") else {
+            issue = "已阻止不支持的外部链接。"
+            decisionHandler(.cancel)
+            return
+        }
+        if action.shouldPerformDownload { decisionHandler(.download); return }
+        if action.targetFrame == nil {
+            decisionHandler(.cancel)
+            webView.load(action.request)
+            return
+        }
+        decisionHandler(.allow)
+    }
+    func webView(_ webView:WKWebView, decidePolicyFor response:WKNavigationResponse,
+                 decisionHandler:@escaping (WKNavigationResponsePolicy)->Void) {
+        let disposition = (response.response as? HTTPURLResponse)?.value(forHTTPHeaderField:"Content-Disposition") ?? ""
+        decisionHandler(!response.canShowMIMEType || disposition.lowercased().contains("attachment") ? .download : .allow)
+    }
+    func webView(_ webView:WKWebView,navigationAction:WKNavigationAction,didBecome download:WKDownload) { track(download) }
+    func webView(_ webView:WKWebView,navigationResponse:WKNavigationResponse,didBecome download:WKDownload) { track(download) }
+    func track(_ download:WKDownload) {
+        loading = false
+        activeDownloads[ObjectIdentifier(download)] = download
+        download.delegate = self
+    }
+    func download(_ download:WKDownload,decideDestinationUsing response:URLResponse,suggestedFilename:String,
+                  completionHandler:@escaping (URL?)->Void) {
+        let save = NSSavePanel()
+        save.nameFieldStringValue = (suggestedFilename as NSString).lastPathComponent
+        if save.runModal() == .OK, let url = save.url, !FileManager.default.fileExists(atPath:url.path) {
+            completionHandler(url)
+        } else {
+            if let url = save.url, FileManager.default.fileExists(atPath:url.path) { issue = "目标文件已存在，请另存为新文件。" }
+            activeDownloads.removeValue(forKey:ObjectIdentifier(download))
+            completionHandler(nil)
+        }
+    }
+    func downloadDidFinish(_ download:WKDownload) { activeDownloads.removeValue(forKey:ObjectIdentifier(download)) }
+    func download(_ download:WKDownload,didFailWithError error:Error,resumeData:Data?) {
+        activeDownloads.removeValue(forKey:ObjectIdentifier(download))
+        issue = "下载未完成。"
+    }
+    func webView(_ webView:WKWebView,runOpenPanelWith parameters:WKOpenPanelParameters,
+                 initiatedByFrame frame:WKFrameInfo,completionHandler:@escaping ([URL]?)->Void) {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.canChooseDirectories = parameters.allowsDirectories
+        completionHandler(panel.runModal() == .OK ? panel.urls : nil)
+    }
+    func alert(_ message:String, _ frame:WKFrameInfo) -> NSAlert {
+        let a = NSAlert()
+        a.messageText = frame.securityOrigin.host
+        a.informativeText = message
+        a.addButton(withTitle:"确定")
+        return a
+    }
+    func webView(_ webView:WKWebView,runJavaScriptAlertPanelWithMessage message:String,
+                 initiatedByFrame frame:WKFrameInfo,completionHandler:@escaping ()->Void) {
+        alert(message,frame).runModal()
+        completionHandler()
+    }
+    func webView(_ webView:WKWebView,runJavaScriptConfirmPanelWithMessage message:String,
+                 initiatedByFrame frame:WKFrameInfo,completionHandler:@escaping (Bool)->Void) {
+        let a = alert(message,frame)
+        a.addButton(withTitle:"取消")
+        completionHandler(a.runModal() == .alertFirstButtonReturn)
+    }
+    func webView(_ webView:WKWebView,runJavaScriptTextInputPanelWithPrompt prompt:String,defaultText:String?,
+                 initiatedByFrame frame:WKFrameInfo,completionHandler:@escaping (String?)->Void) {
+        let a = alert(prompt,frame)
+        let field = NSTextField(string:defaultText ?? "")
+        field.frame.size = NSSize(width:300,height:24)
+        a.accessoryView = field
+        a.addButton(withTitle:"取消")
+        completionHandler(a.runModal() == .alertFirstButtonReturn ? field.stringValue : nil)
+    }
+}
+
+struct WebContent:NSViewRepresentable {
+    let portal:Portal
+    func makeNSView(context:Context) -> WKWebView { portal.view }
+    func updateNSView(_ nsView:WKWebView,context:Context) {}
+}
+
+struct WorkspacePane:View {
+    @ObservedObject var portal:Portal
+    let page:Int
+    var body:some View {
+        VStack(spacing:0) {
+            HStack(spacing:14) {
+                Button { portal.view.goBack() } label: { Image(systemName:"chevron.left") }.help("后退")
+                Button { portal.view.goForward() } label: { Image(systemName:"chevron.right") }.help("前进")
+                Button { portal.refresh() } label: { Image(systemName:"arrow.clockwise") }.help("重新载入").keyboardShortcut("r")
+                Divider().frame(height:16)
+                if portal.host.isEmpty {
+                    Text(page == 4 ? "管理后台" : "我的文件").font(.headline)
+                } else {
+                    Label(portal.host,systemImage:"globe").lineLimit(1)
+                }
+                if portal.loading { ProgressView().controlSize(.small) }
+                Spacer()
+                if page == 4 {
+                    Button("存储管理") { portal.visit(4,path:"/@manage/storages") }
+                    Button("添加存储") { portal.visit(4,path:"/@manage/storages/add") }
+                }
+                Button(page == 4 ? "后台首页" : "根目录") { portal.visit(page,path:page == 4 ? "/@manage" : "/") }
+            }.padding(.horizontal,16).frame(height:44)
+            Divider()
+            if !portal.issue.isEmpty {
+                HStack {
+                    Text(portal.issue)
+                    Spacer()
+                    Button("重试") { portal.refresh() }
+                }.padding(10).background(Color.orange.opacity(0.12))
+            }
+            WebContent(portal:portal)
+        }.task(id:page) { portal.visit(page) }
+    }
+}
+
 import FileProvider
 import SwiftUI
 import Darwin
@@ -18,6 +220,7 @@ enum ServiceError: String, LocalizedError {
     @Published var reset = false
     @Published var reveal = false
     @Published var busy = false
+    @Published var portal: Portal?
     @Published var online = false
     @Published var events = [String]()
     @Published var problem = ""
@@ -36,6 +239,12 @@ enum ServiceError: String, LocalizedError {
         }
         port = String((json?["scheme"] as? [String:Any])?["http_port"] as? Int ?? 5244)
         note(installed ? "已检测到内置 OpenList 4.2.10" : ServiceError.missing.rawValue)
+    }
+    func showPortal(_ page:Int) {
+        guard online, process?.isRunning == true else { return }
+        if portal == nil { portal = Portal(origin:address) }
+        self.page = page
+        if portal?.section != page { portal?.visit(page) }
     }
     func note(_ message:String) {
         events.insert(Date().formatted(date:.omitted,time:.standard) + "    " + message, at:0)
@@ -149,6 +358,14 @@ enum ServiceError: String, LocalizedError {
         reveal = false
         password = secret
         note("已创建本地管理员，请保存密码")
+        // Only sign in automatically during the account creation that we just completed.
+        req.url = URL(string:address + "/api/auth/login")
+        if let (body,_) = try? await session.data(for:req),
+           let login = try? JSONSerialization.jsonObject(with:body) as? [String:Any],
+           let fields = login["data"] as? [String:Any], let token = fields["token"] as? String, !token.isEmpty {
+            portal = Portal(origin:address)
+            portal?.seedFirstSession(token)
+        }
     }
     private func launch() async throws -> Process {
         let p = command(["server"])
@@ -170,6 +387,8 @@ enum ServiceError: String, LocalizedError {
         do {
             let fresh = try prepare()
             if resetOnly && !fresh { try await initialize(); return }
+            portal?.close()
+            portal = nil
             let p = try await launch()
             try await setupIfNeeded(fresh:fresh)
             online = true
@@ -185,6 +404,8 @@ enum ServiceError: String, LocalizedError {
         guard !busy, let child = process else { return }
         busy = true
         online = false
+        portal?.close()
+        portal = nil
         if child.isRunning { child.terminate() }
         for _ in 0..<80 where child.isRunning { try? await Task.sleep(nanoseconds:100_000_000) }
         busy = false
@@ -201,7 +422,7 @@ enum ServiceError: String, LocalizedError {
             guard !busy, child === process else { continue }
             if online != ok { note(ok ? "服务已恢复" : "服务无响应") }
             online = ok
-            if !child.isRunning { process = nil; problem = "服务已退出，请检查配置后重启。" }
+            if !child.isRunning { portal?.close(); portal = nil; process = nil; problem = "服务已退出，请检查配置后重启。" }
         }
     }
 }
@@ -210,6 +431,7 @@ enum ServiceError: String, LocalizedError {
 @main struct Smoke {
     @MainActor static func main() async throws {
         setbuf(stdout,nil)
+        _ = NSApplication.shared
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let server = LocalServer(home:home,binary:URL(fileURLWithPath:CommandLine.arguments[1]))
         defer {
@@ -220,6 +442,27 @@ enum ServiceError: String, LocalizedError {
         await server.start()
         guard server.online else { print(server.events); throw ServiceError.startup }
         print("PASS local API")
+        guard let browser = server.portal else { throw ServiceError.setup }
+        let window = NSWindow(contentRect:NSRect(x:0,y:0,width:1100,height:720),styleMask:[.titled],backing:.buffered,defer:false)
+        window.contentView = browser.view
+        window.orderFrontRegardless()
+        for (page,path,selector) in [(4,"/@manage/storages/add","button"),(4,"/@manage/settings/site","input"),(5,"/","body"),(4,"/@manage/storages","button")] {
+            browser.visit(page,path:path)
+            var passed = false
+            for _ in 0..<50 {
+                try await Task.sleep(nanoseconds:300_000_000)
+                guard !browser.view.isLoading, browser.view.url?.path == path else { continue }
+                let check = "!!localStorage.getItem('token') && document.body.innerText.length > 10 && !!document.querySelector('\(selector)')"
+                if (try? await browser.view.evaluateJavaScript(check)) as? Bool == true { passed = true; break }
+            }
+            guard passed else {
+                print("WebKit route failed",path,browser.issue,"login redirect:",browser.view.url?.path == "/@login")
+                throw ServiceError.setup
+            }
+            print("PASS WebKit",path)
+        }
+        window.orderOut(nil)
+        window.contentView = nil
         let second = LocalServer(home:home,binary:server.binary)
         await second.start()
         guard second.problem == ServiceError.port.rawValue else { throw ServiceError.port }
@@ -263,12 +506,13 @@ enum ServiceError: String, LocalizedError {
         Window("OpenList Drive",id:"main") {
             Console(server:server)
                 .onAppear { lifecycle.service = server }
-        }.defaultSize(width:900,height:610)
+        }.defaultSize(width:1180,height:760)
         MenuBarExtra("OpenList Drive",systemImage:server.online ? "externaldrive.fill.badge.checkmark" : "externaldrive") {
             Text(server.online ? server.address : "OpenList · " + server.state)
-            Button("显示控制中心") { openWindow(id:"main"); NSApp.activate(ignoringOtherApps:true) }
+            Button("显示控制中心") { server.page = 0; openWindow(id:"main"); NSApp.activate(ignoringOtherApps:true) }
             Divider()
-            Button("打开管理后台") { server.open("/@manage") }.disabled(!server.online)
+            Button("管理后台") { server.showPortal(4); openWindow(id:"main"); NSApp.activate(ignoringOtherApps:true) }.disabled(!server.online)
+            Button("我的文件") { server.showPortal(5); openWindow(id:"main"); NSApp.activate(ignoringOtherApps:true) }.disabled(!server.online)
             Button("在 Finder 中连接") { server.finder() }.disabled(!server.online)
             Controls(server:server)
             Divider()
@@ -279,10 +523,6 @@ enum ServiceError: String, LocalizedError {
 
 extension LocalServer {
     var state:String { busy ? "处理中" : online ? "运行中" : process == nil ? "已停止" : "等待响应" }
-    func open(_ path:String) {
-        guard online, let url = URL(string:address + path) else { return }
-        NSWorkspace.shared.open(url)
-    }
     func finder() {
         guard online, let url = URL(string:"dav://127.0.0.1:" + port + "/dav/") else { return }
         if !NSWorkspace.shared.open(url) { problem = "请在 Finder 按 ⌘K，输入 " + address + "/dav/" }
@@ -311,6 +551,8 @@ struct Console: View {
             List(selection:$server.page) {
                 Section("这台 Mac") {
                     Label("本地服务",systemImage:"server.rack").tag(0)
+                    Label("管理后台",systemImage:"switch.2").tag(4)
+                    Label("我的文件",systemImage:"folder").tag(5)
                     Label("配置与备份",systemImage:"slider.horizontal.3").tag(1)
                     Label("运行记录",systemImage:"clock.arrow.circlepath").tag(2)
                 }
@@ -322,7 +564,24 @@ struct Console: View {
                 }.padding()
             }.navigationSplitViewColumnWidth(min:165,ideal:184)
         } detail: {
-            if server.page == 3 { Connection().navigationTitle("远程连接") }
+            if let page = server.page, page == 4 || page == 5 {
+                Group {
+                    if server.online, let portal = server.portal {
+                        WorkspacePane(portal:portal,page:page)
+                    } else if server.online {
+                        ProgressView().task { server.showPortal(page) }
+                    } else {
+                        ContentUnavailableView {
+                            Label("本地服务" + server.state,systemImage:"server.rack")
+                        } description: {
+                            Text(server.problem.isEmpty ? "启动本机 OpenList 后即可在这里操作。" : server.problem)
+                        } actions: {
+                            Controls(server:server)
+                            Button("返回本地服务") { server.page = 0 }
+                        }
+                    }
+                }.navigationTitle(page == 4 ? "管理后台" : "我的文件")
+            } else if server.page == 3 { Connection().navigationTitle("远程连接") }
             else {
                 ScrollView {
                     VStack(alignment:.leading,spacing:20) {
@@ -336,7 +595,7 @@ struct Console: View {
                     }.frame(maxWidth:760,alignment:.leading).padding(28)
                 }.navigationTitle(server.page == 1 ? "配置与备份" : server.page == 2 ? "运行记录" : "本地服务")
             }
-        }.frame(minWidth:800,minHeight:540)
+        }.frame(minWidth:940,minHeight:590)
         .task { await server.monitor() }
         .confirmationDialog("重置管理员密码？旧密码将失效。",isPresented:$server.reset,titleVisibility:.visible) {
             Button("重置密码",role:.destructive) { Task { await server.start(resetOnly:true) } }
@@ -365,7 +624,7 @@ struct Console: View {
                     HStack {
                         Controls(server:server)
                         Spacer()
-                        Button("打开管理后台") { server.open("/@manage") }.disabled(!server.online)
+                        Button("打开管理后台") { server.showPortal(4) }.disabled(!server.online)
                     }.controlSize(.large)
                 }.padding(12)
             }
@@ -373,7 +632,7 @@ struct Console: View {
                 Label("首次启动将自动创建管理员账号。登录后台后，在「存储」中添加网盘。",systemImage:"info.circle").foregroundStyle(.secondary)
             }
             HStack {
-                Button { server.open("/") } label: { Label("浏览文件",systemImage:"folder") }
+                Button { server.showPortal(5) } label: { Label("浏览文件",systemImage:"folder") }
                 Button { server.finder() } label: { Label("Finder 连接 WebDAV",systemImage:"externaldrive.connected.to.line.below") }
                 Spacer()
                 Button("复制 WebDAV 地址") {
