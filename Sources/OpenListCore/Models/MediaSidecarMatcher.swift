@@ -1,20 +1,27 @@
 import Foundation
 
-/// Pairing information for a video file that has matching `.nfo` metadata and poster artwork
-/// in the same directory (Kodi / Jellyfin / Emby / Plex conventions).
+/// Pairing information for a video file that has matching poster/thumbnail artwork
+/// (and optionally `.nfo` metadata) in the same directory (Kodi / Jellyfin / Emby / Plex / yt-dlp conventions).
 public struct MediaSidecarPairing: Sendable, Hashable {
     public let videoPath: String
     public let posterItem: RemoteFileItem
-    public let nfoItem: RemoteFileItem
+    public let nfoItem: RemoteFileItem?
+    public let hiddenItems: [RemoteFileItem]
 
-    public init(videoPath: String, posterItem: RemoteFileItem, nfoItem: RemoteFileItem) {
+    public init(
+        videoPath: String,
+        posterItem: RemoteFileItem,
+        nfoItem: RemoteFileItem?,
+        hiddenItems: [RemoteFileItem] = []
+    ) {
         self.videoPath = videoPath
         self.posterItem = posterItem
         self.nfoItem = nfoItem
+        self.hiddenItems = hiddenItems
     }
 }
 
-/// Result of analyzing a directory listing for paired video + `.nfo` + poster sidecar files.
+/// Result of analyzing a directory listing for paired video + `.nfo` + poster/thumb sidecar files.
 public struct MediaSidecarAnalysis: Sendable {
     public let visibleItems: [RemoteFileItem]
     public let pairingsByVideoPath: [String: MediaSidecarPairing]
@@ -31,9 +38,9 @@ public struct MediaSidecarAnalysis: Sendable {
     }
 }
 
-/// Matches videos with same-stem `.nfo` and poster images so the UI can:
-/// 1. Render the crisp poster thumbnail directly (skipping expensive video frame extraction)
-/// 2. Automatically hide the paired `.nfo` and poster files for a clean media library view.
+/// Matches videos with same-stem `.nfo`, poster, and `-thumb` sidecar files so the UI can:
+/// 1. Render the crisp poster/thumb image directly (skipping expensive video frame extraction)
+/// 2. Automatically hide all paired `.nfo`, poster, and `-thumb` sidecar files for a clean media view.
 public enum MediaSidecarMatcher {
     public static let videoExtensions: Set<String> = [
         "mp4", "mov", "m4v", "mkv", "avi", "ts", "webm", "m3u8",
@@ -60,14 +67,15 @@ public enum MediaSidecarMatcher {
 
     /// Analyzes a single directory's items.
     ///
-    /// A video file `Movie.mkv` is paired when BOTH:
-    /// - a matching `.nfo` exists (`Movie.nfo`, or `movie.nfo`/`tvshow.nfo` when the directory has a single video), AND
-    /// - a matching poster image exists (`Movie-poster.*`, `Movie.*`, `Movie-cover.*`, `Movie-thumb.*`,
-    ///   or `poster.*`/`folder.*`/`cover.*` when the directory has a single video).
+    /// Pairing triggers for a video file `VideoName.<ext>` (stem = `S`):
+    /// 1. Explicit sidecar artwork exists (`S-poster.*`, `S_poster.*`, `S.poster.*`,
+    ///    `S-thumb.*`, `S_thumb.*`, `S.thumb.*`, `S-cover.*`) — pairs & hides even without `.nfo`.
+    /// 2. Matching `.nfo` (`S.nfo`, or `movie.nfo`/`tvshow.nfo` in a single-video folder) AND
+    ///    a matching poster/thumb (`S.*`, `S-poster.*`, `S-thumb.*`, or single-video `poster.*`/`folder.*`/`cover.*`).
     ///
-    /// When `hideMatchedSidecars` is `true`, matched `.nfo` and poster files are excluded from `visibleItems`,
-    /// while `pairingsByVideoPath` ALWAYS records the poster mapping so video thumbnails use the poster
-    /// instead of expensive video frame extraction.
+    /// Priority for choosing the displayed thumbnail:
+    /// `S-poster` > `S` (when NFO present) > `S-cover` > `S-thumb` > single-video `poster`/`folder`/`cover`.
+    /// All matched sidecars (`.nfo`, `-poster`, `-cover`, `-thumb`, and paired poster) for that video are hidden together.
     public static func analyze(
         _ items: [RemoteFileItem],
         enabled: Bool = true,
@@ -91,7 +99,6 @@ public enum MediaSidecarMatcher {
             )
         }
 
-        // Index NFO and image files by lowercase filename stem for O(1) lookup
         var nfoByStem: [String: RemoteFileItem] = [:]
         var imagesByStem: [String: [RemoteFileItem]] = [:]
 
@@ -113,41 +120,66 @@ public enum MediaSidecarMatcher {
         for video in videos {
             let stem = (video.name as NSString).deletingPathExtension.lowercased()
 
-            // 1. Find matching NFO
             let matchedNFO: RemoteFileItem? =
                 nfoByStem[stem]
                 ?? (singleVideoDir ? (nfoByStem["movie"] ?? nfoByStem["tvshow"]) : nil)
 
-            // 2. Find matching Poster image (in priority order)
-            var posterCandidateStems = [
-                "\(stem)-poster",
-                "\(stem)_poster",
-                "\(stem).poster",
-                stem,
-                "\(stem)-cover",
-                "\(stem)-thumb"
-            ]
-            if singleVideoDir {
-                posterCandidateStems.append(contentsOf: ["poster", "folder", "cover"])
+            // Explicit media-library sidecar stems (safe to pair & hide even without .nfo)
+            let explicitPosterStems = ["\(stem)-poster", "\(stem)_poster", "\(stem).poster"]
+            let explicitCoverStems = ["\(stem)-cover", "\(stem)_cover", "\(stem).cover"]
+            let explicitThumbStems = ["\(stem)-thumb", "\(stem)_thumb", "\(stem).thumb"]
+            let explicitAllStems = explicitPosterStems + explicitCoverStems + explicitThumbStems
+
+            let explicitPosters = explicitPosterStems.flatMap { imagesByStem[$0] ?? [] }
+            let explicitCovers = explicitCoverStems.flatMap { imagesByStem[$0] ?? [] }
+            let explicitThumbs = explicitThumbStems.flatMap { imagesByStem[$0] ?? [] }
+            let sameStemImages = imagesByStem[stem] ?? []
+            let singleFolderImages = singleVideoDir
+                ? (["poster", "folder", "cover"].flatMap { imagesByStem[$0] ?? [] })
+                : []
+
+            // Determine best display thumbnail in strict priority order
+            var chosenThumb: RemoteFileItem?
+            if let p = preferredImage(from: explicitPosters) {
+                chosenThumb = p
+            } else if matchedNFO != nil, let same = preferredImage(from: sameStemImages) {
+                chosenThumb = same
+            } else if let c = preferredImage(from: explicitCovers) {
+                chosenThumb = c
+            } else if let t = preferredImage(from: explicitThumbs) {
+                chosenThumb = t
+            } else if matchedNFO != nil, let folderImg = preferredImage(from: singleFolderImages) {
+                chosenThumb = folderImg
             }
 
-            var matchedPoster: RemoteFileItem?
-            for candidate in posterCandidateStems {
-                if let list = imagesByStem[candidate], let best = preferredImage(from: list) {
-                    matchedPoster = best
-                    break
+            guard let displayArtwork = chosenThumb else { continue }
+
+            // Collect ALL sidecar files belonging to this video so nothing stray (like an extra -thumb) remains visible
+            var sidecarsToHide: [RemoteFileItem] = [displayArtwork]
+            if let nfo = matchedNFO {
+                sidecarsToHide.append(nfo)
+            }
+            for s in explicitAllStems {
+                if let list = imagesByStem[s] {
+                    sidecarsToHide.append(contentsOf: list)
                 }
             }
+            if matchedNFO != nil {
+                sidecarsToHide.append(contentsOf: sameStemImages)
+                sidecarsToHide.append(contentsOf: singleFolderImages)
+            }
 
-            // Activate pairing ONLY when BOTH matching NFO and Poster exist
-            if let nfo = matchedNFO, let poster = matchedPoster {
-                pairings[video.path] = MediaSidecarPairing(
-                    videoPath: video.path,
-                    posterItem: poster,
-                    nfoItem: nfo
-                )
-                hiddenPaths.insert(nfo.path)
-                hiddenPaths.insert(poster.path)
+            var seen = Set<String>()
+            let uniqueHidden = sidecarsToHide.filter { seen.insert($0.path).inserted }
+
+            pairings[video.path] = MediaSidecarPairing(
+                videoPath: video.path,
+                posterItem: displayArtwork,
+                nfoItem: matchedNFO,
+                hiddenItems: uniqueHidden
+            )
+            for h in uniqueHidden {
+                hiddenPaths.insert(h.path)
             }
         }
 

@@ -394,14 +394,14 @@ struct FileBrowserView: View {
                 } label: {
                     StatusBadge(
                         revealHiddenSidecars
-                            ? "显示中 (\(mediaSidecarAnalysis.hiddenCount) NFO/海报)"
-                            : "已隐藏 \(mediaSidecarAnalysis.hiddenCount) NFO/海报",
+                            ? "显示中 (\(mediaSidecarAnalysis.hiddenCount) 附属图/NFO)"
+                            : "已隐藏 \(mediaSidecarAnalysis.hiddenCount) 附属图/NFO",
                         color: .purple,
                         systemImage: revealHiddenSidecars ? "eye.fill" : "sparkles"
                     )
                 }
                 .buttonStyle(.plain)
-                .help("视频已自动使用同名海报作为缩略图；点击可临时显示或隐藏配对的 NFO 与海报文件")
+                .help("视频已自动使用同名海报或 -thumb 缩略图；点击可临时显示或隐藏配对的 NFO、海报与缩略图文件")
             }
 
             Text("\(sortedItems.count) 项")
@@ -866,13 +866,15 @@ struct FileInspectorPane: View {
                                 "\(MediaKind.classify(item).displayName) · \(item.isDir ? "目录" : Formatters.byteCount(item.size))",
                                 color: .accentColor
                             )
-                            if let pairedPoster, let pairedNFO {
+                            if let pairedPoster {
                                 StatusBadge(
-                                    "海报封面 · \(pairedPoster.name)",
+                                    "封面 · \(pairedPoster.name)",
                                     color: .purple,
                                     systemImage: "sparkles"
                                 )
-                                .help("已匹配同名元数据 \(pairedNFO.name) 与海报 \(pairedPoster.name)，跳过视频抽帧以降低负载")
+                                .help(pairedNFO != nil
+                                    ? "已匹配同名元数据 \(pairedNFO!.name) 与封面 \(pairedPoster.name)，跳过视频抽帧以降低负载"
+                                    : "已匹配同名缩略图 \(pairedPoster.name)，跳过视频抽帧以降低负载")
                             }
                         }
 

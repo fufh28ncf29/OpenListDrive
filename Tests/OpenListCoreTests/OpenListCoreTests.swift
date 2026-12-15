@@ -171,6 +171,24 @@ struct OpenListCoreTests {
         let singleRes = MediaSidecarMatcher.analyze(singleMovieDir, enabled: true, hideMatchedSidecars: true)
         #expect(singleRes.poster(forVideoPath: "/movies/Avatar/Avatar.mkv")?.name == "poster.jpg")
         #expect(singleRes.visibleItems.map(\.name) == ["Avatar.mkv"])
+
+        // Same-stem -thumb sidecar (both standalone and alongside -poster + .nfo!)
+        let thumbItems: [RemoteFileItem] = [
+            RemoteFileItem(name: "Episode01.mp4", path: "/tv/Episode01.mp4", size: 600_000_000, isDir: false, modified: nil, created: nil),
+            RemoteFileItem(name: "Episode01-thumb.jpg", path: "/tv/Episode01-thumb.jpg", size: 80_000, isDir: false, modified: nil, created: nil),
+            RemoteFileItem(name: "Episode02.mkv", path: "/tv/Episode02.mkv", size: 700_000_000, isDir: false, modified: nil, created: nil),
+            RemoteFileItem(name: "Episode02.nfo", path: "/tv/Episode02.nfo", size: 2048, isDir: false, modified: nil, created: nil),
+            RemoteFileItem(name: "Episode02-poster.jpg", path: "/tv/Episode02-poster.jpg", size: 120_000, isDir: false, modified: nil, created: nil),
+            RemoteFileItem(name: "Episode02-thumb.jpg", path: "/tv/Episode02-thumb.jpg", size: 60_000, isDir: false, modified: nil, created: nil),
+            // Camera roll safety: plain IMG.MOV + IMG.JPG without .nfo or -thumb MUST remain visible
+            RemoteFileItem(name: "IMG_001.MOV", path: "/tv/IMG_001.MOV", size: 15_000_000, isDir: false, modified: nil, created: nil),
+            RemoteFileItem(name: "IMG_001.JPG", path: "/tv/IMG_001.JPG", size: 3_000_000, isDir: false, modified: nil, created: nil)
+        ]
+        let thumbRes = MediaSidecarMatcher.analyze(thumbItems, enabled: true, hideMatchedSidecars: true)
+        #expect(thumbRes.poster(forVideoPath: "/tv/Episode01.mp4")?.name == "Episode01-thumb.jpg")
+        #expect(thumbRes.poster(forVideoPath: "/tv/Episode02.mkv")?.name == "Episode02-poster.jpg")
+        #expect(thumbRes.hiddenCount == 4)
+        #expect(thumbRes.visibleItems.map(\.name) == ["Episode01.mp4", "Episode02.mkv", "IMG_001.MOV", "IMG_001.JPG"])
     }
 
     @Test("SQLite local directory index caches listings, searches offline, and locates folder posters with zero network calls")

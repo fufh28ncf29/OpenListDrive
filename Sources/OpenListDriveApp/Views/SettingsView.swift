@@ -282,8 +282,8 @@ struct SettingsView: View {
                 }
 
                 Section("智能媒体库与海报缩略图") {
-                    Toggle("视频存在同名 .nfo 和海报时自动加载海报并隐藏 NFO/海报文件", isOn: $coordinator.settings.enableSmartMediaSidecars)
-                    Toggle("无同名海报的视频自动提取视频首帧缩略图", isOn: $coordinator.settings.enableVideoFrameThumbnails)
+                    Toggle("视频存在同名 .nfo / 海报 / -thumb 缩略图时自动加载封面并隐藏附属文件", isOn: $coordinator.settings.enableSmartMediaSidecars)
+                    Toggle("无同名海报/缩略图的视频自动提取视频首帧缩略图", isOn: $coordinator.settings.enableVideoFrameThumbnails)
                 }
 
                 Section("文件缓存空间") {
