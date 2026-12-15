@@ -1,8 +1,22 @@
-build/
+# SwiftPM & Xcode build outputs
+.build/
+.swiftpm/
 DerivedData/
-xcuserdata/
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+
+# Packaged binaries & DMG artifacts (built automatically in GitHub Actions)
+dist/
+*.dmg
+*.tar.gz
+*.zip
+
+# Bundled OpenList binary (downloaded & SHA256-verified by CI / build script; exceeds GitHub 100MB limit)
+Vendor/openlist/
+
+# macOS system files
 .DS_Store
-.env
-*.p12
-*.mobileprovision
-*.provisionprofile
+._*
+.Spotlight-V100
+.Trashes

@@ -1,0 +1,58 @@
+name: macOS Release Build & Live Verification
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify Toolchain & Xcode Project
+        run: |
+          swift --version
+          plutil -lint OpenListDrive.xcodeproj/project.pbxproj
+          plutil -lint Resources/Info-App.plist
+          test "$(uname -m)" = "arm64"
+
+      - name: Download & Verify Official OpenList v4.2.10 Core
+        run: |
+          mkdir -p Vendor/openlist
+          curl -fsSL --retry 3 "https://github.com/OpenListTeam/OpenList/releases/download/v4.2.10/openlist-darwin-arm64.tar.gz" -o Vendor/openlist/openlist-darwin-arm64.tar.gz
+          echo "160f22aba518107bc4523c4b1a27afb6af3b00aed9870ea37505ebca2d4b8ccc  Vendor/openlist/openlist-darwin-arm64.tar.gz" | shasum -a 256 -c -
+          tar -xzf Vendor/openlist/openlist-darwin-arm64.tar.gz -C Vendor/openlist
+          chmod +x Vendor/openlist/openlist
+          ./Vendor/openlist/openlist version
+
+      - name: Run Live Integration & Unit Test Suites
+        run: |
+          OPENLIST_REQUIRE_LIVE=1 swift test --enable-swift-testing --disable-xctest
+
+      - name: Build Native .app & .dmg Installer
+        run: |
+          ./scripts/build.sh
+          cd dist
+          shasum -a 256 OpenListDrive-1.0.0-arm64.dmg > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenListDrive-macOS-arm64-${{ github.run_number }}
+          path: |
+            dist/OpenListDrive-1.0.0-arm64.dmg
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14

@@ -1,0 +1,1028 @@
+import AppKit
+import OpenListCore
+import OpenListSDK
+import SwiftUI
+import UniformTypeIdentifiers
+
+enum BrowserViewMode: String, CaseIterable {
+    case grid
+    case list
+}
+
+enum FileSortOrder: String, CaseIterable, Identifiable {
+    case name = "名称"
+    case size = "大小"
+    case modified = "修改时间"
+    case kind = "类型"
+    var id: String { rawValue }
+}
+
+struct FileBrowserView: View {
+    @Bindable var coordinator: AppCoordinator
+    @ViewState private var viewMode: BrowserViewMode = .grid
+    @ViewState private var sortOrder: FileSortOrder = .name
+    @ViewState private var sortDescending: Bool = false
+    @ViewState private var showInspector: Bool = true
+    @ViewState private var hoveredPath: String?
+    @ViewState private var showNewFolderAlert = false
+    @ViewState private var newFolderName = ""
+    @ViewState private var renameTarget: RemoteFileItem?
+    @ViewState private var renameText = ""
+    @ViewState private var moveTargets: [RemoteFileItem] = []
+    @ViewState private var showMoveAlert = false
+    @ViewState private var moveDestinationPath = "/"
+    @ViewState private var migrateTarget: RemoteFileItem?
+    @ViewState private var previewTarget: RemoteFileItem?
+    @ViewState private var isDropTargeted = false
+
+    private var sortedItems: [RemoteFileItem] {
+        let items = coordinator.directoryItems
+        return items.sorted { a, b in
+            if a.isDir != b.isDir { return a.isDir && !b.isDir }
+            let asc: Bool
+            switch sortOrder {
+            case .name:
+                asc = a.name.localizedStandardCompare(b.name) == .orderedAscending
+            case .size:
+                asc = a.size < b.size
+            case .modified:
+                asc = (a.modified ?? .distantPast) < (b.modified ?? .distantPast)
+            case .kind:
+                asc = MediaKind.classify(a).displayName < MediaKind.classify(b).displayName
+            }
+            return sortDescending ? !asc : asc
+        }
+    }
+
+    private var pathComponents: [(title: String, fullPath: String)] {
+        let norm = OpenListPath.normalize(coordinator.currentPath)
+        var crumbs: [(String, String)] = [(coordinator.selectedSite?.name ?? "根目录", "/")]
+        if norm != "/" {
+            var acc = ""
+            for part in norm.split(separator: "/") {
+                acc += "/\(part)"
+                crumbs.append((String(part), acc))
+            }
+        }
+        return crumbs
+    }
+
+    private var selectedItems: [RemoteFileItem] {
+        sortedItems.filter { coordinator.selectedItemPaths.contains($0.path) }
+    }
+
+    var body: some View {
+        HSplitView {
+            ZStack(alignment: .bottom) {
+                VStack(spacing: 0) {
+                    floatingPathBar
+                        .padding(.horizontal, 16)
+                        .padding(.top, 12)
+                        .padding(.bottom, 8)
+
+                    ZStack {
+                        if coordinator.isLoadingDirectory && sortedItems.isEmpty {
+                            VStack(spacing: 12) {
+                                ProgressView()
+                                    .controlSize(.large)
+                                Text("正在读取云端目录…")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else if sortedItems.isEmpty {
+                            emptyFolderCanvas
+                        } else {
+                            if viewMode == .grid {
+                                gridContent
+                            } else {
+                                listContent
+                            }
+                        }
+
+                        if isDropTargeted {
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, dash: [8, 6]))
+                                .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                                .overlay {
+                                    VStack(spacing: 10) {
+                                        Image(systemName: "arrow.up.doc.on.clipboard")
+                                            .font(.system(size: 38, weight: .medium))
+                                            .foregroundStyle(Color.accentColor)
+                                        Text("松开以递归上传到 \(coordinator.currentPath)")
+                                            .font(.title3.weight(.semibold))
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                    .padding(24)
+                                    .adaptiveGlassSurface(cornerRadius: 18)
+                                }
+                                .padding(16)
+                                .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+                        handleDrop(providers: providers)
+                    }
+                    .onKeyPress(.space) {
+                        if let item = coordinator.inspectedItem ?? selectedItems.first, !item.isDir {
+                            Task { await coordinator.quickLookItem(item) }
+                            return .handled
+                        }
+                        return .ignored
+                    }
+                }
+
+                // Floating Apple Liquid Glass Batch Action Dock
+                if selectedItems.count > 1 {
+                    floatingMultiSelectDock
+                        .padding(.bottom, 18)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.spring(response: 0.28, dampingFraction: 0.84), value: selectedItems.count)
+            .animation(.easeInOut(duration: 0.18), value: isDropTargeted)
+            .frame(minWidth: 560)
+
+            if showInspector {
+                FileInspectorPane(coordinator: coordinator) { item in
+                    previewTarget = item
+                }
+                .frame(minWidth: 256, idealWidth: 286, maxWidth: 340)
+            }
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .navigation) {
+                Button {
+                    Task { await coordinator.goBack() }
+                } label: {
+                    Image(systemName: "chevron.left")
+                }
+                .disabled(coordinator.backStack.isEmpty)
+                .keyboardShortcut("[", modifiers: .command)
+                .help("后退 (⌘[)")
+
+                Button {
+                    Task { await coordinator.goForward() }
+                } label: {
+                    Image(systemName: "chevron.right")
+                }
+                .disabled(coordinator.forwardStack.isEmpty)
+                .keyboardShortcut("]", modifiers: .command)
+                .help("前进 (⌘])")
+
+                Button {
+                    let parent = OpenListPath.parent(of: coordinator.currentPath)
+                    Task { await coordinator.loadDirectory(path: parent, recordHistory: true, refresh: false) }
+                } label: {
+                    Image(systemName: "arrow.up")
+                }
+                .disabled(coordinator.currentPath == "/")
+                .help("上一级目录")
+            }
+
+            ToolbarItemGroup(placement: .primaryAction) {
+                Picker("视图", selection: $viewMode) {
+                    Image(systemName: "square.grid.2x2").tag(BrowserViewMode.grid)
+                    Image(systemName: "list.bullet").tag(BrowserViewMode.list)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 78)
+
+                Button {
+                    showNewFolderAlert = true
+                } label: {
+                    Label("新建目录", systemImage: "folder.badge.plus")
+                }
+                .disabled(!coordinator.canModifyCurrentDirectory)
+
+                Menu {
+                    Button("上传文件…") { pickAndUpload(directories: false) }
+                    Button("上传整个文件夹（递归）…") { pickAndUpload(directories: true) }
+                } label: {
+                    Label("上传", systemImage: "square.and.arrow.up")
+                }
+                .disabled(!coordinator.canModifyCurrentDirectory)
+
+                Button {
+                    Task { await coordinator.loadDirectory(path: coordinator.currentPath, recordHistory: false, refresh: true) }
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                }
+
+                if let site = coordinator.selectedSite {
+                    Button {
+                        Task { await coordinator.mountSiteInFinderWebDAV(site) }
+                    } label: {
+                        Label("挂载到访达", systemImage: "externaldrive.badge.plus")
+                    }
+                    .help("通过原生 WebDAV 挂载到 macOS 访达")
+                }
+
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        showInspector.toggle()
+                    }
+                } label: {
+                    Label("检查器", systemImage: "sidebar.right")
+                }
+            }
+        }
+        .searchable(text: $coordinator.searchQuery, prompt: coordinator.searchScopeGlobal ? "搜索全站文件" : "搜索当前目录及子目录")
+        .onSubmit(of: .search) {
+            Task { await coordinator.performSearch() }
+        }
+        .onChange(of: coordinator.searchQuery) { _, newValue in
+            if newValue.isEmpty {
+                Task { await coordinator.loadDirectory(path: coordinator.currentPath, recordHistory: false, refresh: false) }
+            }
+        }
+        .alert("新建目录", isPresented: $showNewFolderAlert) {
+            TextField("目录名称", text: $newFolderName)
+            Button("取消", role: .cancel) { newFolderName = "" }
+            Button("创建") {
+                let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                newFolderName = ""
+                guard !name.isEmpty else { return }
+                Task { await coordinator.createFolder(named: name) }
+            }
+        }
+        .alert("重命名", isPresented: Binding(
+            get: { renameTarget != nil },
+            set: { if !$0 { renameTarget = nil } }
+        )) {
+            TextField("新名称", text: $renameText)
+            Button("取消", role: .cancel) { renameTarget = nil }
+            Button("确定") {
+                if let target = renameTarget {
+                    let next = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    renameTarget = nil
+                    if !next.isEmpty {
+                        Task { await coordinator.renameItem(target, to: next) }
+                    }
+                }
+            }
+        }
+        .alert("移动到目标目录", isPresented: $showMoveAlert) {
+            TextField("目标路径（如 /local/Archive）", text: $moveDestinationPath)
+            Button("取消", role: .cancel) { moveTargets = [] }
+            Button("移动") {
+                let targets = moveTargets
+                let dst = moveDestinationPath
+                moveTargets = []
+                Task { await coordinator.moveItems(targets, toDestinationDir: dst) }
+            }
+        }
+        .sheet(item: $migrateTarget) { item in
+            CrossDriveMigrateSheet(coordinator: coordinator, item: item)
+        }
+        .sheet(item: $previewTarget) { item in
+            OnlineMediaPreviewSheet(coordinator: coordinator, item: item)
+        }
+    }
+
+    // MARK: - Floating Liquid Glass Path & Filter Bar
+
+    private var floatingPathBar: some View {
+        HStack(spacing: 10) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(Array(pathComponents.enumerated()), id: \.offset) { idx, crumb in
+                        if idx > 0 {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        Button {
+                            Task { await coordinator.loadDirectory(path: crumb.fullPath, recordHistory: true, refresh: false) }
+                        } label: {
+                            HStack(spacing: 5) {
+                                if idx == 0 {
+                                    Image(systemName: coordinator.selectedSite?.isLocal == true ? "macmini.fill" : "icloud.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                                Text(crumb.title)
+                                    .font(.callout.weight(idx == pathComponents.count - 1 ? .semibold : .regular))
+                                    .foregroundStyle(idx == pathComponents.count - 1 ? .primary : .secondary)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(
+                                idx == pathComponents.count - 1 ? Color.primary.opacity(0.07) : Color.clear,
+                                in: Capsule()
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if !coordinator.searchQuery.isEmpty {
+                Toggle("全盘搜索", isOn: $coordinator.searchScopeGlobal)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .onChange(of: coordinator.searchScopeGlobal) { _, _ in
+                        Task { await coordinator.performSearch() }
+                    }
+            }
+
+            Text("\(sortedItems.count) 项")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+
+            Menu {
+                ForEach(FileSortOrder.allCases) { order in
+                    Button {
+                        if sortOrder == order { sortDescending.toggle() }
+                        else { sortOrder = order; sortDescending = false }
+                    } label: {
+                        if sortOrder == order {
+                            Label(order.rawValue, systemImage: sortDescending ? "arrow.down" : "arrow.up")
+                        } else {
+                            Text(order.rawValue)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: sortDescending ? "arrow.down" : "arrow.up")
+                        .font(.caption2.weight(.semibold))
+                    Text(sortOrder.rawValue)
+                        .font(.caption.weight(.medium))
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(Color.primary.opacity(0.06), in: Capsule())
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+
+            if coordinator.currentPathIsReadOnlyProtected {
+                StatusBadge("只读保护", color: .orange, systemImage: "lock.fill")
+            } else if !coordinator.currentProvider.isEmpty {
+                StatusBadge(
+                    coordinator.currentProvider,
+                    color: coordinator.canModifyCurrentDirectory ? .accentColor : .secondary,
+                    systemImage: coordinator.canModifyCurrentDirectory ? "checkmark.seal.fill" : "lock.fill"
+                )
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .adaptiveGlassSurface(cornerRadius: 14)
+    }
+
+    // MARK: - Empty Folder Canvas (Lush Native macOS 3D Folder)
+
+    private var emptyFolderCanvas: some View {
+        VStack(spacing: 16) {
+            ZStack {
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [Color.accentColor.opacity(0.18), Color.clear],
+                            center: .center,
+                            startRadius: 12,
+                            endRadius: 72
+                        )
+                    )
+                    .frame(width: 140, height: 140)
+
+                Image(nsImage: NativeFinderIconProvider.folderIcon())
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(width: 88, height: 88)
+                    .shadow(color: .black.opacity(0.14), radius: 12, x: 0, y: 6)
+            }
+
+            VStack(spacing: 5) {
+                Text("此目录为空")
+                    .font(.title3.weight(.semibold))
+                Text("拖放本地文件或文件夹到此区域上传，或挂载到 macOS 访达直接访问。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 400)
+            }
+
+            AdaptiveGlassCluster(spacing: 10) {
+                HStack(spacing: 10) {
+                    if coordinator.canModifyCurrentDirectory {
+                        Button {
+                            pickAndUpload(directories: false)
+                        } label: {
+                            Label("上传文件", systemImage: "square.and.arrow.up")
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        Button {
+                            showNewFolderAlert = true
+                        } label: {
+                            Label("新建目录", systemImage: "folder.badge.plus")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+
+                    if let site = coordinator.selectedSite {
+                        Button {
+                            Task { await coordinator.mountSiteInFinderWebDAV(site) }
+                        } label: {
+                            Label("挂载到访达", systemImage: "externaldrive.badge.plus")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+        }
+        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Floating Multi-Select Glass Dock
+
+    private var floatingMultiSelectDock: some View {
+        AdaptiveGlassCluster(spacing: 10) {
+            HStack(spacing: 10) {
+                Text("已选 \(selectedItems.count) 项")
+                    .font(.callout.weight(.semibold))
+                    .padding(.horizontal, 6)
+
+                Divider().frame(height: 16)
+
+                Button {
+                    Task { await coordinator.downloadItemsBatch(selectedItems) }
+                } label: {
+                    Label("批量下载", systemImage: "arrow.down.circle")
+                }
+                .buttonStyle(.borderless)
+
+                if coordinator.canModifyCurrentDirectory {
+                    Button {
+                        moveTargets = selectedItems
+                        moveDestinationPath = coordinator.currentPath
+                        showMoveAlert = true
+                    } label: {
+                        Label("移动…", systemImage: "folder")
+                    }
+                    .buttonStyle(.borderless)
+
+                    Button(role: .destructive) {
+                        Task { await coordinator.deleteItems(selectedItems) }
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                }
+
+                Divider().frame(height: 16)
+
+                Button {
+                    coordinator.selectedItemPaths.removeAll()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("取消选择")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .liquidGlassCapsule(interactive: true)
+            .shadow(color: .black.opacity(0.14), radius: 16, x: 0, y: 8)
+        }
+    }
+
+    // MARK: - Grid & List Content
+
+    private var gridContent: some View {
+        let activeClient = coordinator.selectedSite.flatMap { coordinator.client(for: $0.id) }
+        return ScrollView {
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 154, maximum: 184), spacing: 18)],
+                spacing: 18
+            ) {
+                ForEach(sortedItems) { item in
+                    let isSelected = coordinator.selectedItemPaths.contains(item.path)
+                    let isHovered = hoveredPath == item.path
+
+                    VStack(spacing: 9) {
+                        ZStack(alignment: .topTrailing) {
+                            MediaThumbnailView(item: item, client: activeClient, large: true)
+                                .scaleEffect(isHovered ? 1.035 : 1.0)
+                                .animation(.spring(response: 0.24, dampingFraction: 0.78), value: isHovered)
+
+                            if coordinator.favorites.contains(item.path) {
+                                Image(systemName: "star.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.yellow)
+                                    .padding(5)
+                                    .background(.ultraThinMaterial, in: Circle())
+                                    .shadow(color: .black.opacity(0.12), radius: 3, x: 0, y: 1)
+                                    .offset(x: -4, y: 4)
+                            }
+                        }
+
+                        VStack(spacing: 3) {
+                            Text(item.name)
+                                .font(.callout.weight(isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? .white : .primary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2.5)
+                                .background(
+                                    isSelected ? Color.accentColor : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
+
+                            Text(item.isDir ? "文件夹" : Formatters.byteCount(item.size))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity)
+                    .background(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(
+                                isSelected
+                                    ? Color.accentColor.opacity(0.11)
+                                    : (isHovered ? Color.primary.opacity(0.045) : Color.clear)
+                            )
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(
+                                isSelected
+                                    ? Color.accentColor.opacity(0.38)
+                                    : (isHovered ? Color.primary.opacity(0.10) : Color.clear),
+                                lineWidth: 1
+                            )
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .onHover { hovering in
+                        hoveredPath = hovering ? item.path : (hoveredPath == item.path ? nil : hoveredPath)
+                    }
+                    .onTapGesture(count: 2) { openItem(item) }
+                    .onTapGesture {
+                        if NSEvent.modifierFlags.contains(.command) {
+                            if coordinator.selectedItemPaths.contains(item.path) {
+                                coordinator.selectedItemPaths.remove(item.path)
+                            } else {
+                                coordinator.selectedItemPaths.insert(item.path)
+                            }
+                        } else {
+                            coordinator.selectedItemPaths = [item.path]
+                        }
+                        coordinator.inspectedItem = item
+                    }
+                    .contextMenu { itemContextMenu(item) }
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 8)
+            .padding(.bottom, selectedItems.count > 1 ? 82 : 24)
+        }
+    }
+
+    private var listContent: some View {
+        let activeClient = coordinator.selectedSite.flatMap { coordinator.client(for: $0.id) }
+        return Table(sortedItems, selection: $coordinator.selectedItemPaths) {
+            TableColumn("名称") { item in
+                HStack(spacing: 12) {
+                    MediaThumbnailView(item: item, client: activeClient, large: false)
+                    Text(item.name)
+                        .font(.body)
+                        .lineLimit(1)
+                    if coordinator.favorites.contains(item.path) {
+                        Image(systemName: "star.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.yellow)
+                    }
+                }
+                .padding(.vertical, 3)
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) { openItem(item) }
+                .contextMenu { itemContextMenu(item) }
+            }
+            .width(min: 250, ideal: 360)
+
+            TableColumn("类型") { item in
+                Text(MediaKind.classify(item).displayName)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .width(78)
+
+            TableColumn("大小") { item in
+                Text(item.isDir ? "—" : Formatters.byteCount(item.size))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            .width(92)
+
+            TableColumn("修改时间") { item in
+                Text(Formatters.dateTime(item.modified))
+                    .foregroundStyle(.secondary)
+            }
+            .width(148)
+        }
+        .onChange(of: coordinator.selectedItemPaths) { _, paths in
+            if let first = paths.first {
+                coordinator.inspectedItem = sortedItems.first { $0.path == first }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func itemContextMenu(_ item: RemoteFileItem) -> some View {
+        if item.isDir {
+            Button("打开目录") { openItem(item) }
+            Button("递归下载整个文件夹到…") { pickSaveAndDownload(item) }
+            Button("递归下载到默认下载目录") { Task { await coordinator.downloadItemToDefaultFolder(item) } }
+        } else {
+            if MediaKind.classify(item).supportsInlineStreamPreview {
+                Button("在线预览 / 播放") { previewTarget = item }
+            }
+            Button("系统快速查看 (空格 Quick Look)") { Task { await coordinator.quickLookItem(item) } }
+            Button("下载到默认目录") { Task { await coordinator.downloadItemToDefaultFolder(item) } }
+            Button("另存为…") { pickSaveAndDownload(item) }
+            Button("复制分享直链") { Task { await coordinator.copyShareLink(for: item) } }
+        }
+        Divider()
+        Button(coordinator.favorites.contains(item.path) ? "取消收藏" : "添加到收藏夹") {
+            Task { await coordinator.toggleFavorite(item) }
+        }
+        if !item.isDir {
+            Button("跨网盘复制 / 安全迁移…") { migrateTarget = item }
+        }
+        if coordinator.canModifyCurrentDirectory {
+            Divider()
+            Button("重命名…") {
+                renameTarget = item
+                renameText = item.name
+            }
+            Button("移动到…") {
+                let targets = selectedItems.isEmpty ? [item] : selectedItems
+                moveTargets = targets
+                moveDestinationPath = coordinator.currentPath
+                showMoveAlert = true
+            }
+            Button("删除", role: .destructive) {
+                let toDelete = selectedItems.isEmpty ? [item] : selectedItems
+                Task { await coordinator.deleteItems(toDelete) }
+            }
+        }
+    }
+
+    private func openItem(_ item: RemoteFileItem) {
+        if item.isDir {
+            Task { await coordinator.loadDirectory(path: item.path, recordHistory: true, refresh: false) }
+        } else if MediaKind.classify(item).supportsInlineStreamPreview && coordinator.selectedSite?.isWebDAV != true {
+            previewTarget = item
+        } else {
+            Task { await coordinator.quickLookItem(item) }
+        }
+    }
+
+    private func pickAndUpload(directories: Bool) {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseFiles = !directories
+        panel.canChooseDirectories = directories
+        if panel.runModal() == .OK {
+            Task { await coordinator.uploadLocalURLs(panel.urls) }
+        }
+    }
+
+    private func pickSaveAndDownload(_ item: RemoteFileItem) {
+        if item.isDir {
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.canCreateDirectories = true
+            panel.prompt = "选择下载目标文件夹"
+            if panel.runModal() == .OK, let url = panel.url {
+                Task { await coordinator.downloadItem(item, to: url) }
+            }
+        } else {
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = item.name
+            if panel.runModal() == .OK, let url = panel.url {
+                Task { await coordinator.downloadItem(item, to: url) }
+            }
+        }
+    }
+
+    private func handleDrop(providers: [NSItemProvider]) -> Bool {
+        guard coordinator.canModifyCurrentDirectory else { return false }
+        for provider in providers {
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+                    Task { @MainActor in
+                        await coordinator.uploadLocalURLs([url])
+                    }
+                }
+            }
+        }
+        return true
+    }
+}
+
+struct FileInspectorPane: View {
+    @Bindable var coordinator: AppCoordinator
+    let onInlinePreview: (RemoteFileItem) -> Void
+
+    var body: some View {
+        let activeClient = coordinator.selectedSite.flatMap { coordinator.client(for: $0.id) }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                if let item = coordinator.inspectedItem {
+                    // Hero Preview Card
+                    VStack(spacing: 12) {
+                        MediaThumbnailView(item: item, client: activeClient, large: true)
+
+                        VStack(spacing: 4) {
+                            Text(item.name)
+                                .font(.headline)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(3)
+                            StatusBadge(
+                                "\(MediaKind.classify(item).displayName) · \(item.isDir ? "目录" : Formatters.byteCount(item.size))",
+                                color: .accentColor
+                            )
+                        }
+
+                        if !item.isDir {
+                            HStack(spacing: 8) {
+                                if MediaKind.classify(item).supportsInlineStreamPreview && coordinator.selectedSite?.isWebDAV != true {
+                                    Button {
+                                        onInlinePreview(item)
+                                    } label: {
+                                        Label("预览", systemImage: "play.fill")
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                } else {
+                                    Button {
+                                        Task { await coordinator.quickLookItem(item) }
+                                    } label: {
+                                        Label("快速查看", systemImage: "eye")
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                }
+
+                                Button {
+                                    Task { await coordinator.downloadItemToDefaultFolder(item) }
+                                } label: {
+                                    Label("下载", systemImage: "arrow.down.circle")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+
+                                Button {
+                                    Task { await coordinator.copyShareLink(for: item) }
+                                } label: {
+                                    Image(systemName: "link")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .help("复制分享直链")
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(14)
+                    .adaptiveGlassSurface(cornerRadius: 16)
+
+                    // Metadata Card
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("文件信息")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        labeledRow("路径", item.path)
+                        labeledRow("修改时间", Formatters.dateTime(item.modified))
+                        labeledRow("创建时间", Formatters.dateTime(item.created))
+                        labeledRow("存储驱动", item.provider ?? coordinator.currentProvider)
+                        if let hash = item.preferredHash {
+                            labeledRow("校验和 (\(hash.algorithm.uppercased()))", hash.value)
+                        } else {
+                            labeledRow("校验和", "当前驱动未提供")
+                        }
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .adaptiveGlassSurface(cornerRadius: 14)
+
+                    // Capabilities Card
+                    let driverCaps = DriverCapabilityMatrix.capabilities(for: item.provider ?? coordinator.currentProvider)
+                    let user = coordinator.selectedSite.flatMap { coordinator.userInfoBySite[$0.id] }
+                    let eff = DriverCapabilityMatrix.effectiveCapabilities(
+                        driverName: item.provider ?? coordinator.currentProvider,
+                        user: user,
+                        directoryCanWrite: coordinator.canModifyCurrentDirectory
+                    )
+
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("驱动能力与权限")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        capabilityFlag("读取", eff.canRead)
+                        capabilityFlag("写入 / 上传", eff.canWrite)
+                        capabilityFlag("重命名", eff.canRename)
+                        capabilityFlag("移动", eff.canReparent)
+                        capabilityFlag("删除", eff.canDelete)
+                        capabilityFlag("内容校验和", driverCaps.supportsHash)
+                        capabilityFlag("可靠修改时间", driverCaps.hasReliableMtime)
+                        Text(driverCaps.notes)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 4)
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .adaptiveGlassSurface(cornerRadius: 14)
+                } else {
+                    VStack(spacing: 12) {
+                        Image(systemName: "info.circle")
+                            .font(.system(size: 34))
+                            .foregroundStyle(.tertiary)
+                        Text("未选择文件")
+                            .font(.headline)
+                        Text("单击选中项目查看详情，按空格键 Quick Look，双击图片或视频即可在线流畅预览。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 48)
+                    .padding(.horizontal, 12)
+                }
+            }
+            .padding(14)
+        }
+    }
+
+    private func labeledRow(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(value.isEmpty ? "—" : value)
+                .font(.caption)
+                .textSelection(.enabled)
+        }
+    }
+
+    private func capabilityFlag(_ title: String, _ supported: Bool) -> some View {
+        HStack {
+            Image(systemName: supported ? "checkmark.circle.fill" : "minus.circle")
+                .font(.caption)
+                .foregroundStyle(supported ? .green : .secondary)
+            Text(title).font(.caption)
+            Spacer()
+        }
+    }
+}
+
+struct CrossDriveMigrateSheet: View {
+    @Bindable var coordinator: AppCoordinator
+    let item: RemoteFileItem
+    @Environment(\.dismiss) private var dismiss
+
+    @ViewState private var targetSiteID: UUID?
+    @ViewState private var targetDir: String = "/"
+    @ViewState private var deleteSourceAfterVerifiedCopy: Bool = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("跨网盘复制 / 迁移")
+                .font(.title3.weight(.semibold))
+
+            Form {
+                LabeledContent("源文件", value: item.path)
+                Picker("目标站点", selection: $targetSiteID) {
+                    ForEach(coordinator.sites) { site in
+                        Text(site.name).tag(Optional(site.id))
+                    }
+                }
+                TextField("目标目录路径（如 /aliyun/backup）", text: $targetDir)
+                Toggle("复制并校验成功后删除源文件（安全迁移）", isOn: $deleteSourceAfterVerifiedCopy)
+                Text("数据安全保证：系统将先完成复制并对目标文件大小与校验和进行确认，只有完全确认成功后才会删除源文件。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .formStyle(.grouped)
+
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button(deleteSourceAfterVerifiedCopy ? "开始安全迁移" : "开始复制") {
+                    guard let dstID = targetSiteID ?? coordinator.selectedSiteID else { return }
+                    Task {
+                        await coordinator.migrateItemCrossDrive(
+                            item,
+                            toSiteID: dstID,
+                            destinationDir: targetDir,
+                            deleteSourceAfterVerifiedCopy: deleteSourceAfterVerifiedCopy
+                        )
+                    }
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20)
+        .frame(width: 480)
+        .onAppear { targetSiteID = coordinator.selectedSiteID }
+    }
+}
+
+struct FavoritesAndRecentsView: View {
+    enum Mode { case favorites, recents }
+    @Bindable var coordinator: AppCoordinator
+    let mode: Mode
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                GlassHeroHeader(
+                    icon: mode == .favorites ? "star.fill" : "clock.fill",
+                    iconColor: mode == .favorites ? .yellow : .accentColor,
+                    title: mode == .favorites ? "收藏夹" : "最近使用",
+                    subtitle: mode == .favorites ? "快速访问常用云端目录与重要文档" : "记录近期在线预览、Quick Look 或下载过的文件"
+                ) {
+                    EmptyView()
+                }
+
+                if mode == .favorites {
+                    let paths = Array(coordinator.favorites).sorted()
+                    if paths.isEmpty {
+                        ContentUnavailableView("暂无收藏", systemImage: "star", description: Text("在文件浏览器中右键文件或文件夹即可添加到收藏夹。"))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 48)
+                    } else {
+                        LazyVStack(spacing: 10) {
+                            ForEach(paths, id: \.self) { path in
+                                HStack(spacing: 12) {
+                                    Image(nsImage: NativeFinderIconProvider.icon(forName: OpenListPath.basename(of: path), isDir: !OpenListPath.basename(of: path).contains(".")))
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(width: 34, height: 34)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(OpenListPath.basename(of: path)).font(.body.weight(.medium))
+                                        Text(path).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Button("在云盘中定位") {
+                                        coordinator.selectedSection = .files
+                                        Task { await coordinator.loadDirectory(path: OpenListPath.parent(of: path), recordHistory: true, refresh: false) }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                                .padding(12)
+                                .adaptiveGlassSurface(cornerRadius: 14)
+                            }
+                        }
+                    }
+                } else {
+                    if coordinator.recentItems.isEmpty {
+                        ContentUnavailableView("暂无最近使用记录", systemImage: "clock", description: Text("预览或下载云端文件后将自动记录在此。"))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 48)
+                    } else {
+                        LazyVStack(spacing: 10) {
+                            ForEach(coordinator.recentItems, id: \.path) { item in
+                                HStack(spacing: 12) {
+                                    Image(nsImage: NativeFinderIconProvider.icon(forName: item.name, isDir: item.isDir))
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(width: 34, height: 34)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.name).font(.body.weight(.medium))
+                                        Text(item.path).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Text(Formatters.dateTime(item.accessedAt))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(12)
+                                .adaptiveGlassSurface(cornerRadius: 14)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(20)
+        }
+        .navigationTitle(mode == .favorites ? "收藏夹" : "最近使用")
+    }
+}

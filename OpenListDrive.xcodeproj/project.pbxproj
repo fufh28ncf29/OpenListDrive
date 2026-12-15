@@ -1,516 +1,173 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>archiveVersion</key>
-	<string>1</string>
-	<key>classes</key>
-	<dict/>
-	<key>objectVersion</key>
-	<string>56</string>
-	<key>objects</key>
-	<dict>
-		<key>000000000000000000000001</key>
-		<dict>
-			<key>isa</key>
-			<string>PBXFileReference</string>
-			<key>lastKnownFileType</key>
-			<string>sourcecode.swift</string>
-			<key>path</key>
-			<string>Shared/OpenList.swift</string>
-			<key>sourceTree</key>
-			<string>&lt;group&gt;</string>
-		</dict>
-		<key>000000000000000000000002</key>
-		<dict>
-			<key>isa</key>
-			<string>PBXFileReference</string>
-			<key>lastKnownFileType</key>
-			<string>sourcecode.swift</string>
-			<key>path</key>
-			<string>App/Drive.swift</string>
-			<key>sourceTree</key>
-			<string>&lt;group&gt;</string>
-		</dict>
-		<key>000000000000000000000003</key>
-		<dict>
-			<key>isa</key>
-			<string>PBXFileReference</string>
-			<key>lastKnownFileType</key>
-			<string>sourcecode.swift</string>
-			<key>path</key>
-			<string>Provider/Provider.swift</string>
-			<key>sourceTree</key>
-			<string>&lt;group&gt;</string>
-		</dict>
-		<key>000000000000000000000004</key>
-		<dict>
-			<key>explicitFileType</key>
-			<string>wrapper.app-extension</string>
-			<key>isa</key>
-			<string>PBXFileReference</string>
-			<key>path</key>
-			<string>DriveProvider.appex</string>
-			<key>sourceTree</key>
-			<string>BUILT_PRODUCTS_DIR</string>
-		</dict>
-		<key>000000000000000000000005</key>
-		<dict>
-			<key>fileRef</key>
-			<string>000000000000000000000001</string>
-			<key>isa</key>
-			<string>PBXBuildFile</string>
-		</dict>
-		<key>000000000000000000000006</key>
-		<dict>
-			<key>fileRef</key>
-			<string>000000000000000000000003</string>
-			<key>isa</key>
-			<string>PBXBuildFile</string>
-		</dict>
-		<key>000000000000000000000007</key>
-		<dict>
-			<key>buildActionMask</key>
-			<string>2147483647</string>
-			<key>files</key>
-			<array>
-				<string>000000000000000000000005</string>
-				<string>000000000000000000000006</string>
-			</array>
-			<key>isa</key>
-			<string>PBXSourcesBuildPhase</string>
-			<key>runOnlyForDeploymentPostprocessing</key>
-			<string>0</string>
-		</dict>
-		<key>000000000000000000000008</key>
-		<dict>
-			<key>buildSettings</key>
-			<dict>
-				<key>APPLICATION_EXTENSION_API_ONLY</key>
-				<string>YES</string>
-				<key>CODE_SIGN_ENTITLEMENTS</key>
-				<string>Provider/Drive.entitlements</string>
-				<key>CODE_SIGN_STYLE</key>
-				<string>Automatic</string>
-				<key>ENABLE_HARDENED_RUNTIME</key>
-				<string>YES</string>
-				<key>INFOPLIST_FILE</key>
-				<string>Provider/Info.plist</string>
-				<key>OTHER_LDFLAGS</key>
-				<array>
-					<string>-e</string>
-					<string>_NSExtensionMain</string>
-				</array>
-				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
-				<string>org.openlistdrive.mac.provider</string>
-				<key>PRODUCT_NAME</key>
-				<string>DriveProvider</string>
-				<key>SKIP_INSTALL</key>
-				<string>YES</string>
-			</dict>
-			<key>isa</key>
-			<string>XCBuildConfiguration</string>
-			<key>name</key>
-			<string>Debug</string>
-		</dict>
-		<key>000000000000000000000009</key>
-		<dict>
-			<key>buildSettings</key>
-			<dict>
-				<key>APPLICATION_EXTENSION_API_ONLY</key>
-				<string>YES</string>
-				<key>CODE_SIGN_ENTITLEMENTS</key>
-				<string>Provider/Drive.entitlements</string>
-				<key>CODE_SIGN_STYLE</key>
-				<string>Automatic</string>
-				<key>ENABLE_HARDENED_RUNTIME</key>
-				<string>YES</string>
-				<key>INFOPLIST_FILE</key>
-				<string>Provider/Info.plist</string>
-				<key>OTHER_LDFLAGS</key>
-				<array>
-					<string>-e</string>
-					<string>_NSExtensionMain</string>
-				</array>
-				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
-				<string>org.openlistdrive.mac.provider</string>
-				<key>PRODUCT_NAME</key>
-				<string>DriveProvider</string>
-				<key>SKIP_INSTALL</key>
-				<string>YES</string>
-			</dict>
-			<key>isa</key>
-			<string>XCBuildConfiguration</string>
-			<key>name</key>
-			<string>Release</string>
-		</dict>
-		<key>00000000000000000000000A</key>
-		<dict>
-			<key>buildConfigurations</key>
-			<array>
-				<string>000000000000000000000008</string>
-				<string>000000000000000000000009</string>
-			</array>
-			<key>defaultConfigurationIsVisible</key>
-			<string>0</string>
-			<key>defaultConfigurationName</key>
-			<string>Release</string>
-			<key>isa</key>
-			<string>XCConfigurationList</string>
-		</dict>
-		<key>00000000000000000000000B</key>
-		<dict>
-			<key>buildConfigurationList</key>
-			<string>00000000000000000000000A</string>
-			<key>buildPhases</key>
-			<array>
-				<string>000000000000000000000007</string>
-			</array>
-			<key>buildRules</key>
-			<array/>
-			<key>dependencies</key>
-			<array/>
-			<key>isa</key>
-			<string>PBXNativeTarget</string>
-			<key>name</key>
-			<string>DriveProvider</string>
-			<key>productName</key>
-			<string>DriveProvider</string>
-			<key>productReference</key>
-			<string>000000000000000000000004</string>
-			<key>productType</key>
-			<string>com.apple.product-type.app-extension</string>
-		</dict>
-		<key>00000000000000000000000C</key>
-		<dict>
-			<key>explicitFileType</key>
-			<string>wrapper.application</string>
-			<key>isa</key>
-			<string>PBXFileReference</string>
-			<key>path</key>
-			<string>OpenList Drive.app</string>
-			<key>sourceTree</key>
-			<string>BUILT_PRODUCTS_DIR</string>
-		</dict>
-		<key>00000000000000000000000D</key>
-		<dict>
-			<key>fileRef</key>
-			<string>000000000000000000000001</string>
-			<key>isa</key>
-			<string>PBXBuildFile</string>
-		</dict>
-		<key>00000000000000000000000E</key>
-		<dict>
-			<key>fileRef</key>
-			<string>000000000000000000000002</string>
-			<key>isa</key>
-			<string>PBXBuildFile</string>
-		</dict>
-		<key>00000000000000000000000F</key>
-		<dict>
-			<key>buildActionMask</key>
-			<string>2147483647</string>
-			<key>files</key>
-			<array>
-				<string>00000000000000000000000D</string>
-				<string>00000000000000000000000E</string>
-				<string>BBBBBBBBBBBBBBBBBBBBBBBB</string>
-				<string>DDDDDDDDDDDDDDDDDDDDDDDD</string>
-				<string>FFFFFFFFFFFFFFFFFFFFFFFF</string>
-			</array>
-			<key>isa</key>
-			<string>PBXSourcesBuildPhase</string>
-			<key>runOnlyForDeploymentPostprocessing</key>
-			<string>0</string>
-		</dict>
-		<key>000000000000000000000010</key>
-		<dict>
-			<key>fileRef</key>
-			<string>000000000000000000000004</string>
-			<key>isa</key>
-			<string>PBXBuildFile</string>
-			<key>settings</key>
-			<dict>
-				<key>ATTRIBUTES</key>
-				<array>
-					<string>RemoveHeadersOnCopy</string>
-				</array>
-			</dict>
-		</dict>
-		<key>000000000000000000000011</key>
-		<dict>
-			<key>buildActionMask</key>
-			<string>2147483647</string>
-			<key>dstPath</key>
-			<string></string>
-			<key>dstSubfolderSpec</key>
-			<string>13</string>
-			<key>files</key>
-			<array>
-				<string>000000000000000000000010</string>
-			</array>
-			<key>isa</key>
-			<string>PBXCopyFilesBuildPhase</string>
-			<key>runOnlyForDeploymentPostprocessing</key>
-			<string>0</string>
-		</dict>
-		<key>000000000000000000000012</key>
-		<dict>
-			<key>containerPortal</key>
-			<string>00000000000000000000001C</string>
-			<key>isa</key>
-			<string>PBXContainerItemProxy</string>
-			<key>proxyType</key>
-			<string>1</string>
-			<key>remoteGlobalIDString</key>
-			<string>00000000000000000000000B</string>
-			<key>remoteInfo</key>
-			<string>DriveProvider</string>
-		</dict>
-		<key>000000000000000000000013</key>
-		<dict>
-			<key>isa</key>
-			<string>PBXTargetDependency</string>
-			<key>target</key>
-			<string>00000000000000000000000B</string>
-			<key>targetProxy</key>
-			<string>000000000000000000000012</string>
-		</dict>
-		<key>000000000000000000000014</key>
-		<dict>
-			<key>buildSettings</key>
-			<dict>
-				<key>CODE_SIGN_ENTITLEMENTS</key>
-				<string>App/Drive.entitlements</string>
-				<key>CODE_SIGN_STYLE</key>
-				<string>Automatic</string>
-				<key>ENABLE_HARDENED_RUNTIME</key>
-				<string>YES</string>
-				<key>INFOPLIST_FILE</key>
-				<string>App/Info.plist</string>
-				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
-				<string>org.openlistdrive.mac</string>
-				<key>PRODUCT_NAME</key>
-				<string>OpenList Drive</string>
-				<key>SKIP_INSTALL</key>
-				<string>NO</string>
-			</dict>
-			<key>isa</key>
-			<string>XCBuildConfiguration</string>
-			<key>name</key>
-			<string>Debug</string>
-		</dict>
-		<key>000000000000000000000015</key>
-		<dict>
-			<key>buildSettings</key>
-			<dict>
-				<key>CODE_SIGN_ENTITLEMENTS</key>
-				<string>App/Drive.entitlements</string>
-				<key>CODE_SIGN_STYLE</key>
-				<string>Automatic</string>
-				<key>ENABLE_HARDENED_RUNTIME</key>
-				<string>YES</string>
-				<key>INFOPLIST_FILE</key>
-				<string>App/Info.plist</string>
-				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
-				<string>org.openlistdrive.mac</string>
-				<key>PRODUCT_NAME</key>
-				<string>OpenList Drive</string>
-				<key>SKIP_INSTALL</key>
-				<string>NO</string>
-			</dict>
-			<key>isa</key>
-			<string>XCBuildConfiguration</string>
-			<key>name</key>
-			<string>Release</string>
-		</dict>
-		<key>000000000000000000000016</key>
-		<dict>
-			<key>buildConfigurations</key>
-			<array>
-				<string>000000000000000000000014</string>
-				<string>000000000000000000000015</string>
-			</array>
-			<key>defaultConfigurationIsVisible</key>
-			<string>0</string>
-			<key>defaultConfigurationName</key>
-			<string>Release</string>
-			<key>isa</key>
-			<string>XCConfigurationList</string>
-		</dict>
-		<key>000000000000000000000017</key>
-		<dict>
-			<key>buildConfigurationList</key>
-			<string>000000000000000000000016</string>
-			<key>buildPhases</key>
-			<array>
-				<string>00000000000000000000000F</string>
-				<string>000000000000000000000011</string>
-			</array>
-			<key>buildRules</key>
-			<array/>
-			<key>dependencies</key>
-			<array>
-				<string>000000000000000000000013</string>
-			</array>
-			<key>isa</key>
-			<string>PBXNativeTarget</string>
-			<key>name</key>
-			<string>OpenList Drive</string>
-			<key>productName</key>
-			<string>OpenList Drive</string>
-			<key>productReference</key>
-			<string>00000000000000000000000C</string>
-			<key>productType</key>
-			<string>com.apple.product-type.application</string>
-		</dict>
-		<key>000000000000000000000018</key>
-		<dict>
-			<key>children</key>
-			<array>
-				<string>000000000000000000000001</string>
-				<string>000000000000000000000002</string>
-				<string>000000000000000000000003</string>
-				<string>000000000000000000000004</string>
-				<string>00000000000000000000000C</string>
-				<string>AAAAAAAAAAAAAAAAAAAAAAAA</string>
-				<string>CCCCCCCCCCCCCCCCCCCCCCCC</string>
-				<string>EEEEEEEEEEEEEEEEEEEEEEEE</string>
-			</array>
-			<key>isa</key>
-			<string>PBXGroup</string>
-			<key>sourceTree</key>
-			<string>&lt;group&gt;</string>
-		</dict>
-		<key>000000000000000000000019</key>
-		<dict>
-			<key>buildSettings</key>
-			<dict>
-				<key>MACOSX_DEPLOYMENT_TARGET</key>
-				<string>14.0</string>
-				<key>SDKROOT</key>
-				<string>macosx</string>
-				<key>SWIFT_VERSION</key>
-				<string>5.0</string>
-			</dict>
-			<key>isa</key>
-			<string>XCBuildConfiguration</string>
-			<key>name</key>
-			<string>Debug</string>
-		</dict>
-		<key>00000000000000000000001A</key>
-		<dict>
-			<key>buildSettings</key>
-			<dict>
-				<key>MACOSX_DEPLOYMENT_TARGET</key>
-				<string>14.0</string>
-				<key>SDKROOT</key>
-				<string>macosx</string>
-				<key>SWIFT_VERSION</key>
-				<string>5.0</string>
-			</dict>
-			<key>isa</key>
-			<string>XCBuildConfiguration</string>
-			<key>name</key>
-			<string>Release</string>
-		</dict>
-		<key>00000000000000000000001B</key>
-		<dict>
-			<key>buildConfigurations</key>
-			<array>
-				<string>000000000000000000000019</string>
-				<string>00000000000000000000001A</string>
-			</array>
-			<key>defaultConfigurationIsVisible</key>
-			<string>0</string>
-			<key>defaultConfigurationName</key>
-			<string>Release</string>
-			<key>isa</key>
-			<string>XCConfigurationList</string>
-		</dict>
-		<key>00000000000000000000001C</key>
-		<dict>
-			<key>buildConfigurationList</key>
-			<string>00000000000000000000001B</string>
-			<key>compatibilityVersion</key>
-			<string>Xcode 14.0</string>
-			<key>developmentRegion</key>
-			<string>en</string>
-			<key>isa</key>
-			<string>PBXProject</string>
-			<key>knownRegions</key>
-			<array>
-				<string>en</string>
-				<string>Base</string>
-			</array>
-			<key>mainGroup</key>
-			<string>000000000000000000000018</string>
-			<key>projectDirPath</key>
-			<string></string>
-			<key>projectRoot</key>
-			<string></string>
-			<key>targets</key>
-			<array>
-				<string>000000000000000000000017</string>
-				<string>00000000000000000000000B</string>
-			</array>
-		</dict>
-		<key>AAAAAAAAAAAAAAAAAAAAAAAA</key>
-		<dict>
-			<key>isa</key>
-			<string>PBXFileReference</string>
-			<key>lastKnownFileType</key>
-			<string>sourcecode.swift</string>
-			<key>path</key>
-			<string>App/Admin.swift</string>
-			<key>sourceTree</key>
-			<string>&lt;group&gt;</string>
-		</dict>
-		<key>BBBBBBBBBBBBBBBBBBBBBBBB</key>
-		<dict>
-			<key>fileRef</key>
-			<string>AAAAAAAAAAAAAAAAAAAAAAAA</string>
-			<key>isa</key>
-			<string>PBXBuildFile</string>
-		</dict>
-		<key>CCCCCCCCCCCCCCCCCCCCCCCC</key>
-		<dict>
-			<key>isa</key>
-			<string>PBXFileReference</string>
-			<key>lastKnownFileType</key>
-			<string>sourcecode.swift</string>
-			<key>path</key>
-			<string>App/FileBrowser.swift</string>
-			<key>sourceTree</key>
-			<string>&lt;group&gt;</string>
-		</dict>
-		<key>DDDDDDDDDDDDDDDDDDDDDDDD</key>
-		<dict>
-			<key>fileRef</key>
-			<string>CCCCCCCCCCCCCCCCCCCCCCCC</string>
-			<key>isa</key>
-			<string>PBXBuildFile</string>
-		</dict>
-		<key>EEEEEEEEEEEEEEEEEEEEEEEE</key>
-		<dict>
-			<key>isa</key>
-			<string>PBXFileReference</string>
-			<key>lastKnownFileType</key>
-			<string>sourcecode.swift</string>
-			<key>path</key>
-			<string>App/Media.swift</string>
-			<key>sourceTree</key>
-			<string>&lt;group&gt;</string>
-		</dict>
-		<key>FFFFFFFFFFFFFFFFFFFFFFFF</key>
-		<dict>
-			<key>fileRef</key>
-			<string>EEEEEEEEEEEEEEEEEEEEEEEE</string>
-			<key>isa</key>
-			<string>PBXBuildFile</string>
-		</dict>
-	</dict>
-	<key>rootObject</key>
-	<string>00000000000000000000001C</string>
-</dict>
-</plist>
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+/* Begin PBXBuildFile section */
+		C6EB727A6F475978B2032715 /* DesignSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6A5065D8281D59BB60733E5; };
+		E1375C9BC967FF8EC1B55084 /* MediaPreviewKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE2FC0C1973E15E5AC90D736; };
+		930E5607979FFD8DED9104C9 /* QuickLookCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CD897D6E337E3798E7D386B; };
+		7AE92CD51D8C739EE9FF7185 /* MenuBarController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4BC29A9A7A988D3E8D2C45EB; };
+		2F5F6DF7FFCFEF2DB4DDB22E /* OpenListDriveApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F904C0A2F0965E5BD19D28D; };
+		0A3B9C45BDA0050C1707868A /* AppCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9DAA7C9E8F78752E8AE51C8B; };
+		B89A2C6271C2DE3BD11FD314 /* FileBrowserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22A9DBDD65D4971B898D1B32; };
+		3C5D5CDB7E1C7AFAEADA999D /* MainWindowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6AC58866CD7D13D636BA3181; };
+		C5E7C67298D40E1CD2070856 /* NativeAdminView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 578C7C66F7CEB81AF49E5D99; };
+		61F8C77CB65FA383B3917AB2 /* OnboardingWizardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACAD8CC43C7316CBB5285B22; };
+		02C3C29BD418808CD5BD150D /* ServiceAndLogsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15DE111D6B926A8FBCD9B917; };
+		E164CE1546527A8F87ADD870 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0FDCBA62132AEE2624B758; };
+		520BC428601D3017EA789AF7 /* SyncManagerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BCCD913C852643038BB5811; };
+		0A534523CF444D3593361D50 /* TransferCenterView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22BC91121CEE8E3A631D33BB; };
+		BDDF00E58383F579E5D69721 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = 1EF656E0075DABFA9AC1407B; };
+		8D8AACE3CB5F4C313C066AAE /* OpenListCore in Frameworks */ = {isa = PBXBuildFile; productRef = 951A1A5C9452CDFAC1D85258; };
+		DB877FF9BCF69370679EB503 /* OpenListSDK in Frameworks */ = {isa = PBXBuildFile; productRef = C09A21141B25B971F351BC92; };
+		0097803FA645A6AB9F57B6BE /* OpenListService in Frameworks */ = {isa = PBXBuildFile; productRef = 6C860E5B573039FA0C7B4285; };
+		8C422563BA85F3A5235FC438 /* OpenListSyncEngine in Frameworks */ = {isa = PBXBuildFile; productRef = 9CFDC2E5DE9DCC3BD49CB154; };
+		D6A8E5A26B6DB271726E4833 /* OpenListUpdate in Frameworks */ = {isa = PBXBuildFile; productRef = 344230DCDCC92FCB25514811; };
+/* End PBXBuildFile section */
+/* Begin PBXFileReference section */
+		788D2F5B87987BB06456D272 /* OpenListDrive.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = OpenListDrive.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		D6A5065D8281D59BB60733E5 /* DesignSystem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/OpenListDriveApp/Components/DesignSystem.swift"; sourceTree = SOURCE_ROOT; };
+		EE2FC0C1973E15E5AC90D736 /* MediaPreviewKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/OpenListDriveApp/Components/MediaPreviewKit.swift"; sourceTree = SOURCE_ROOT; };
+		7CD897D6E337E3798E7D386B /* QuickLookCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/OpenListDriveApp/Components/QuickLookCoordinator.swift"; sourceTree = SOURCE_ROOT; };
+		4BC29A9A7A988D3E8D2C45EB /* MenuBarController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/OpenListDriveApp/MenuBar/MenuBarController.swift"; sourceTree = SOURCE_ROOT; };
+		5F904C0A2F0965E5BD19D28D /* OpenListDriveApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/OpenListDriveApp/OpenListDriveApp.swift"; sourceTree = SOURCE_ROOT; };
+		9DAA7C9E8F78752E8AE51C8B /* AppCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/OpenListDriveApp/State/AppCoordinator.swift"; sourceTree = SOURCE_ROOT; };
+		22A9DBDD65D4971B898D1B32 /* FileBrowserView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/OpenListDriveApp/Views/FileBrowserView.swift"; sourceTree = SOURCE_ROOT; };
+		6AC58866CD7D13D636BA3181 /* MainWindowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/OpenListDriveApp/Views/MainWindowView.swift"; sourceTree = SOURCE_ROOT; };
+		578C7C66F7CEB81AF49E5D99 /* NativeAdminView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/OpenListDriveApp/Views/NativeAdminView.swift"; sourceTree = SOURCE_ROOT; };
+		ACAD8CC43C7316CBB5285B22 /* OnboardingWizardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/OpenListDriveApp/Views/OnboardingWizardView.swift"; sourceTree = SOURCE_ROOT; };
+		15DE111D6B926A8FBCD9B917 /* ServiceAndLogsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/OpenListDriveApp/Views/ServiceAndLogsView.swift"; sourceTree = SOURCE_ROOT; };
+		AA0FDCBA62132AEE2624B758 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/OpenListDriveApp/Views/SettingsView.swift"; sourceTree = SOURCE_ROOT; };
+		1BCCD913C852643038BB5811 /* SyncManagerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/OpenListDriveApp/Views/SyncManagerView.swift"; sourceTree = SOURCE_ROOT; };
+		22BC91121CEE8E3A631D33BB /* TransferCenterView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Sources/OpenListDriveApp/Views/TransferCenterView.swift"; sourceTree = SOURCE_ROOT; };
+		1EF656E0075DABFA9AC1407B /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = "Resources/AppIcon.icns"; sourceTree = SOURCE_ROOT; };
+		3F8ABCEAA73806C884A1E7DF /* Info-App.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Resources/Info-App.plist"; sourceTree = SOURCE_ROOT; };
+		06650BAFBB4C807A7BA663FD /* OpenListDrive.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "Entitlements/OpenListDrive.entitlements"; sourceTree = SOURCE_ROOT; };
+/* End PBXFileReference section */
+/* Begin PBXFrameworksBuildPhase section */
+		F001BC2AF9EB5498B3360756 /* Frameworks */ = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (
+			8D8AACE3CB5F4C313C066AAE,
+			DB877FF9BCF69370679EB503,
+			0097803FA645A6AB9F57B6BE,
+			8C422563BA85F3A5235FC438,
+			D6A8E5A26B6DB271726E4833,
+		); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXFrameworksBuildPhase section */
+/* Begin PBXGroup section */
+		ADCF10F76EBF2A74473E9DC4 = { isa = PBXGroup; children = (CF8D0BD4B75E8C2C174692A5, 22D02A9EFAC9B3FBBAEBE062, AE8196EEC9E5503A7F2E74FB, 00C45FD35CB0F9C5F764F070); sourceTree = "<group>"; };
+		00C45FD35CB0F9C5F764F070 = { isa = PBXGroup; children = (788D2F5B87987BB06456D272); name = Products; sourceTree = "<group>"; };
+		CF8D0BD4B75E8C2C174692A5 = { isa = PBXGroup; children = (
+			D6A5065D8281D59BB60733E5,
+			EE2FC0C1973E15E5AC90D736,
+			7CD897D6E337E3798E7D386B,
+			4BC29A9A7A988D3E8D2C45EB,
+			5F904C0A2F0965E5BD19D28D,
+			9DAA7C9E8F78752E8AE51C8B,
+			22A9DBDD65D4971B898D1B32,
+			6AC58866CD7D13D636BA3181,
+			578C7C66F7CEB81AF49E5D99,
+			ACAD8CC43C7316CBB5285B22,
+			15DE111D6B926A8FBCD9B917,
+			AA0FDCBA62132AEE2624B758,
+			1BCCD913C852643038BB5811,
+			22BC91121CEE8E3A631D33BB,
+		); name = OpenListDriveApp; sourceTree = "<group>"; };
+		22D02A9EFAC9B3FBBAEBE062 = { isa = PBXGroup; children = (1EF656E0075DABFA9AC1407B, 3F8ABCEAA73806C884A1E7DF); name = Resources; sourceTree = "<group>"; };
+		AE8196EEC9E5503A7F2E74FB = { isa = PBXGroup; children = (06650BAFBB4C807A7BA663FD); name = Entitlements; sourceTree = "<group>"; };
+/* End PBXGroup section */
+/* Begin PBXNativeTarget section */
+		D057B860A69D395C97AE4917 /* OpenListDrive */ = { isa = PBXNativeTarget; buildConfigurationList = 23746EFE221170E24101FE05; buildPhases = (8682261519D15BD64A9E5D31, F001BC2AF9EB5498B3360756, E28FAD8F60ECDED9B4AD087A); buildRules = (); dependencies = (); name = OpenListDrive; packageProductDependencies = (
+			951A1A5C9452CDFAC1D85258,
+			C09A21141B25B971F351BC92,
+			6C860E5B573039FA0C7B4285,
+			9CFDC2E5DE9DCC3BD49CB154,
+			344230DCDCC92FCB25514811,
+		); productName = OpenListDrive; productReference = 788D2F5B87987BB06456D272; productType = "com.apple.product-type.application"; };
+/* End PBXNativeTarget section */
+/* Begin PBXProject section */
+		98F54143AB4E86B28C3AFEE0 = { isa = PBXProject; attributes = { BuildIndependentTargetsInParallel = 1; LastSwiftUpdateCheck = 1600; }; buildConfigurationList = 3D29D9F3A882C4202964FB56; compatibilityVersion = "Xcode 15.0"; developmentRegion = "zh-Hans"; hasScannedForEncodings = 0; knownRegions = ("zh-Hans", en, Base); mainGroup = ADCF10F76EBF2A74473E9DC4; packageReferences = (92CB287E667FF508599464A3); productRefGroup = 00C45FD35CB0F9C5F764F070; projectDirPath = ""; projectRoot = ""; targets = (D057B860A69D395C97AE4917); };
+/* End PBXProject section */
+/* Begin PBXResourcesBuildPhase section */
+		E28FAD8F60ECDED9B4AD087A = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (BDDF00E58383F579E5D69721); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXResourcesBuildPhase section */
+/* Begin PBXSourcesBuildPhase section */
+		8682261519D15BD64A9E5D31 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (
+			C6EB727A6F475978B2032715,
+			E1375C9BC967FF8EC1B55084,
+			930E5607979FFD8DED9104C9,
+			7AE92CD51D8C739EE9FF7185,
+			2F5F6DF7FFCFEF2DB4DDB22E,
+			0A3B9C45BDA0050C1707868A,
+			B89A2C6271C2DE3BD11FD314,
+			3C5D5CDB7E1C7AFAEADA999D,
+			C5E7C67298D40E1CD2070856,
+			61F8C77CB65FA383B3917AB2,
+			02C3C29BD418808CD5BD150D,
+			E164CE1546527A8F87ADD870,
+			520BC428601D3017EA789AF7,
+			0A534523CF444D3593361D50,
+		); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXSourcesBuildPhase section */
+/* Begin XCBuildConfiguration section */
+		E3EBCBBFB33611052F1F254E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				MACOSX_DEPLOYMENT_TARGET = "14.0";
+				SDKROOT = "macosx";
+				SWIFT_VERSION = "6.0";
+				CODE_SIGN_IDENTITY = "-";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		45A51FDE45C8C9313F9CC216 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				MACOSX_DEPLOYMENT_TARGET = "14.0";
+				SDKROOT = "macosx";
+				SWIFT_VERSION = "6.0";
+				CODE_SIGN_IDENTITY = "-";
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+			};
+			name = Release;
+		};
+		754064D2901B6752E802BA06 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = "Entitlements/OpenListDrive.entitlements";
+				INFOPLIST_FILE = "Resources/Info-App.plist";
+				PRODUCT_BUNDLE_IDENTIFIER = "io.openlistdrive.app";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		831F0B0E7AD0243B76867D45 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = "Entitlements/OpenListDrive.entitlements";
+				INFOPLIST_FILE = "Resources/Info-App.plist";
+				PRODUCT_BUNDLE_IDENTIFIER = "io.openlistdrive.app";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+/* Begin XCConfigurationList section */
+		3D29D9F3A882C4202964FB56 = { isa = XCConfigurationList; buildConfigurations = (E3EBCBBFB33611052F1F254E, 45A51FDE45C8C9313F9CC216); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		23746EFE221170E24101FE05 = { isa = XCConfigurationList; buildConfigurations = (754064D2901B6752E802BA06, 831F0B0E7AD0243B76867D45); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+/* End XCConfigurationList section */
+/* Begin XCLocalSwiftPackageReference section */
+		92CB287E667FF508599464A3 = { isa = XCLocalSwiftPackageReference; relativePath = .; };
+/* End XCLocalSwiftPackageReference section */
+/* Begin XCSwiftPackageProductDependency section */
+		951A1A5C9452CDFAC1D85258 = { isa = XCSwiftPackageProductDependency; package = 92CB287E667FF508599464A3; productName = OpenListCore; };
+		C09A21141B25B971F351BC92 = { isa = XCSwiftPackageProductDependency; package = 92CB287E667FF508599464A3; productName = OpenListSDK; };
+		6C860E5B573039FA0C7B4285 = { isa = XCSwiftPackageProductDependency; package = 92CB287E667FF508599464A3; productName = OpenListService; };
+		9CFDC2E5DE9DCC3BD49CB154 = { isa = XCSwiftPackageProductDependency; package = 92CB287E667FF508599464A3; productName = OpenListSyncEngine; };
+		344230DCDCC92FCB25514811 = { isa = XCSwiftPackageProductDependency; package = 92CB287E667FF508599464A3; productName = OpenListUpdate; };
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 98F54143AB4E86B28C3AFEE0;
+}

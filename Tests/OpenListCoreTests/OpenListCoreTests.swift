@@ -1,0 +1,141 @@
+import Foundation
+import OpenListCore
+import Testing
+
+@Suite("OpenListCore Unit Tests")
+struct OpenListCoreTests {
+    @Test("Path normalization and joining")
+    func pathNormalization() {
+        #expect(OpenListPath.normalize("") == "/")
+        #expect(OpenListPath.normalize("docs/report.pdf/") == "/docs/report.pdf")
+        #expect(OpenListPath.normalize("//a///b//c/") == "/a/b/c")
+        #expect(OpenListPath.parent(of: "/a/b/c") == "/a/b")
+        #expect(OpenListPath.parent(of: "/a") == "/")
+        #expect(OpenListPath.basename(of: "/a/b/hello.txt") == "hello.txt")
+        #expect(OpenListPath.joining("/local", "sub/file.txt") == "/local/sub/file.txt")
+        #expect(OpenListPath.joining("/", "file.txt") == "/file.txt")
+    }
+
+    @Test("Driver capability matrix respects read-only, unknown conservative policy, and user permissions")
+    func driverCapabilityMatrix() {
+        let localCaps = DriverCapabilityMatrix.capabilities(for: "Local")
+        #expect(localCaps.supportsWrite)
+        #expect(localCaps.hasReliableMtime)
+        #expect(!localCaps.supportsHash)
+
+        let oneDriveCaps = DriverCapabilityMatrix.capabilities(for: "Onedrive")
+        #expect(oneDriveCaps.supportsHash)
+        #expect(oneDriveCaps.supportsResumableUpload)
+        #expect(!oneDriveCaps.supportsIncrementalChanges)
+
+        let readOnlyCaps = DriverCapabilityMatrix.capabilities(for: "UrlTree")
+        #expect(!readOnlyCaps.supportsWrite)
+        #expect(!readOnlyCaps.supportsDelete)
+        #expect(!readOnlyCaps.supportsRename)
+
+        let unknownCaps = DriverCapabilityMatrix.capabilities(for: "SomeFutureCustomDriver")
+        #expect(!unknownCaps.supportsHash)
+        #expect(!unknownCaps.hasReliableMtime)
+        #expect(!unknownCaps.hasStableServerID)
+        #expect(!unknownCaps.supportsAtomicMove)
+
+        let readOnlyUser = UserAccountInfo(id: 2, username: "viewer", basePath: "/", role: 0, disabled: false, permission: 0)
+        let eff = DriverCapabilityMatrix.effectiveCapabilities(driverName: "Local", user: readOnlyUser, directoryCanWrite: true)
+        #expect(eff.canRead)
+        #expect(!eff.canWrite)
+        #expect(!eff.canDelete)
+        #expect(!eff.canRename)
+    }
+
+    @Test("Ignore rule matcher filters OS junk and temp files")
+    func ignoreRules() {
+        #expect(IgnoreRuleMatcher.shouldIgnore(path: ".DS_Store", patterns: IgnoreRuleMatcher.defaultPatterns))
+        #expect(IgnoreRuleMatcher.shouldIgnore(path: "folder/._appledouble", patterns: IgnoreRuleMatcher.defaultPatterns))
+        #expect(IgnoreRuleMatcher.shouldIgnore(path: "docs/~$budget.xlsx", patterns: IgnoreRuleMatcher.defaultPatterns))
+        #expect(IgnoreRuleMatcher.shouldIgnore(path: "a/b/download.part", patterns: IgnoreRuleMatcher.defaultPatterns))
+        #expect(!IgnoreRuleMatcher.shouldIgnore(path: "docs/quarterly-report.pdf", patterns: IgnoreRuleMatcher.defaultPatterns))
+    }
+
+    @Test("SQLite WAL metadata database persists and strictly isolates sites")
+    func metadataDatabaseIsolation() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("oldb-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let db = try MetadataDatabase(databaseURL: tmpDir.appendingPathComponent("meta.sqlite"))
+
+        let siteA = UUID()
+        let siteB = UUID()
+
+        let gen1 = try await db.nextGeneration(for: siteA)
+        #expect(gen1 == 1)
+
+        try await db.upsertItem(IndexedFileRecord(
+            siteID: siteA, remotePath: "/local/a.txt", parentID: "NSFileProviderRootContainerItemIdentifier",
+            name: "a.txt", isDir: false, size: 123, contentVersion: "v1", syncState: .synced, generation: gen1
+        ))
+        try await db.upsertItem(IndexedFileRecord(
+            siteID: siteB, remotePath: "/local/a.txt", parentID: "NSFileProviderRootContainerItemIdentifier",
+            name: "a.txt", isDir: false, size: 999, contentVersion: "vB", syncState: .localModified, generation: 1
+        ))
+
+        let fetchedA = try await db.fetchItem(siteID: siteA, remotePath: "/local/a.txt")
+        let fetchedB = try await db.fetchItem(siteID: siteB, remotePath: "/local/a.txt")
+        #expect(fetchedA?.size == 123)
+        #expect(fetchedB?.size == 999)
+
+        #expect((try await db.fetchItemsWithUnuploadedChanges(siteID: siteA)).isEmpty)
+        #expect((try await db.fetchItemsWithUnuploadedChanges(siteID: siteB)).count == 1)
+
+        try await db.setFavorite(siteID: siteA, remotePath: "/local/a.txt", isFavorite: true)
+        #expect((try await db.fetchFavorites(siteID: siteA)) == ["/local/a.txt"])
+
+        try await db.appendAuditLog(siteID: siteA, category: "Test", action: "verify", targetPath: "/local/a.txt", outcome: "ok", detail: "passed")
+        let logs = try await db.fetchAuditLogs(limit: 10)
+        #expect(logs.first?.action == "verify")
+    }
+
+    @Test("Streaming checksum verifier validates SHA256 without loading whole file")
+    func streamingChecksum() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("hash-\(UUID().uuidString).bin")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try Data("OpenListDriveChecksumTest".utf8).write(to: tmp)
+
+        let sha256 = try ChecksumVerifier.hash(of: tmp, algorithm: "sha256")
+        #expect(sha256.count == 64)
+        #expect(try ChecksumVerifier.verify(fileURL: tmp, algorithm: "sha256", expectedHex: sha256))
+        #expect(!(try ChecksumVerifier.verify(fileURL: tmp, algorithm: "sha256", expectedHex: "deadbeef")))
+    }
+
+    @Test("Local sync path validator blocks CloudStorage, /Volumes, and overlapping nested tasks")
+    func localSyncPathValidation() {
+        let cloudPath = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/CloudStorage/OneDrive").path
+        #expect(!LocalSyncPathValidator.validatePath(cloudPath).valid)
+        #expect(!LocalSyncPathValidator.validatePath("/Volumes/dav").valid)
+        #expect(LocalSyncPathValidator.validatePath("/tmp/OpenListSyncFolder").valid)
+        #expect(!LocalSyncPathValidator.validatePath("/tmp/OpenListSyncFolder/sub", existingTaskPaths: ["/tmp/OpenListSyncFolder"]).valid)
+    }
+
+    @Test("Per-storage read-only protection accurately guards mount subpaths")
+    func readOnlyStorageProtection() {
+        let site = SiteProfile(name: "NAS", baseURLString: "http://127.0.0.1:5244", readOnlyStoragePaths: ["/archive"])
+        #expect(site.isPathProtectedReadOnly("/archive"))
+        #expect(site.isPathProtectedReadOnly("/archive/2026/photo.jpg"))
+        #expect(!site.isPathProtectedReadOnly("/work/doc.txt"))
+    }
+
+    @Test("Persistent encrypted credential vault survives restarts without Apple Developer signing")
+    func persistentCredentialVault() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("vault-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let container = SharedContainer(rootURL: tmp)
+        let store1 = KeychainStore(service: "test.openlistdrive.\(UUID().uuidString)", container: container)
+        let siteID = UUID()
+        try store1.save(SiteCredentials(password: "MySecret#2026", token: "jwt-123"), for: siteID)
+
+        // New instance simulates app relaunch
+        let store2 = KeychainStore(service: store1.service, container: container)
+        let loaded = try store2.load(for: siteID)
+        #expect(loaded?.password == "MySecret#2026")
+        #expect(loaded?.token == "jwt-123")
+        try store2.delete(for: siteID)
+    }
+}
