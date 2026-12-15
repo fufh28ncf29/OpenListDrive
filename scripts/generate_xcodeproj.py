@@ -7,7 +7,7 @@ AppIcon.icns, and local Swift Package products.
 import hashlib
 import os
 
-ROOT = "/Users/appleservice/.gemini/antigravity/scratch/OpenListDrive"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROJ_DIR = os.path.join(ROOT, "OpenListDrive.xcodeproj")
 SCHEME_DIR = os.path.join(PROJ_DIR, "xcshareddata", "xcschemes")
 os.makedirs(SCHEME_DIR, exist_ok=True)

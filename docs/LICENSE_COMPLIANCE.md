@@ -15,7 +15,7 @@
 | **syncthing/syncthing** | `syncthing/syncthing` | **MPL-2.0** | 文件级 Copyleft | 参考本地变更扫描、忽略规则及持久化索引思路，**零代码复制**。 |
 | **sparkle-project/Sparkle** | `sparkle-project/Sparkle` | **MIT** | 宽松 | 兼容 Sparkle Appcast 2.0 XML 及签名校验规范；Xcode 工程可直接集成官方 Sparkle.xcframework。 |
 | **GRDB.swift** | `groue/GRDB.swift` | **MIT** | 宽松 | 调研参考；为实现零外部依赖离线编译并直接利用 macOS 系统内置 `libsqlite3`，本项目以 Swift 6 Actor 封装系统 `SQLite3` WAL 引擎。 |
-| **Apple File Provider / ServiceManagement** | Apple Developer Documentation | Apple SDK | 系统框架 | 直接调用官方 macOS SDK 框架（`FileProvider`、`ServiceManagement`、`Security`、`QuickLookUI`、`CoreServices/FSEvents`、`CryptoKit`）。 |
+| **Apple macOS 系统框架** | Apple Developer Documentation | Apple SDK | 系统框架 | 仅调用官方 macOS SDK 框架（`SwiftUI`、`AppKit`、`AVKit`、`AVFoundation`、`QuickLookUI`、`CoreServices/FSEvents`、`CryptoKit`、`UniformTypeIdentifiers`、`ImageIO`、`libsqlite3`）；零第三方 Swift Package 依赖，零 Apple 开发者签名专有依赖。 |
 | **Dropbox / OneDrive / iCloud Drive** | 商业闭源软件 | 商业专有 | 严格禁止复制 | 仅学习 macOS 菜单栏交互范式、Finder 侧边栏体验与同步状态语义；**零专有代码、零商标、零受版权保护视觉资产复制**。本项目图标为 `scripts/generate_icon.swift` 原创矢量程序生成。 |
 
 ## 2. 分发合规清单

@@ -7,7 +7,13 @@ import Testing
 
 @Suite("OpenListSyncEngine & Data Safety Tests")
 struct OpenListSyncEngineTests {
-    static let openListBinaryURL = URL(fileURLWithPath: "/Users/appleservice/.gemini/antigravity/scratch/OpenListDrive/Vendor/openlist/openlist")
+    static var openListBinaryURL: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Vendor/openlist/openlist")
+    }
 
     @Test("Conflict copy naming preserves extension and host timestamp")
     func conflictCopyNaming() {

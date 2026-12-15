@@ -6,7 +6,13 @@ import Testing
 
 @Suite("OpenListSDK Live Integration Tests")
 struct OpenListSDKTests {
-    static let openListBinaryURL = URL(fileURLWithPath: "/Users/appleservice/.gemini/antigravity/scratch/OpenListDrive/Vendor/openlist/openlist")
+    static var openListBinaryURL: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Vendor/openlist/openlist")
+    }
 
     @Test("Error classification strictly separates notFound from network/server errors and auth expiry")
     func errorClassification() {

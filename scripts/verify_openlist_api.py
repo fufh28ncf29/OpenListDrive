@@ -30,7 +30,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-OPENLIST_BIN = "/Users/appleservice/.gemini/antigravity/scratch/OpenListDrive/Vendor/openlist/openlist"
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OPENLIST_BIN = os.path.join(ROOT_DIR, "Vendor", "openlist", "openlist")
 PORT = 15244
 BASE_URL = f"http://127.0.0.1:{PORT}"
 

@@ -29,8 +29,10 @@ public enum OpenListDateParser {
         }
         let frac = s[afterDot..<tzStart]
         if frac.count <= 3 { return s }
-        let truncated = frac.prefix(3)
-        return String(s[..<afterDot]) + truncated + String(s[tzStart...])
+        let prefixPart = String(s[..<afterDot])
+        let truncated = String(frac.prefix(3))
+        let suffixPart = String(s[tzStart...])
+        return "\(prefixPart)\(truncated)\(suffixPart)"
     }
 }
 

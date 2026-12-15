@@ -44,6 +44,8 @@ cp "$MAIN_BIN" "$APP_BUNDLE/Contents/MacOS/OpenListDrive"
 chmod +x "$APP_BUNDLE/Contents/MacOS/OpenListDrive"
 cp "$ROOT_DIR/Resources/Info-App.plist" "$APP_BUNDLE/Contents/Info.plist"
 cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+[[ -f "$ROOT_DIR/LICENSE" ]] && cp "$ROOT_DIR/LICENSE" "$APP_BUNDLE/Contents/Resources/LICENSE"
+[[ -f "$ROOT_DIR/THIRD_PARTY_NOTICES.md" ]] && cp "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$APP_BUNDLE/Contents/Resources/THIRD_PARTY_NOTICES.md"
 printf "APPL????" > "$APP_BUNDLE/Contents/PkgInfo"
 
 echo "==> [4/6] Embedding official OpenList Go Core binary..."
