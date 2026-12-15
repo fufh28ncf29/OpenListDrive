@@ -33,3 +33,5 @@
 
 ## 本地服务
 Actions 校验 OpenList v4.2.10 的官方 darwin-arm64 归档摘要，临时签名后用成品中的内核运行 SMOKE。仅在临时目录验证 API、端口冲突、管理员登录和重启，结果以该提交的 Actions 记录为准。未使用个人存储。
+
+首次空库直接调用 admin random 会返回 record not found。先启动 server 等到本机 API 就绪，正常停机后再初始化密码并重新启动。

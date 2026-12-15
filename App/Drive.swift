@@ -127,6 +127,18 @@ enum ServiceError: String, LocalizedError {
               json["code"] as? Int == 200 else { return false }
         return child.isRunning && child === process
     }
+    private func launch() async throws -> Process {
+        let p = command(["server"])
+        try p.run()
+        process = p
+        note("正在启动 " + address)
+        for _ in 0..<60 {
+            try await Task.sleep(nanoseconds:350_000_000)
+            if !p.isRunning { break }
+            if await ready() { return p }
+        }
+        throw ServiceError.startup
+    }
     func start(resetOnly:Bool = false) async {
         guard process == nil && !busy else { return }
         busy = true
@@ -134,22 +146,19 @@ enum ServiceError: String, LocalizedError {
         problem = ""
         do {
             let fresh = try prepare()
+            if fresh {
+                note("首次启动，正在初始化本地数据库")
+                let initial = try await launch()
+                initial.terminate()
+                for _ in 0..<100 where initial.isRunning { try await Task.sleep(nanoseconds:100_000_000) }
+                guard !initial.isRunning else { throw ServiceError.setup }
+                process = nil
+            }
             if fresh || resetOnly { try await initialize() }
             if resetOnly { return }
-            let p = command(["server"])
-            try p.run()
-            process = p
-            note("正在启动 " + address)
-            for _ in 0..<60 {
-                try await Task.sleep(nanoseconds:350_000_000)
-                if !p.isRunning { break }
-                if await ready() {
-                    online = true
-                    note("服务已就绪 · PID " + String(p.processIdentifier))
-                    return
-                }
-            }
-            throw ServiceError.startup
+            let p = try await launch()
+            online = true
+            note("服务已就绪 · PID " + String(p.processIdentifier))
         } catch {
             if let p = process, p.isRunning { p.terminate() }
             problem = error.localizedDescription
