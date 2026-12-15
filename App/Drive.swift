@@ -127,6 +127,29 @@ enum ServiceError: String, LocalizedError {
               json["code"] as? Int == 200 else { return false }
         return child.isRunning && child === process
     }
+    private func setupIfNeeded(fresh:Bool) async throws {
+        let session = URLSession(configuration:.ephemeral,delegate:NoRedirect(),delegateQueue:nil)
+        defer { session.finishTasksAndInvalidate() }
+        let (status,_) = try await session.data(from:URL(string:address + "/api/public/init_status")!)
+        guard let obj = try JSONSerialization.jsonObject(with:status) as? [String:Any],
+              let result = obj["data"] as? [String:Any], let initialized = result["initialized"] as? Bool else { throw ServiceError.setup }
+        if initialized {
+            guard !fresh else { throw ServiceError.setup }
+            return
+        }
+        let secret = UUID().uuidString.replacingOccurrences(of:"-",with:"")
+        var req = URLRequest(url:URL(string:address + "/api/public/init/setup")!,timeoutInterval:8)
+        req.httpMethod = "POST"
+        req.setValue("application/json",forHTTPHeaderField:"Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject:["username":"admin","password":secret])
+        let (data,_) = try await session.data(for:req)
+        guard let response = try JSONSerialization.jsonObject(with:data) as? [String:Any],
+              response["code"] as? Int == 200 else { throw ServiceError.setup }
+        account = "admin"
+        reveal = false
+        password = secret
+        note("已创建本地管理员，请保存密码")
+    }
     private func launch() async throws -> Process {
         let p = command(["server"])
         try p.run()
@@ -146,17 +169,9 @@ enum ServiceError: String, LocalizedError {
         problem = ""
         do {
             let fresh = try prepare()
-            if fresh {
-                note("首次启动，正在初始化本地数据库")
-                let initial = try await launch()
-                initial.terminate()
-                for _ in 0..<100 where initial.isRunning { try await Task.sleep(nanoseconds:100_000_000) }
-                guard !initial.isRunning else { throw ServiceError.setup }
-                process = nil
-            }
-            if fresh || resetOnly { try await initialize() }
-            if resetOnly { return }
+            if resetOnly && !fresh { try await initialize(); return }
             let p = try await launch()
+            try await setupIfNeeded(fresh:fresh)
             online = true
             note("服务已就绪 · PID " + String(p.processIdentifier))
         } catch {
@@ -218,11 +233,18 @@ enum ServiceError: String, LocalizedError {
             let obj = try JSONSerialization.jsonObject(with:data) as? [String:Any]
             guard obj?["code"] as? Int == 200 else { throw ServiceError.setup }
             print("PASS admin login",i)
-            if i == 1 { await server.stop(restart:true) }
+            if i == 1 {
+                await server.stop(restart:true)
+                guard server.online else { throw ServiceError.startup }
+            }
         }
         await server.stop()
         guard server.process == nil else { throw ServiceError.startup }
         print("PASS restart and stop")
+        let old = server.password
+        await server.start(resetOnly:true)
+        guard server.password != old else { throw ServiceError.setup }
+        print("PASS password reset")
     }
 }
 #else
