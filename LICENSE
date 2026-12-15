@@ -19,13 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-THIRD-PARTY SOFTWARE NOTICE:
-Release builds of OpenList Drive may bundle the unmodified OpenList server
-executable (`openlist`) as a separate, standalone child process communicated
-with strictly over its public HTTP API. The OpenList server binary is NOT
-covered by this MIT License; it is licensed under the GNU Affero General Public
-License v3.0 (AGPL-3.0). See THIRD_PARTY_NOTICES.md for complete attribution,
-license terms, and source code availability.
