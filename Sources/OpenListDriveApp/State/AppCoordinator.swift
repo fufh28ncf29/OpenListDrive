@@ -758,7 +758,7 @@ public final class AppCoordinator {
         isBuildingLocalIndex = true
         localIndexProgressText = "正在索引 \(startRoot)…"
 
-        localIndexTask = Task.detached(priority: .utility) { [weak self] in
+        localIndexTask = Task(priority: .utility) { [weak self] in
             var queue: [String] = [startRoot]
             var visited: Set<String> = []
             var indexedDirs = 0
@@ -770,7 +770,7 @@ public final class AppCoordinator {
                 guard visited.insert(dir).inserted else { continue }
 
                 // Yield politely when the user is actively navigating a folder in the foreground
-                if await MainActor.run(body: { self?.isLoadingDirectory == true }) {
+                if self?.isLoadingDirectory == true {
                     try? await Task.sleep(nanoseconds: 180_000_000)
                 }
                 if Task.isCancelled { break }
@@ -787,16 +787,12 @@ public final class AppCoordinator {
                         }
                     }
 
-                    let dirSnapshot = indexedDirs
-                    let fileSnapshot = indexedFiles
-                    let currentName = dir
-                    await MainActor.run { [weak self] in
-                        guard let self else { return }
+                    if let self {
                         self.memoryDirectoryCache[self.directoryCacheKey(siteID: targetSiteID, path: dir)] = (listing, Date())
-                        self.localIndexProgressText = "已索引 \(dirSnapshot) 目录 / \(fileSnapshot) 项（\(currentName)）"
-                    }
-                    if indexedDirs % 8 == 0 {
-                        await self?.refreshLocalIndexStats(siteID: targetSiteID)
+                        self.localIndexProgressText = "已索引 \(indexedDirs) 目录 / \(indexedFiles) 项（\(dir)）"
+                        if indexedDirs % 8 == 0 {
+                            await self.refreshLocalIndexStats(siteID: targetSiteID)
+                        }
                     }
                     // Polite rate-limit pause so cloud drive APIs aren't throttled
                     try? await Task.sleep(nanoseconds: 60_000_000)
@@ -806,16 +802,12 @@ public final class AppCoordinator {
                 }
             }
 
-            await self?.refreshLocalIndexStats(siteID: targetSiteID)
-            let finalDirs = indexedDirs
-            let finalFiles = indexedFiles
-            let wasCancelled = Task.isCancelled
-            await MainActor.run { [weak self] in
-                guard let self else { return }
+            if let self {
+                await self.refreshLocalIndexStats(siteID: targetSiteID)
                 self.isBuildingLocalIndex = false
                 self.localIndexProgressText = ""
-                if !wasCancelled {
-                    self.bannerInfo = "本地索引完成：已缓存 \(finalDirs) 个目录、\(finalFiles) 个项目，子目录切换将毫秒响应"
+                if !Task.isCancelled {
+                    self.bannerInfo = "本地索引完成：已缓存 \(indexedDirs) 个目录、\(indexedFiles) 个项目，子目录切换将毫秒响应"
                 }
             }
         }
