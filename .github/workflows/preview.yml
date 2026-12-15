@@ -37,7 +37,8 @@ jobs:
       - name: Build and verify standalone preview
         run: |
           bash Scripts/build.sh
-          swiftc -D SMOKE App/Drive.swift Shared/*.swift -o build/Smoke
+          if otool -L "build/OpenList Drive.app/Contents/MacOS/OpenList Drive" | grep -q WebKit; then exit 1; fi
+          swiftc -D SMOKE App/*.swift Shared/*.swift -o build/Smoke
           build/Smoke "$PWD/build/OpenList Drive.app/Contents/Helpers/openlist"
           cd build
           unzip -t OpenListDrive-Preview.zip

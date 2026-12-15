@@ -143,7 +143,7 @@ final class API {
     }
 
     func account() async throws -> Account {
-        try JSONDecoder().decode(Payload<Account>.self, from: await call("auth/me")).data
+        try JSONDecoder().decode(Payload<Account>.self, from: await call("me")).data
     }
 
     func list(_ path: String) async throws -> [Entry] {

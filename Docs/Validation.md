@@ -36,5 +36,5 @@ Actions 校验 OpenList v4.2.10 的官方 darwin-arm64 归档摘要，临时签�
 
 v4.2.10 空库启动后尚未创建管理员，admin random 只适用于重置。先读 /api/public/init_status，再按需调用 /api/public/init/setup。已有账号跳过初始化。
 
-## 应用内 WebKit
-按 v4.2.10 OpenList-Frontend 的 sidemenu_items、routes 和 utils/request 对照路由及会话。SMOKE 使用空白临时库与内置服务，检查添加存储、站点设置、文件主页和存储列表是否渲染。无真实云盘写入。受限本地命令行无法绑定测试端口，执行结果以 Actions 为准。
+## 0.2.0 原生管理
+SwiftUI 直接请求 OpenList 4.2.10。CI 使用临时 Local 存储创建与读回、文件枚举、存储编辑与启停、站点标题修改、普通账号创建、元信息保存、重新登录，并检测 WebKit 依赖。具体结果见对应 Actions。尚未验证真实云盘和所有交互。

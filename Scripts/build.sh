@@ -43,6 +43,6 @@ trap 'rm -rf "$imageDir"; if [[ -n "${stage:-}" ]]; then rm -rf "$stage"; fi' EX
 mkdir "$imageDir/volume"
 ditto --norsrc "$app" "$imageDir/volume/OpenList Drive.app"
 ln -s /Applications "$imageDir/volume/Applications"
-hdiutil makehybrid -hfs -hfs-volume-name "OpenList Drive Preview" -o "$imageDir/source.dmg" "$imageDir/volume"
+hdiutil makehybrid -hfs -hfs-volume-name "OpenList Drive 0.2.0" -o "$imageDir/source.dmg" "$imageDir/volume"
 hdiutil convert "$imageDir/source.dmg" -format UDZO -ov -o build/OpenListDrive.dmg
 hdiutil verify build/OpenListDrive.dmg
