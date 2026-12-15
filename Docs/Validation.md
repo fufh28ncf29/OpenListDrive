@@ -30,3 +30,6 @@
 ## 独立预览构建
 
 默认构建仅编译宿主，使用 PREVIEW 条件隐藏注册及写入选项，不打包 appex。历史双目标结果仅对应旧版本。GitHub Actions 在 macos-15 环境用 xcodebuild -list 检查工程，随后运行离线测试及临时签名构建。每次结果以 Actions 记录为准，不代表真实服务器或 Finder 验收通过。
+
+## 本地服务
+Actions 校验 OpenList v4.2.10 的官方 darwin-arm64 归档摘要，临时签名后用成品中的内核运行 SMOKE。仅在临时目录验证 API、端口冲突、管理员登录和重启，结果以该提交的 Actions 记录为准。未使用个人存储。

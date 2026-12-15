@@ -24,9 +24,24 @@ jobs:
           test "$(uname -m)" = arm64
       - name: Run offline tests
         run: bash Scripts/test.sh
+      - name: Verify official OpenList release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          asset=openlist-darwin-arm64.tar.gz
+          digest=$(gh api repos/OpenListTeam/OpenList/releases/tags/v4.2.10 --jq '.assets[] | select(.name=="openlist-darwin-arm64.tar.gz") | .digest')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          curl -fsSL --retry 3 "https://github.com/OpenListTeam/OpenList/releases/download/v4.2.10/$asset" -o build/core.tar.gz
+          echo "${digest#sha256:}  build/core.tar.gz" | shasum -a 256 -c -
+          echo "$digest"
+          tar -xOzf build/core.tar.gz "$(tar -tzf build/core.tar.gz | grep -E '^([.]/)?openlist$')" > build/openlist
+          chmod 755 build/openlist
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/OpenListTeam/OpenList/v4.2.10/LICENSE -o build/OpenList-LICENSE
       - name: Build and verify standalone preview
         run: |
           bash Scripts/build.sh
+          swiftc -D SMOKE App/Drive.swift Shared/*.swift -o build/Smoke
+          build/Smoke "$PWD/build/OpenList Drive.app/Contents/Helpers/openlist"
           cd build
           unzip -t OpenListDrive-Preview.zip
           shasum -a 256 OpenListDrive-Preview.zip OpenListDrive.dmg > SHA256SUMS

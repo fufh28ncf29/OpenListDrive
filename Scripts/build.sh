@@ -16,6 +16,17 @@ else
     cp App/Info.plist "$app/Contents/"
     flags=(-module-cache-path "$PWD/build/cache" -target "$(uname -m)-apple-macos14.0" -swift-version 5)
     swiftc "${flags[@]}" -D PREVIEW -module-name DriveApp Shared/*.swift App/*.swift -o "$app/Contents/MacOS/OpenList Drive"
+    if [[ -x build/openlist && -s build/OpenList-LICENSE ]]; then
+        mkdir -p "$app/Contents/Helpers" "$app/Contents/Resources"
+        cp build/openlist "$app/Contents/Helpers/openlist"
+        cp build/OpenList-LICENSE "$app/Contents/Resources/"
+        codesign --force --sign - "$app/Contents/Helpers/openlist"
+    elif [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+        echo "OpenList core required" >&2
+        exit 1
+    else
+        echo "Offline UI test only: missing OpenList core" >&2
+    fi
     codesign --force --sign - "$app"
 fi
 codesign --verify --deep --strict "$app"

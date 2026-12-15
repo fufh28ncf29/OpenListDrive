@@ -1,10 +1,394 @@
-import SwiftUI
 import FileProvider
+import SwiftUI
+import Darwin
 
-@main
-struct Drive: App {
+enum ServiceError: String, LocalizedError {
+    case missing = "安装包缺少 OpenList 内核，请使用完整的 macOS 安装包。"
+    case port = "端口不可用，请换用 1024 到 65535 之间的空闲端口。"
+    case setup = "无法初始化管理员，请检查数据目录，停机后可重置密码。"
+    case startup = "服务未能启动，请检查配置文件和端口。"
+    var errorDescription: String? { rawValue }
+}
+
+@MainActor final class LocalServer: ObservableObject {
+    let home: URL
+    let binary: URL
+    @Published var port: String
+    @Published var page:Int? = 0
+    @Published var reset = false
+    @Published var reveal = false
+    @Published var busy = false
+    @Published var online = false
+    @Published var events = [String]()
+    @Published var problem = ""
+    @Published var password = ""
+    @Published var account = "admin"
+    @Published var process: Process?
+    var address: String { "http://127.0.0.1:" + port }
+    var config: URL { home.appendingPathComponent("config.json") }
+    var installed: Bool { FileManager.default.isExecutableFile(atPath: binary.path) }
+    init(home: URL = URL.applicationSupportDirectory.appendingPathComponent("OpenListDrive/data"),
+         binary: URL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/openlist")) {
+        self.home = home
+        self.binary = binary
+        let json = (try? Data(contentsOf: home.appendingPathComponent("config.json"))).flatMap {
+            try? JSONSerialization.jsonObject(with:$0) as? [String:Any]
+        }
+        port = String((json?["scheme"] as? [String:Any])?["http_port"] as? Int ?? 5244)
+        note(installed ? "已检测到内置 OpenList 4.2.10" : ServiceError.missing.rawValue)
+    }
+    func note(_ message:String) {
+        events.insert(Date().formatted(date:.omitted,time:.standard) + "    " + message, at:0)
+        events = Array(events.prefix(100))
+    }
+    func prepare() throws -> Bool {
+        guard installed else { throw ServiceError.missing }
+        guard let n = Int(port), (1024...65535).contains(n) else { throw ServiceError.port }
+        port = String(n)
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw ServiceError.port }
+        defer { close(fd) }
+        var reuse:Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, 4)
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(n).bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let status = withUnsafePointer(to:&addr) { ptr in
+            ptr.withMemoryRebound(to:sockaddr.self,capacity:1) {
+                Darwin.bind(fd,$0,socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard status == 0 else { throw ServiceError.port }
+        let fm = FileManager.default
+        try fm.createDirectory(at:home,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+        let fresh = try fm.contentsOfDirectory(atPath:home.path).isEmpty
+        var json = [String:Any]()
+        if fm.fileExists(atPath:config.path) {
+            guard let old = try JSONSerialization.jsonObject(with:Data(contentsOf:config)) as? [String:Any] else { throw ServiceError.setup }
+            json = old
+        }
+        json["force"] = true
+        json["scheme"] = ["address":"127.0.0.1","http_port":n,"https_port":-1] as [String:Any]
+        for key in ["ftp","sftp","s3","log"] { json[key] = ["enable":false] }
+        try JSONSerialization.data(withJSONObject:json,options:[.prettyPrinted,.sortedKeys]).write(to:config,options:.atomic)
+        return fresh
+    }
+    func command(_ args:[String]) -> Process {
+        let p = Process()
+        p.executableURL = binary
+        p.currentDirectoryURL = home
+        p.arguments = args + ["--data",home.path,"--log-std"]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        return p
+    }
+    func initialize() async throws {
+        let p = command(["admin","random"])
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        let output = try await Task.detached {
+            try p.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            guard p.terminationStatus == 0 else { throw ServiceError.setup }
+            return String(decoding:data,as:UTF8.self).components(separatedBy:"\n")
+        }.value
+        guard let line = output.last(where:{$0.hasPrefix("password: ")}), line.count > 10 else { throw ServiceError.setup }
+        account = String((output.last(where:{$0.hasPrefix("username: ")}) ?? "username: admin").dropFirst(10))
+        reveal = false
+        password = String(line.dropFirst(10))
+        note("管理员密码已生成，请妥善保存")
+    }
+    func ready() async -> Bool {
+        guard let child = process, child.isRunning else { return false }
+        let request = URLRequest(url:URL(string:address + "/api/public/settings")!,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:2)
+        guard let (data,response) = try? await URLSession.shared.data(for:request),
+              response.url == request.url, let json = try? JSONSerialization.jsonObject(with:data) as? [String:Any],
+              json["code"] as? Int == 200 else { return false }
+        return child.isRunning && child === process
+    }
+    func start(resetOnly:Bool = false) async {
+        guard process == nil && !busy else { return }
+        busy = true
+        defer { busy = false }
+        problem = ""
+        do {
+            let fresh = try prepare()
+            if fresh || resetOnly { try await initialize() }
+            if resetOnly { return }
+            let p = command(["server"])
+            try p.run()
+            process = p
+            note("正在启动 " + address)
+            for _ in 0..<60 {
+                try await Task.sleep(nanoseconds:350_000_000)
+                if !p.isRunning { break }
+                if await ready() {
+                    online = true
+                    note("服务已就绪 · PID " + String(p.processIdentifier))
+                    return
+                }
+            }
+            throw ServiceError.startup
+        } catch {
+            if let p = process, p.isRunning { p.terminate() }
+            problem = error.localizedDescription
+            note(problem)
+            if process?.isRunning == false { process = nil }
+        }
+    }
+    func stop(restart:Bool = false) async {
+        guard !busy, let child = process else { return }
+        busy = true
+        online = false
+        if child.isRunning { child.terminate() }
+        for _ in 0..<80 where child.isRunning { try? await Task.sleep(nanoseconds:100_000_000) }
+        busy = false
+        guard !child.isRunning else { problem = "仍在等待服务退出，请稍后重试。"; return }
+        process = nil
+        note("服务已停止")
+        if restart { await start() }
+    }
+    func monitor() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds:4_000_000_000)
+            guard !busy, let child = process else { continue }
+            let ok = await ready()
+            guard !busy, child === process else { continue }
+            if online != ok { note(ok ? "服务已恢复" : "服务无响应") }
+            online = ok
+            if !child.isRunning { process = nil; problem = "服务已退出，请检查配置后重启。" }
+        }
+    }
+}
+
+#if SMOKE
+@main struct Smoke {
+    @MainActor static func main() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let server = LocalServer(home:home,binary:URL(fileURLWithPath:CommandLine.arguments[1]))
+        defer {
+            if server.process?.isRunning == true { server.process?.terminate() }
+            try? FileManager.default.removeItem(at:home)
+        }
+        server.port = "15244"
+        await server.start()
+        guard server.online else { print(server.problem); throw ServiceError.startup }
+        print("PASS local API")
+        let second = LocalServer(home:home,binary:server.binary)
+        await second.start()
+        guard second.problem == ServiceError.port.rawValue else { throw ServiceError.port }
+        print("PASS occupied port")
+        for i in 1...2 {
+            var req = URLRequest(url:URL(string:server.address + "/api/auth/login")!)
+            req.httpMethod = "POST"
+            req.setValue("application/json",forHTTPHeaderField:"Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject:["username":server.account,"password":server.password])
+            let (data,_) = try await URLSession.shared.data(for:req)
+            let obj = try JSONSerialization.jsonObject(with:data) as? [String:Any]
+            guard obj?["code"] as? Int == 200 else { throw ServiceError.setup }
+            print("PASS admin login",i)
+            if i == 1 { await server.stop(restart:true) }
+        }
+        await server.stop()
+        guard server.process == nil else { throw ServiceError.startup }
+        print("PASS restart and stop")
+    }
+}
+#else
+@main struct Drive: App {
+    @StateObject var server = LocalServer()
+    @Environment(\.openWindow) var openWindow
     var body: some Scene {
-        Window("OpenList Drive", id: "main") { Connection() }
+        Window("OpenList Drive",id:"main") {
+            Console(server:server)
+                .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)) { _ in
+                    if server.process?.isRunning == true { server.process?.terminate() }
+                }
+        }.defaultSize(width:900,height:610)
+        MenuBarExtra("OpenList Drive",systemImage:server.online ? "externaldrive.fill.badge.checkmark" : "externaldrive") {
+            Text(server.online ? server.address : "OpenList · " + server.state)
+            Button("显示控制中心") { openWindow(id:"main"); NSApp.activate(ignoringOtherApps:true) }
+            Divider()
+            Button("打开管理后台") { server.open("/@manage") }.disabled(!server.online)
+            Button("在 Finder 中连接") { server.finder() }.disabled(!server.online)
+            Controls(server:server)
+            Divider()
+            Button("退出并停止服务") { NSApp.terminate(nil) }.disabled(server.busy)
+        }
+    }
+}
+
+extension LocalServer {
+    var state:String { busy ? "处理中" : online ? "运行中" : process == nil ? "已停止" : "等待响应" }
+    func open(_ path:String) {
+        guard online, let url = URL(string:address + path) else { return }
+        NSWorkspace.shared.open(url)
+    }
+    func finder() {
+        guard online, let url = URL(string:"dav://127.0.0.1:" + port + "/dav/") else { return }
+        if !NSWorkspace.shared.open(url) { problem = "请在 Finder 按 ⌘K，输入 " + address + "/dav/" }
+    }
+}
+
+struct Controls:View {
+    @ObservedObject var server:LocalServer
+    var body:some View {
+        Group {
+            if server.process == nil {
+                Button { Task { await server.start() } } label: { Label("启动服务",systemImage:"play.fill") }
+                    .buttonStyle(.borderedProminent)
+            } else {
+                Button("重启服务") { Task { await server.stop(restart:true) } }
+                Button("停止服务") { Task { await server.stop() } }
+            }
+        }.disabled(server.busy)
+    }
+}
+
+struct Console: View {
+    @ObservedObject var server:LocalServer
+    var body:some View {
+        NavigationSplitView {
+            List(selection:$server.page) {
+                Section("这台 Mac") {
+                    Label("本地服务",systemImage:"server.rack").tag(0)
+                    Label("配置与备份",systemImage:"slider.horizontal.3").tag(1)
+                    Label("运行记录",systemImage:"clock.arrow.circlepath").tag(2)
+                }
+                Section("其他服务器") { Label("远程连接",systemImage:"network").tag(3) }
+            }.listStyle(.sidebar)
+            .safeAreaInset(edge:.bottom) {
+                HStack { Circle().fill(server.online ? Color.green : .secondary).frame(width:8,height:8)
+                    Text("本地服务 · " + server.state).font(.callout); Spacer()
+                }.padding()
+            }.navigationSplitViewColumnWidth(min:165,ideal:184)
+        } detail: {
+            if server.page == 3 { Connection().navigationTitle("远程连接") }
+            else {
+                ScrollView {
+                    VStack(alignment:.leading,spacing:20) {
+                        if let n = server.page, n == 2 { records }
+                        else if server.page == 1 { settings }
+                        else { overview }
+                        if !server.problem.isEmpty {
+                            Label(server.problem,systemImage:"exclamationmark.triangle.fill").foregroundStyle(.orange).textSelection(.enabled)
+                        }
+                        if !server.password.isEmpty { credentials }
+                    }.frame(maxWidth:760,alignment:.leading).padding(28)
+                }.navigationTitle(server.page == 1 ? "配置与备份" : server.page == 2 ? "运行记录" : "本地服务")
+            }
+        }.frame(minWidth:800,minHeight:540)
+        .task { await server.monitor() }
+        .confirmationDialog("重置管理员密码？旧密码将失效。",isPresented:$server.reset,titleVisibility:.visible) {
+            Button("重置密码",role:.destructive) { Task { await server.start(resetOnly:true) } }
+        }
+    }
+    var overview:some View {
+        VStack(alignment:.leading,spacing:20) {
+            HStack(spacing:16) {
+                Image(systemName:"server.rack").font(.system(size:30,weight:.medium)).foregroundStyle(.white)
+                    .frame(width:62,height:62).background(.blue.gradient,in:RoundedRectangle(cornerRadius:15))
+                VStack(alignment:.leading,spacing:5) {
+                    Text("OpenList").font(.title.bold())
+                    Text("本机服务端   ·   v4.2.10").foregroundStyle(.secondary)
+                }
+                Spacer()
+                if server.busy { ProgressView().controlSize(.small) }
+                Text(server.state).font(.headline).foregroundStyle(server.online ? Color.green : .secondary)
+            }
+            GroupBox {
+                VStack(spacing:15) {
+                    LabeledContent("服务地址") { Text(server.address).monospaced().textSelection(.enabled) }
+                    Divider()
+                    LabeledContent("访问范围",value:"仅此 Mac")
+                    if let p = server.process { LabeledContent("进程 ID",value:String(p.processIdentifier)) }
+                    Divider()
+                    HStack {
+                        Controls(server:server)
+                        Spacer()
+                        Button("打开管理后台") { server.open("/@manage") }.disabled(!server.online)
+                    }.controlSize(.large)
+                }.padding(12)
+            }
+            if server.password.isEmpty && !FileManager.default.fileExists(atPath:server.config.path) {
+                Label("首次启动将自动创建管理员账号。登录后台后，在「存储」中添加网盘。",systemImage:"info.circle").foregroundStyle(.secondary)
+            }
+            HStack {
+                Button { server.open("/") } label: { Label("浏览文件",systemImage:"folder") }
+                Button { server.finder() } label: { Label("Finder 连接 WebDAV",systemImage:"externaldrive.connected.to.line.below") }
+                Spacer()
+                Button("复制 WebDAV 地址") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(server.address + "/dav/",forType:.string)
+                }
+            }.disabled(!server.online)
+            Divider()
+            Text("关闭窗口后服务仍在菜单栏运行。退出 OpenList Drive 将停止本地服务。").font(.callout).foregroundStyle(.secondary)
+        }
+    }
+    var credentials:some View {
+        GroupBox {
+            VStack(alignment:.leading,spacing:10) {
+                Label("管理员 · " + server.account,systemImage:"key.fill").font(.headline)
+                HStack {
+                    Text(server.reveal ? server.password : "••••••••").monospaced().textSelection(.enabled)
+                    Button(server.reveal ? "隐藏" : "显示密码") { server.reveal.toggle() }
+                    Spacer()
+                    Button("已保存，清除显示") { server.password = ""; server.reveal = false }
+                }
+                Text("密码仅本次可见，请保存并在后台修改。").foregroundStyle(.secondary)
+            }.padding(10)
+        }
+    }
+    var settings:some View {
+        VStack(alignment:.leading,spacing:16) {
+            Text("服务配置").font(.title2.bold())
+            LabeledContent("本机 HTTP 端口") { TextField("5244",text:$server.port).frame(width:100) }
+                .disabled(server.process != nil || server.busy)
+            Text("停机后可修改端口，下次启动时生效。").foregroundStyle(.secondary)
+            Divider()
+            Text("数据目录").font(.headline)
+            Text(server.home.path).textSelection(.enabled).foregroundStyle(.secondary)
+            Button("打开数据目录") { NSWorkspace.shared.open(server.home) }
+                .disabled(!FileManager.default.fileExists(atPath:server.home.path))
+            HStack {
+                Button("备份数据目录…") { saveBackup() }
+                    .disabled(!FileManager.default.fileExists(atPath:server.config.path))
+                Button("重置管理员密码…") { server.reset = true }
+            }.disabled(server.process != nil || server.busy)
+            Text("请先停止服务。备份含配置和数据库，可能包含网盘凭据，请保存在安全位置。").foregroundStyle(.secondary)
+            Link("OpenList 4.2.10 · 源码与 AGPL 许可",destination:URL(string:"https://github.com/OpenListTeam/OpenList/tree/v4.2.10")!)
+        }
+    }
+    func saveBackup() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "OpenList-" + String(Int(Date().timeIntervalSince1970))
+        guard panel.runModal() == .OK, let target = panel.url else { return }
+        let source = server.home
+        guard !target.resolvingSymlinksInPath().path.hasPrefix(source.resolvingSymlinksInPath().path + "/") else {
+            server.problem = "请在数据目录之外保存备份。"; return
+        }
+        server.busy = true
+        Task {
+            defer { server.busy = false }
+            do {
+                try await Task.detached { try FileManager.default.copyItem(at:source,to:target) }.value
+                server.note("数据目录已备份")
+                NSWorkspace.shared.activateFileViewerSelecting([target])
+            } catch { server.problem = error.localizedDescription }
+        }
+    }
+    var records:some View {
+        VStack(alignment:.leading,spacing:12) {
+            Text("本次运行").font(.title2.bold())
+            Text("仅显示服务状态变化，不保存内核的原始输出。").foregroundStyle(.secondary)
+            ForEach(server.events.indices,id:\.self) { i in
+                Divider()
+                Text(server.events[i]).monospacedDigit().textSelection(.enabled)
+            }
+        }
     }
 }
 
@@ -115,3 +499,4 @@ struct Connection: View {
     }
 
 }
+#endif
