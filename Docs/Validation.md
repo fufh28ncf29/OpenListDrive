@@ -26,3 +26,7 @@
 ## 发布
 
 分发前使用 Developer ID Application 从内到外签名，启用 Hardened Runtime，核查授权及嵌套签名。提交最终 DMG 至 notarytool，成功后 staple、validate 并在干净 Mac 验证 Gatekeeper、安装、扩展和升级。预览包未公证。正式证书、更新密钥、版本源与回滚演练均待配置。
+
+## 独立预览构建
+
+默认构建仅编译宿主，使用 PREVIEW 条件隐藏注册及写入选项，不打包 appex。历史双目标结果仅对应旧版本。GitHub Actions 在 macos-15 环境用 xcodebuild -list 检查工程，随后运行离线测试及临时签名构建。每次结果以 Actions 记录为准，不代表真实服务器或 Finder 验收通过。

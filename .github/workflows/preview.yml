@@ -1,0 +1,42 @@
+name: macOS Preview
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: preview-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check Xcode project and toolchain
+        run: |
+          xcodebuild -version
+          xcodebuild -list -project OpenListDrive.xcodeproj
+          swiftc --version
+          test "$(uname -m)" = arm64
+      - name: Run offline tests
+        run: bash Scripts/test.sh
+      - name: Build and verify standalone preview
+        run: |
+          bash Scripts/build.sh
+          cd build
+          unzip -t OpenListDrive-Preview.zip
+          shasum -a 256 OpenListDrive-Preview.zip OpenListDrive.dmg > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenListDrive-macOS-arm64-${{ github.run_number }}
+          path: |
+            build/OpenListDrive-Preview.zip
+            build/OpenListDrive.dmg
+            build/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

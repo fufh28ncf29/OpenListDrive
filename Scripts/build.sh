@@ -12,19 +12,18 @@ else
     stage=$(mktemp -d /tmp/openlistdrive.XXXXXXXX)
     trap 'rm -rf "$stage"' EXIT
     app="$stage/OpenList Drive.app"
-    provider="$app/Contents/PlugIns/DriveProvider.appex"
-    mkdir -p "$app/Contents/MacOS" "$provider/Contents/MacOS"
+    mkdir -p "$app/Contents/MacOS"
     cp App/Info.plist "$app/Contents/"
-    cp Provider/Info.plist "$provider/Contents/"
     flags=(-module-cache-path "$PWD/build/cache" -target "$(uname -m)-apple-macos14.0" -swift-version 5)
-    swiftc "${flags[@]}" -application-extension -parse-as-library -module-name DriveProvider \
-        Shared/*.swift Provider/*.swift -Xlinker -e -Xlinker _NSExtensionMain -o "$provider/Contents/MacOS/DriveProvider"
-    swiftc "${flags[@]}" -module-name DriveApp Shared/*.swift App/*.swift -o "$app/Contents/MacOS/OpenList Drive"
-    codesign --force --sign - "$provider"
+    swiftc "${flags[@]}" -D PREVIEW -module-name DriveApp Shared/*.swift App/*.swift -o "$app/Contents/MacOS/OpenList Drive"
     codesign --force --sign - "$app"
 fi
 codesign --verify --deep --strict "$app"
 if [[ -n "${stage:-}" ]]; then
+    test ! -e "$app/Contents/PlugIns"
+    if [[ -e "build/OpenList Drive.app" ]]; then
+        mv "build/OpenList Drive.app" "build/previous-$(uuidgen).app"
+    fi
     ditto --norsrc "$app" "build/OpenList Drive.app"
     ditto -c -k --keepParent "$app" build/OpenListDrive-Preview.zip
 fi

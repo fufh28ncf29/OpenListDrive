@@ -59,7 +59,11 @@ struct Drive: App {
 struct Connection: View {
     @StateObject private var model = Model()
     private var provisioned: Bool {
-        (Bundle.main.object(forInfoDictionaryKey: "DriveGroup") as? String)?.contains("$") == false
+        #if PREVIEW
+        return false
+        #else
+        return (Bundle.main.object(forInfoDictionaryKey: "DriveGroup") as? String)?.contains("$") == false
+        #endif
     }
 
     var body: some View {
@@ -68,10 +72,14 @@ struct Connection: View {
                 TextField("服务地址", text:$model.address)
                 SecureField("访问令牌", text:$model.token)
                 TextField("远端目录", text:$model.path)
-                Toggle("注册时新建独立测试目录，允许写入和删除测试文件", isOn:$model.write)
+                if provisioned {
+                    Toggle("注册时新建独立测试目录，允许写入和删除测试文件", isOn:$model.write)
+                }
                 HStack {
                     Button("验证连接") { model.connect(false) }
-                    Button("添加到 Finder") { model.connect(true) }.buttonStyle(.borderedProminent).disabled(!provisioned)
+                    if provisioned {
+                        Button("添加到 Finder") { model.connect(true) }.buttonStyle(.borderedProminent)
+                    }
                     if model.busy { ProgressView().controlSize(.small) }
                 }
                 if !provisioned {
