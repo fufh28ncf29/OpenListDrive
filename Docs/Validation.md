@@ -1,0 +1,28 @@
+# 构建、验证和发布记录
+
+环境为 macOS 27.2.1 arm64、Swift 6.4.2、Command Line Tools。未发现完整 Xcode、Go、OpenList 可执行文件或有效签名身份。127.0.0.1:5244 拒绝连接，命令行无法解析 GitHub 下载域名。已通过授权 GitHub 接口查看上游源码。
+
+| 检查 | 本轮结果 |
+|---|---|
+| bash Scripts/test.sh | 路径及地址限制、索引重载、改名与撤销映射、SHA-256 已通过。测试索引使用临时目录 |
+| bash Scripts/build.sh | swiftc 编译并链接 arm64 宿主及扩展。临时目录内 codesign 深度严格检查和 hdiutil verify 通过 |
+| Xcode 工程 | plutil 语法检查通过。xcodebuild 因缺少完整 Xcode 退出 |
+| 启动 | 受限命令行在 AppKit 注册时退出。访达启动 ZIP 解压版成功，看到原生表单。随后修正预览版启动时多余的域查询，重新编译打包 |
+| Finder、真实服务 | 跳过。无测试实例、有效签名和可注册域。无 Finder 实测截图、真实吞吐或同步成功记录 |
+
+## 使用
+
+在仓库根目录执行 bash Scripts/build.sh。默认预览产物在 build 下。当前工作区会附加 FinderInfo 属性，导致散装应用严格签名复查失败。优先解压 OpenListDrive-Preview.zip 至本地非云目录。预览版提供连接验证，禁用 Finder 注册。DMG 仅验证映像校验和，尚未完成安装回归。
+
+开发签名需完整 Xcode。在两个目标选择同一团队，配置可注册的宿主和扩展 Bundle ID、共同的 App Group 和 Keychain Sharing。同步修改 Info.plist 中的标识、DriveGroup、NSExtensionFileProviderDocumentGroup、两个 entitlements 和工程设置。验证 AppIdentifierPrefix 展开值及描述文件匹配。配置签名后执行 TEAM_ID=团队编号 bash Scripts/build.sh。检查签名和扩展注册，再从应用注册测试域。
+
+## 实例验收
+
+1. 使用空白 Local 测试存储，记录内核版本、驱动、权限与服务地址类型。在本机安全注入 DRIVE_URL、DRIVE_TOKEN 和 DRIVE_ROOT，运行 bash Scripts/test.sh。默认只读取账号及目录。不要提交环境文件。
+2. 仅对可丢弃测试存储设置 DRIVE_WRITE=1。探针新建 UUID 子目录，写入含中文和特殊字符的文件，回读并核对摘要，修改、改名、删除该测试文件。保留目录用于审计。任何异常都应检查远端残留。
+3. 在签名应用添加只读域，核查 Finder 位置、分页、占位与首次打开产生的流量。注册写入测试域，退出宿主，拖入测试文件，检查服务端摘要、文本编辑保存、改名、删除、断网及令牌失效。保存脱敏截图和失败步骤。
+4. 测试远端并发修改、同名冲突、断线后重启和大文件内存。任何不可解释的内容变化阻止扩大写入范围。
+
+## 发布
+
+分发前使用 Developer ID Application 从内到外签名，启用 Hardened Runtime，核查授权及嵌套签名。提交最终 DMG 至 notarytool，成功后 staple、validate 并在干净 Mac 验证 Gatekeeper、安装、扩展和升级。预览包未公证。正式证书、更新密钥、版本源与回滚演练均待配置。
