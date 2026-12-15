@@ -81,6 +81,22 @@ enum ServiceError: String, LocalizedError {
         p.arguments = args + ["--data",home.path,"--log-std"]
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
+        #if SMOKE
+        let diagnostic = Pipe()
+        p.standardError = diagnostic
+        if args == ["server"] { p.standardOutput = diagnostic }
+        diagnostic.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return }
+            for line in String(decoding:data,as:UTF8.self).components(separatedBy:"\n") {
+                let msg = line.lowercased()
+                if ["fatal","panic","failed","error","listening"].contains(where:msg.contains) &&
+                    !["password","token","secret","http","sign="].contains(where:msg.contains) {
+                    print("Core diagnostic:",line.prefix(180))
+                }
+            }
+        }
+        #endif
         return p
     }
     func initialize() async throws {
@@ -94,6 +110,9 @@ enum ServiceError: String, LocalizedError {
             guard p.terminationStatus == 0 else { throw ServiceError.setup }
             return String(decoding:data,as:UTF8.self).components(separatedBy:"\n")
         }.value
+        #if SMOKE
+        print("Admin response lines:",output.count,"password fields:",output.filter{$0.contains("password:")}.count)
+        #endif
         guard let line = output.last(where:{$0.hasPrefix("password: ")}), line.count > 10 else { throw ServiceError.setup }
         account = String((output.last(where:{$0.hasPrefix("username: ")}) ?? "username: admin").dropFirst(10))
         reveal = false
@@ -166,6 +185,7 @@ enum ServiceError: String, LocalizedError {
 #if SMOKE
 @main struct Smoke {
     @MainActor static func main() async throws {
+        setbuf(stdout,nil)
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let server = LocalServer(home:home,binary:URL(fileURLWithPath:CommandLine.arguments[1]))
         defer {
@@ -174,7 +194,7 @@ enum ServiceError: String, LocalizedError {
         }
         server.port = "15244"
         await server.start()
-        guard server.online else { print(server.problem); throw ServiceError.startup }
+        guard server.online else { print(server.events); throw ServiceError.startup }
         print("PASS local API")
         let second = LocalServer(home:home,binary:server.binary)
         await second.start()
@@ -197,15 +217,21 @@ enum ServiceError: String, LocalizedError {
     }
 }
 #else
+@MainActor final class Lifecycle: NSObject, NSApplicationDelegate {
+    weak var service: LocalServer?
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication) -> Bool { false }
+    func applicationWillTerminate(_ notification:Notification) {
+        if let p = service?.process, p.isRunning { p.terminate() }
+    }
+}
 @main struct Drive: App {
+    @NSApplicationDelegateAdaptor(Lifecycle.self) var lifecycle
     @StateObject var server = LocalServer()
     @Environment(\.openWindow) var openWindow
     var body: some Scene {
         Window("OpenList Drive",id:"main") {
             Console(server:server)
-                .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)) { _ in
-                    if server.process?.isRunning == true { server.process?.terminate() }
-                }
+                .onAppear { lifecycle.service = server }
         }.defaultSize(width:900,height:610)
         MenuBarExtra("OpenList Drive",systemImage:server.online ? "externaldrive.fill.badge.checkmark" : "externaldrive") {
             Text(server.online ? server.address : "OpenList · " + server.state)

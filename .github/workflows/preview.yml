@@ -25,12 +25,9 @@ jobs:
       - name: Run offline tests
         run: bash Scripts/test.sh
       - name: Verify official OpenList release
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           asset=openlist-darwin-arm64.tar.gz
-          digest=$(gh api repos/OpenListTeam/OpenList/releases/tags/v4.2.10 --jq '.assets[] | select(.name=="openlist-darwin-arm64.tar.gz") | .digest')
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          digest=sha256:160f22aba518107bc4523c4b1a27afb6af3b00aed9870ea37505ebca2d4b8ccc
           curl -fsSL --retry 3 "https://github.com/OpenListTeam/OpenList/releases/download/v4.2.10/$asset" -o build/core.tar.gz
           echo "${digest#sha256:}  build/core.tar.gz" | shasum -a 256 -c -
           echo "$digest"
