@@ -28,6 +28,7 @@ enum ServiceError: String, LocalizedError {
     @Published var password = ""
     @Published var account = "admin"
     @Published var process: Process?
+    var state:String { busy ? "处理中" : online ? "运行中" : process == nil ? "已停止" : "等待响应" }
     var address: String { "http://127.0.0.1:" + port }
     var config: URL { home.appendingPathComponent("config.json") }
     var installed: Bool { FileManager.default.isExecutableFile(atPath: binary.path) }
@@ -262,7 +263,8 @@ enum ServiceError: String, LocalizedError {
         guard admin.mounts.contains(where:{$0.path == "/test"}) else { throw Failure.inconsistent }
         try await admin.createFolder("二级目录")
         guard let sub = admin.files.first(where:{$0.name == "二级目录"}) else { throw Failure.inconsistent }
-        try await admin.enter(sub)
+        admin.activate(sub)
+        for _ in 0..<100 where admin.busy { try await Task.sleep(nanoseconds:100_000_000) }
         guard admin.folder == "/test/二级目录",admin.crumbs.last?.path == admin.folder else { throw Failure.inconsistent }
         try await admin.goHistory(back:true)
         admin.fileFilter = "样本"
@@ -370,7 +372,6 @@ enum ServiceError: String, LocalizedError {
 }
 
 extension LocalServer {
-    var state:String { busy ? "处理中" : online ? "运行中" : process == nil ? "已停止" : "等待响应" }
     func finder() {
         guard online, let url = URL(string:"dav://127.0.0.1:" + port + "/dav/") else { return }
         if !NSWorkspace.shared.open(url) { problem = "请在 Finder 按 ⌘K，输入 " + address + "/dav/" }
