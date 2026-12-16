@@ -72,6 +72,12 @@ public static class OpenListPath
         return sb.ToString();
     }
 
+    public static string Extension(string name)
+    {
+        var ext = Path.GetExtension(name);
+        return ext.StartsWith('.') ? ext[1..].ToLowerInvariant() : ext.ToLowerInvariant();
+    }
+
     public static string? RelativePath(string fullPath, string underRoot)
     {
         var normFull = Normalize(fullPath);

@@ -69,5 +69,5 @@ public sealed partial class TransferCenterPage : Page
     private void PauseAll_Click(object sender, RoutedEventArgs e) => _ = _coordinator.TransferEngine.PauseAllAsync();
     private void ResumeAll_Click(object sender, RoutedEventArgs e) => _ = _coordinator.TransferEngine.ResumeAllAsync();
     private void RetryAllFailed_Click(object sender, RoutedEventArgs e) => _ = _coordinator.TransferEngine.RetryAllFailedAsync();
-    private void ClearCompleted_Click(object sender, RoutedEventArgs e) => _ = _coordinator.TransferEngine.ClearCompletedAsync();
+    private void ClearCompleted_Click(object sender, RoutedEventArgs e) => _ = _coordinator.TransferEngine.ClearFinishedAsync();
 }

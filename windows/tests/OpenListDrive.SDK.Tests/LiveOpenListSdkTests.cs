@@ -108,29 +108,30 @@ public sealed class LiveOpenListSdkTests : IClassFixture<LiveOpenListWindowsFixt
     public async Task StreamingUploadDownloadRangeReadAndCrud_WorkLiveAgainstWindowsOpenList()
     {
         // 1. Create Chinese folder
-        await _fx.Client.MakeDirectoryAsync("/LiveDrive/测试目录");
+        await _fx.Client.MkdirAsync("/LiveDrive/测试目录");
 
         // 2. Upload 2 MiB binary file with streaming PUT + SHA-256 verification
         var payload = new byte[2 * 1024 * 1024];
         RandomNumberGenerator.Fill(payload);
         var srcFile = Path.Combine(_fx.TempRoot, "大文件测试.bin");
         await File.WriteAllBytesAsync(srcFile, payload);
-        var expectedSha = await ChecksumVerifier.ComputeSha256HexAsync(srcFile);
+        var expectedSha = await ChecksumVerifier.ComputeHexAsync(srcFile, "sha256");
 
-        await _fx.Client.UploadFileAsync(srcFile, "/LiveDrive/测试目录/大文件测试.bin");
+        var uploaded = await _fx.Client.UploadFileStreamAsync(srcFile, "/LiveDrive/测试目录/大文件测试.bin");
 
         var listing = await _fx.Client.ListAllEntriesProgressiveAsync("/LiveDrive/测试目录", perPage: 50, refresh: true);
         Assert.Contains(listing.Items, i => i.Name == "大文件测试.bin" && i.Size == payload.Length);
 
         // 3. Random-access Range read (used by WinFsp virtual disk video seeking!)
-        var chunk = await _fx.Client.ReadRangeAsync("/LiveDrive/测试目录/大文件测试.bin", offset: 65536, length: 4096);
-        Assert.Equal(4096, chunk.Length);
+        var chunk = new byte[4096];
+        var readBytes = await _fx.Client.ReadRangeAsync(uploaded, offset: 65536, chunk);
+        Assert.Equal(4096, readBytes);
         Assert.Equal(payload.AsSpan(65536, 4096).ToArray(), chunk);
 
         // 4. Full streaming download + SHA-256 verification
         var dlFile = Path.Combine(_fx.TempRoot, "downloaded.bin");
-        await _fx.Client.DownloadFileAsync("/LiveDrive/测试目录/大文件测试.bin", dlFile);
-        var actualSha = await ChecksumVerifier.ComputeSha256HexAsync(dlFile);
+        await _fx.Client.DownloadFileStreamAsync("/LiveDrive/测试目录/大文件测试.bin", dlFile);
+        var actualSha = await ChecksumVerifier.ComputeHexAsync(dlFile, "sha256");
         Assert.Equal(expectedSha, actualSha);
 
         // 5. Rename & Delete
@@ -148,7 +149,7 @@ public sealed class LiveOpenListSdkTests : IClassFixture<LiveOpenListWindowsFixt
     {
         var txtPath = Path.Combine(_fx.TempRoot, "share-doc.txt");
         await File.WriteAllTextAsync(txtPath, "OpenList Drive Share Secret Payload", Encoding.UTF8);
-        await _fx.Client.UploadFileAsync(txtPath, "/LiveDrive/share-doc.txt");
+        await _fx.Client.UploadFileStreamAsync(txtPath, "/LiveDrive/share-doc.txt");
 
         using var db = new MetadataDatabase(Path.Combine(_fx.TempRoot, "share-live.sqlite"));
         var site = SiteProfile.DefaultLocal(_fx.Port);

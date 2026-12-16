@@ -154,12 +154,16 @@ public sealed partial class SettingsPage : Page
 
     private async void CheckAppUpdate_Click(object sender, RoutedEventArgs e)
     {
-        var upd = await _coordinator.AppUpdateManager.CheckForUpdateAsync(_coordinator.Settings.AppUpdateFeedUrl);
-        if (upd is null)
+        try
         {
-            _coordinator.PostInfo("当前已是最新版本 OpenList Drive for Windows");
-            return;
+            var upd = await _coordinator.AppUpdateManager.CheckForUpdatesAsync(_coordinator.Settings.AppUpdateFeedUrl);
+            if (upd is null)
+            {
+                _coordinator.PostInfo("当前已是最新版本 OpenList Drive for Windows");
+                return;
+            }
+            _coordinator.PostInfo($"发现新版本 {upd.Version}：{upd.ReleaseNotesUrl}");
         }
-        _coordinator.PostInfo($"发现新版本 {upd.LatestVersion}：{upd.HtmlUrl}");
+        catch (Exception ex) { _coordinator.PostError($"检查更新失败：{ex.Message}"); }
     }
 }

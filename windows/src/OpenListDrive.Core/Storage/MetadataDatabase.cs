@@ -639,6 +639,19 @@ public sealed class MetadataDatabase : IDisposable
         finally { _gate.Release(); }
     }
 
+    public async Task MarkConflictResolvedAsync(Guid conflictId, CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "UPDATE sync_conflicts SET resolved = 1 WHERE id = $id;";
+            cmd.Parameters.AddWithValue("$id", conflictId.ToString("D"));
+            cmd.ExecuteNonQuery();
+        }
+        finally { _gate.Release(); }
+    }
+
     // MARK: - Shares
 
     public async Task UpsertShareAsync(ShareRecord share, CancellationToken ct = default)

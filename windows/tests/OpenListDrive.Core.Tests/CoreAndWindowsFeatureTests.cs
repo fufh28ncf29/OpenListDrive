@@ -28,23 +28,24 @@ public sealed class CoreAndWindowsFeatureTests
     [Fact]
     public void WindowsNtfsPathGuard_SanitizesReservedNamesAndEnforcesMutualExclusion()
     {
-        Assert.True(WindowsNtfsPathGuard.HasInvalidWindowsFileName("CON.txt"));
-        Assert.True(WindowsNtfsPathGuard.HasInvalidWindowsFileName("video:4k.mp4"));
-        Assert.True(WindowsNtfsPathGuard.HasInvalidWindowsFileName("trailing."));
-        Assert.False(WindowsNtfsPathGuard.HasInvalidWindowsFileName("中文报告_2026.docx"));
+        Assert.False(WindowsNtfsPathGuard.ValidateNtfsSegment("CON.txt").Valid);
+        Assert.False(WindowsNtfsPathGuard.ValidateNtfsSegment("video:4k.mp4").Valid);
+        Assert.False(WindowsNtfsPathGuard.ValidateNtfsSegment("trailing.").Valid);
+        Assert.True(WindowsNtfsPathGuard.ValidateNtfsSegment("中文报告_2026.docx").Valid);
 
-        Assert.StartsWith("_CON", WindowsNtfsPathGuard.SanitizeFileNameForNtfs("CON.txt"));
-        Assert.DoesNotContain(":", WindowsNtfsPathGuard.SanitizeFileNameForNtfs("a:b*c?.txt"));
+        Assert.StartsWith("_CON", WindowsNtfsPathGuard.SanitizeForNtfs("CON.txt"));
+        Assert.DoesNotContain(":", WindowsNtfsPathGuard.SanitizeForNtfs("a:b*c?.txt"));
 
         // Case-insensitive collision detection
         var collisions = WindowsNtfsPathGuard.FindCaseCollisions(["Readme.md", "README.md", "other.txt"]);
         Assert.Single(collisions);
-        Assert.Equal(2, collisions[0].Count);
+        Assert.Equal("Readme.md", collisions[0].FirstPath);
+        Assert.Equal("README.md", collisions[0].SecondPath);
 
         // Mutual exclusion between FolderSync, CFAPI Sync Root, and WinFsp drive letter!
         var overlap = WindowsNtfsPathGuard.ValidateLocalSyncDirectory(
             @"C:\Users\Demo\OpenList Drive\Sub",
-            existingCloudSyncRootPaths: [@"C:\Users\Demo\OpenList Drive"]);
+            cloudSyncRootPaths: [@"C:\Users\Demo\OpenList Drive"]);
         Assert.False(overlap.Valid);
 
         var vfsOverlap = WindowsNtfsPathGuard.ValidateLocalSyncDirectory(
@@ -79,23 +80,23 @@ public sealed class CoreAndWindowsFeatureTests
         Assert.DoesNotContain("Movie.2026-thumb.jpg", visibleNames);
         Assert.DoesNotContain("Clip-thumb.png", visibleNames);
 
-        Assert.Equal("Movie.2026-poster.jpg", analysis.VideoSidecarsByPath["/Movie.2026.mkv"].PosterItem?.Name);
-        Assert.Equal("Clip-thumb.png", analysis.VideoSidecarsByPath["/Clip.mp4"].PosterItem?.Name);
+        Assert.Equal("Movie.2026-poster.jpg", analysis.PairingsByVideoPath["/Movie.2026.mkv"].PosterItem.Name);
+        Assert.Equal("Clip-thumb.png", analysis.PairingsByVideoPath["/Clip.mp4"].PosterItem.Name);
     }
 
     [Fact]
     public void DriverCapabilityMatrix_LoadsEmbeddedSharedJson()
     {
-        var local = DriverCapabilityMatrix.Resolve("Local");
+        var local = DriverCapabilityMatrix.GetCapabilities("Local");
         Assert.True(local.SupportsRename);
-        Assert.True(local.SupportsRangeRead);
+        Assert.True(local.SupportsRangeDownload);
 
-        var tianyi = DriverCapabilityMatrix.Resolve("189CloudPC");
+        var tianyi = DriverCapabilityMatrix.GetCapabilities("189CloudPC");
         Assert.True(tianyi.SupportsRename);
-        Assert.False(tianyi.SupportsIncrementalChanges);
+        Assert.True(tianyi.SupportsWrite);
 
-        var unknown = DriverCapabilityMatrix.Resolve("FutureCloudDriverX");
-        Assert.False(unknown.SupportsStableIds);
+        var unknown = DriverCapabilityMatrix.GetCapabilities("FutureCloudDriverX");
+        Assert.False(unknown.HasStableServerID);
     }
 
     [Fact]

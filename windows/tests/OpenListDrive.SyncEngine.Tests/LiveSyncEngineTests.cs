@@ -86,7 +86,7 @@ public sealed class LiveSyncEngineTests : IAsyncLifetime
 
         // Pass 1: Auto-create remote root and upload local file
         var r1 = await _sync.RunFolderSyncAsync(task, forceRemoteRefresh: true);
-        Assert.Equal(1, r1.Uploaded);
+        Assert.Equal(1, r1.UploadedCount);
 
         var remoteList = await _client.ListAllEntriesAsync("/SyncDrive/AutoCreatedRemote", refresh: true);
         Assert.Contains(remoteList.Items, i => i.Name == "中文笔记.txt");
@@ -94,10 +94,10 @@ public sealed class LiveSyncEngineTests : IAsyncLifetime
         // Pass 2: Add a remote-only file -> must download to local
         var seedFile = Path.Combine(_tempRoot, "remote-seed.txt");
         await File.WriteAllTextAsync(seedFile, "from cloud", Encoding.UTF8);
-        await _client.UploadFileAsync(seedFile, "/SyncDrive/AutoCreatedRemote/cloud-note.txt");
+        await _client.UploadFileStreamAsync(seedFile, "/SyncDrive/AutoCreatedRemote/cloud-note.txt");
 
         var r2 = await _sync.RunFolderSyncAsync(task, forceRemoteRefresh: true);
-        Assert.Equal(1, r2.Downloaded);
+        Assert.Equal(1, r2.DownloadedCount);
         Assert.Equal("from cloud", await File.ReadAllTextAsync(Path.Combine(localFolder, "cloud-note.txt")));
 
         // Pass 3: Divergent edit on both sides -> MUST preserve conflict copy, NEVER silently overwrite!
@@ -105,10 +105,10 @@ public sealed class LiveSyncEngineTests : IAsyncLifetime
         await File.WriteAllTextAsync(Path.Combine(localFolder, "中文笔记.txt"), "local divergent edit v2", Encoding.UTF8);
         var remoteDivergent = Path.Combine(_tempRoot, "remote-v2.txt");
         await File.WriteAllTextAsync(remoteDivergent, "remote divergent edit v2 — longer content", Encoding.UTF8);
-        await _client.UploadFileAsync(remoteDivergent, "/SyncDrive/AutoCreatedRemote/中文笔记.txt");
+        await _client.UploadFileStreamAsync(remoteDivergent, "/SyncDrive/AutoCreatedRemote/中文笔记.txt");
 
         var r3 = await _sync.RunFolderSyncAsync(task, forceRemoteRefresh: true);
-        Assert.True(r3.Conflicts >= 1);
+        Assert.True(r3.ConflictCount >= 1);
         Assert.Contains(Directory.GetFiles(localFolder), f => f.Contains("冲突副本"));
     }
 
@@ -152,23 +152,24 @@ public sealed class LiveSyncEngineTests : IAsyncLifetime
             Name = "dirty.txt",
             SyncState = SyncItemState.LocalModified
         };
-        var cachedFile = Path.Combine(_container.CacheDirectory, "dirty.txt");
+        var cachedFile = Path.Combine(_container.SiteCacheDirectory(_siteId), "dirty.txt");
         await File.WriteAllTextAsync(cachedFile, "unsaved user work");
         rec.LocalCachePath = cachedFile;
+        await _db.UpsertItemAsync(rec);
 
-        Assert.False(_sync.CacheManager.CanSafelyEvict(rec));
-        await _sync.CacheManager.EvictUnpinnedIfNeededAsync(0.000001, [rec]);
+        var evictRes = await _sync.CacheManager.ClearSafeCacheAsync(_siteId);
+        Assert.True(evictRes.ProtectedCount >= 1);
         Assert.True(File.Exists(cachedFile));
     }
 
     [Fact]
     public async Task TransferEngine_VerifiedCrossDriveMove_CopiesAndVerifiesBeforeDeletingSource()
     {
-        await _client.MakeDirectoryAsync("/SyncDrive/MoveSrc");
-        await _client.MakeDirectoryAsync("/SyncDrive/MoveDst");
+        await _client.MkdirAsync("/SyncDrive/MoveSrc");
+        await _client.MkdirAsync("/SyncDrive/MoveDst");
         var srcLocal = Path.Combine(_tempRoot, "move-me.txt");
         await File.WriteAllTextAsync(srcLocal, "verified move payload 2026");
-        await _client.UploadFileAsync(srcLocal, "/SyncDrive/MoveSrc/move-me.txt");
+        await _client.UploadFileStreamAsync(srcLocal, "/SyncDrive/MoveSrc/move-me.txt");
 
         var tcs = new TaskCompletionSource<TransferTaskRecord>();
         _transfer.TransferCompleted += t =>
@@ -176,7 +177,7 @@ public sealed class LiveSyncEngineTests : IAsyncLifetime
             if (t.Kind == TransferKind.CrossDriveMove) tcs.TrySetResult(t);
         };
 
-        await _transfer.EnqueueCrossDriveTransferAsync(_siteId, "/SyncDrive/MoveSrc/move-me.txt", _siteId, "/SyncDrive/MoveDst/move-me.txt", 26, deleteSourceAfterVerifiedCopy: true);
+        await _transfer.EnqueueCrossDriveAsync(_siteId, "/SyncDrive/MoveSrc/move-me.txt", _siteId, "/SyncDrive/MoveDst/move-me.txt", deleteSourceAfterVerifiedCopy: true, totalBytes: 26);
         var done = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(20));
         Assert.Equal(TransferState.Completed, done.State);
 

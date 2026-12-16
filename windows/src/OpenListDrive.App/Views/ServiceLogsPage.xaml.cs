@@ -31,7 +31,7 @@ public sealed partial class ServiceLogsPage : Page
             LocalServiceState.Running => "运行中",
             LocalServiceState.Starting => "启动中",
             LocalServiceState.Stopping => "停止中",
-            LocalServiceState.Crashed => "异常退出（已自动拉起）",
+            LocalServiceState.Failed => "异常退出（正在恢复）",
             _ => "已停止"
         };
         var bind = (_coordinator.Settings.LocalOpenListAllowLan || _coordinator.Settings.EnableLanSharing) ? "0.0.0.0（局域网已开启）" : "127.0.0.1（仅本机）";
@@ -81,7 +81,7 @@ public sealed partial class ServiceLogsPage : Page
         {
             var info = _coordinator.ProcessManager.ConfigManager.CreateBackup("manual");
             await _coordinator.RefreshSnapshotsAsync();
-            _coordinator.PostInfo($"备份已创建：{info.BackupName} ({UiHelpers.FormatBytes(info.SizeBytes)})");
+            _coordinator.PostInfo($"备份已创建：{info.FolderName} ({UiHelpers.FormatBytes(info.SizeBytes)})");
         }
         catch (Exception ex) { _coordinator.PostError($"备份失败：{ex.Message}"); }
     }

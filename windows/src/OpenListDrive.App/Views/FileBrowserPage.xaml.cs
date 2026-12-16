@@ -53,13 +53,13 @@ public sealed partial class FileBrowserPage : Page
 
         var rows = _visibleItems.Select(item =>
         {
-            var hasSidecar = analysis.VideoSidecarsByPath.TryGetValue(item.Path, out var sc);
+            var hasSidecar = analysis.PairingsByVideoPath.TryGetValue(item.Path, out var sc);
             var subtitle = hasSidecar && sc is not null
-                ? $"已匹配智能封面 ({sc.PosterItem?.Name ?? sc.NfoItem?.Name ?? "媒体元信息"})"
+                ? $"已匹配智能封面 ({sc.PosterItem.Name})"
                 : (item.IsDir ? "云端文件夹" : OpenListPath.Extension(item.Name).ToUpperInvariant());
             var glyph = item.IsDir ? "\uE8B7"
-                : MediaSidecarMatcher.IsImageFile(item.Name) ? "\uE91B"
-                : MediaSidecarMatcher.IsVideoFile(item.Name) ? "\uE714"
+                : MediaSidecarMatcher.IsPosterImageFileName(item.Name) ? "\uE91B"
+                : MediaSidecarMatcher.IsVideoFileName(item.Name) ? "\uE714"
                 : "\uE8A5";
             return new FileRowViewModel(
                 item,
@@ -123,9 +123,9 @@ public sealed partial class FileBrowserPage : Page
             await _coordinator.LoadDirectoryAsync(row.Item.Path, recordHistory: true, refresh: false);
             return;
         }
-        if (MediaSidecarMatcher.IsImageFile(row.Item.Name) && _coordinator.SelectedSite is { } site && _coordinator.GetClient(site.Id) is { } client)
+        if (MediaSidecarMatcher.IsPosterImageFileName(row.Item.Name) && _coordinator.SelectedSite is { } site && _coordinator.GetClient(site.Id) is { } client)
         {
-            var images = _visibleItems.Where(i => !i.IsDir && MediaSidecarMatcher.IsImageFile(i.Name)).ToList();
+            var images = _visibleItems.Where(i => !i.IsDir && MediaSidecarMatcher.IsPosterImageFileName(i.Name)).ToList();
             var idx = images.FindIndex(i => i.Path == row.Item.Path);
             if (idx >= 0)
             {
@@ -173,7 +173,7 @@ public sealed partial class FileBrowserPage : Page
         {
             try
             {
-                await client.MakeDirectoryAsync(OpenListPath.Join(_coordinator.CurrentPath, box.Text.Trim()));
+                await client.MkdirAsync(OpenListPath.Join(_coordinator.CurrentPath, box.Text.Trim()));
                 await _coordinator.LoadDirectoryAsync(_coordinator.CurrentPath, recordHistory: false, refresh: true);
             }
             catch (Exception ex) { _coordinator.PostError($"新建文件夹失败：{ex.Message}"); }
