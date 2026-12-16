@@ -59,7 +59,7 @@ internal static class UiHelpers
         return files.Select(f => f.Path).ToList();
     }
 
-    public static async Task<BitmapImage?> CreateBitmapFromBytesAsync(byte[] bytes)
+    public static async Task<BitmapImage?> CreateBitmapFromBytesAsync(byte[] bytes, int decodePixelWidth = 0)
     {
         if (bytes.Length == 0) return null;
         using var stream = new InMemoryRandomAccessStream();
@@ -68,6 +68,11 @@ internal static class UiHelpers
         await writer.StoreAsync();
         stream.Seek(0);
         var bmp = new BitmapImage();
+        if (decodePixelWidth > 0)
+        {
+            bmp.DecodePixelWidth = decodePixelWidth;
+            bmp.DecodePixelType = DecodePixelType.Logical;
+        }
         await bmp.SetSourceAsync(stream);
         return bmp;
     }

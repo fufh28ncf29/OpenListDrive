@@ -85,8 +85,13 @@ public sealed class AppCoordinator
     public string? BannerInfo { get; set; }
     public string? BannerError { get; set; }
 
+    public long DirectoryRevision { get; private set; }
     public event Action? StateChanged;
+    public event Action? DirectoryChanged;
+    public event Action? LogsChanged;
     public event Action<string, bool>? BannerNotification;
+
+    private long _lastLogNotifyTicks;
 
     private readonly ConcurrentDictionary<Guid, OpenListClient> _clients = new();
     private readonly ConcurrentDictionary<Guid, WebDavClient> _webdavClients = new();
@@ -209,10 +214,11 @@ public sealed class AppCoordinator
             lock (LocalServiceLogs)
             {
                 LocalServiceLogs.Add(line);
-                if (LocalServiceLogs.Count > 1000) LocalServiceLogs.RemoveRange(0, LocalServiceLogs.Count - 1000);
+                if (LocalServiceLogs.Count > 1500) LocalServiceLogs.RemoveRange(0, LocalServiceLogs.Count - 1500);
             }
-            RaiseStateChanged();
+            RaiseLogsChangedThrottled();
         };
+        DiagnosticLogger.Shared.LogAppended += _ => RaiseLogsChangedThrottled();
 
         TransferEngine.TransfersUpdated += list =>
         {
@@ -567,7 +573,8 @@ public sealed class AppCoordinator
         {
             IsLoadingDirectory = false;
             DirectoryLoadProgressText = null;
-            RaiseStateChanged();
+            DiagnosticLogger.Shared.Info("FileBrowser", $"Cache hit '{normPath}' ({DirectoryItems.Count} items)");
+            RaiseDirectoryChanged();
             return;
         }
 
@@ -577,11 +584,13 @@ public sealed class AppCoordinator
             DirectoryItems = [];
             DirectoryLoadProgressText = "正在读取云端目录（大型云盘首次读取可能需稍候）…";
         }
-        RaiseStateChanged();
+        DiagnosticLogger.Shared.Info("FileBrowser", $"Loading remote directory '{normPath}' (refresh={refresh}, cacheRendered={renderedFromCache})");
+        RaiseDirectoryChanged();
 
         var targetSiteId = site.Id;
         var fetchTask = Task.Run(async () =>
         {
+            var sw = Stopwatch.StartNew();
             try
             {
                 DirectoryListing listing;
@@ -601,7 +610,7 @@ public sealed class AppCoordinator
                         DirectoryLoadProgressText = partial.Items.Count < partial.Total
                             ? $"已加载 {partial.Items.Count} / {partial.Total} 项…"
                             : null;
-                        RaiseStateChanged();
+                        RaiseDirectoryChanged();
                     }, ct: ct);
                 }
                 else return;
@@ -617,17 +626,20 @@ public sealed class AppCoordinator
                     CurrentProvider = listing.Provider;
                     CurrentDirectoryCanWrite = listing.CanWrite;
                     DirectoryLoadProgressText = null;
+                    DiagnosticLogger.Shared.Info("FileBrowser", $"Loaded '{normPath}' ({listing.Items.Count} items) in {sw.ElapsedMilliseconds}ms");
                 }
                 await RefreshLocalIndexStatsAsync(targetSiteId);
             }
             catch (OperationCanceledException) { }
             catch (OpenListException ex) when (ex.IsAuthFailure)
             {
+                DiagnosticLogger.Shared.Warn("FileBrowser", $"Auth expired loading '{normPath}': {ex.Message}");
                 UpdateSiteAuthState(targetSiteId, SiteAuthState.Expired);
                 PostError($"站点「{site.Name}」认证已失效，请重新登录");
             }
             catch (Exception ex)
             {
+                DiagnosticLogger.Shared.Error("FileBrowser", $"Failed loading '{normPath}': {ex.Message}");
                 if (!renderedFromCache && DirectoryItems.Count == 0)
                     PostError($"加载目录失败：{ex.Message}");
             }
@@ -637,7 +649,7 @@ public sealed class AppCoordinator
                 {
                     IsLoadingDirectory = false;
                     DirectoryLoadProgressText = null;
-                    RaiseStateChanged();
+                    RaiseDirectoryChanged();
                 }
             }
         }, ct);
@@ -722,7 +734,7 @@ public sealed class AppCoordinator
         if (localHits.Count > 0)
         {
             DirectoryItems = localHits;
-            RaiseStateChanged();
+            RaiseDirectoryChanged();
         }
         if (_clients.TryGetValue(site.Id, out var client))
         {
@@ -734,7 +746,7 @@ public sealed class AppCoordinator
                     var seen = localHits.Select(x => x.Path).ToHashSet(StringComparer.Ordinal);
                     var merged = localHits.Concat(remote.Where(r => !seen.Contains(r.Path))).ToList();
                     DirectoryItems = merged;
-                    RaiseStateChanged();
+                    RaiseDirectoryChanged();
                 }
             }
             catch
@@ -951,8 +963,79 @@ public sealed class AppCoordinator
         }, ct);
     }
 
+    /// <summary>
+    /// Exports a redacted diagnostic ZIP bundle (app logs, OpenList service logs, crash reports,
+    /// and runtime environment summary) directly to the user's Desktop for effortless troubleshooting.
+    /// </summary>
+    public string ExportDiagnosticBundleToDesktop()
+    {
+        var desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        Directory.CreateDirectory(desktop);
+        var stamp = DateTimeOffset.Now.ToString("yyyyMMdd-HHmmss");
+        var zipPath = Path.Combine(desktop, $"OpenListDrive-Diagnostics-{stamp}.zip");
+
+        using var archive = System.IO.Compression.ZipFile.Open(zipPath, System.IO.Compression.ZipArchiveMode.Create);
+
+        // 1. Environment & state summary (zero secrets!)
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine($"OpenList Drive Diagnostics Exported: {DateTimeOffset.Now:O}");
+        sb.AppendLine($"OS: {Environment.OSVersion} | 64-bit: {Environment.Is64BitOperatingSystem} | Arch: {System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}");
+        sb.AppendLine($"AppVersion: {AppUpdateManager.CurrentVersion} | KernelVersion: {InstalledKernelVersion}");
+        sb.AppendLine($"LocalServiceState: {LocalServiceState} | SyncStatus: {SyncStatus} | CurrentPath: {CurrentPath}");
+        sb.AppendLine($"WinFspAvailable: {VirtualDriveManager.IsWinFspAvailable} ({VirtualDriveManager.WinFspVersion ?? "none"})");
+        sb.AppendLine($"LocalIndex: {LocalIndexDirectoryCount} dirs / {LocalIndexItemCount} items");
+        sb.AppendLine($"Sites ({Sites.Count}):");
+        foreach (var s in Sites)
+            sb.AppendLine($"  - {s.Name} [{s.Kind}] url={s.BaseUrl} auth={s.AuthState} enabled={s.Enabled}");
+        sb.AppendLine($"CloudSyncRoots ({CloudSyncRoots.Count}):");
+        foreach (var r in CloudSyncRoots)
+            sb.AppendLine($"  - {r.DisplayName}: {r.LocalRootPath} <-> {r.RemoteRootPath} (connected={CloudFilesProvider.IsConnected(r.Id)})");
+        sb.AppendLine($"VirtualDriveMounts ({VirtualDriveMounts.Count}):");
+        foreach (var m in VirtualDriveMounts)
+            sb.AppendLine($"  - {m.DriveLetter}: ({m.VolumeLabel}) -> {m.RemoteRootPath} (mounted={VirtualDriveManager.IsMounted(m.Id)})");
+        sb.AppendLine($"FolderSyncTasks ({FolderSyncTasks.Count}):");
+        foreach (var t in FolderSyncTasks)
+            sb.AppendLine($"  - {t.Name}: {t.LocalFolderPath} <-> {t.RemoteFolderPath} [{t.Direction}] status={t.LastStatus}");
+
+        WriteZipTextEntry(archive, "environment-summary.txt", DiagnosticLogger.RedactSecrets(sb.ToString()));
+
+        // 2. OpenList service live stdout/stderr buffer
+        string svcLogs;
+        lock (LocalServiceLogs) svcLogs = string.Join(Environment.NewLine, LocalServiceLogs);
+        WriteZipTextEntry(archive, "openlist-service-live.log", DiagnosticLogger.RedactSecrets(svcLogs));
+
+        // 3. App live ring buffer
+        var appRecent = string.Join(Environment.NewLine, DiagnosticLogger.Shared.GetRecentLines(1500));
+        WriteZipTextEntry(archive, "app-runtime-live.log", appRecent);
+
+        // 4. All persisted log & crash files from %LOCALAPPDATA%\OpenListDrive\Logs
+        if (Directory.Exists(Container.LogsDirectory))
+        {
+            foreach (var file in Directory.EnumerateFiles(Container.LogsDirectory, "*.log*").OrderByDescending(File.GetLastWriteTimeUtc).Take(10))
+            {
+                try
+                {
+                    var text = File.ReadAllText(file);
+                    WriteZipTextEntry(archive, $"logs/{Path.GetFileName(file)}", DiagnosticLogger.RedactSecrets(text));
+                }
+                catch { }
+            }
+        }
+
+        DiagnosticLogger.Shared.Info("Diagnostics", $"Exported diagnostic bundle to {zipPath}");
+        return zipPath;
+    }
+
+    private static void WriteZipTextEntry(System.IO.Compression.ZipArchive archive, string entryName, string content)
+    {
+        var entry = archive.CreateEntry(entryName);
+        using var writer = new StreamWriter(entry.Open(), System.Text.Encoding.UTF8);
+        writer.Write(content);
+    }
+
     public void PostInfo(string message)
     {
+        DiagnosticLogger.Shared.Info("UI", message);
         BannerInfo = message;
         BannerError = null;
         BannerNotification?.Invoke(message, false);
@@ -961,9 +1044,25 @@ public sealed class AppCoordinator
 
     public void PostError(string message)
     {
+        DiagnosticLogger.Shared.Error("UI", message);
         BannerError = message;
         BannerNotification?.Invoke(message, true);
         RaiseStateChanged();
+    }
+
+    private void RaiseDirectoryChanged()
+    {
+        DirectoryRevision++;
+        DirectoryChanged?.Invoke();
+    }
+
+    private void RaiseLogsChangedThrottled()
+    {
+        var now = Environment.TickCount64;
+        var prev = Interlocked.Read(ref _lastLogNotifyTicks);
+        if (now - prev < 250) return;
+        if (Interlocked.CompareExchange(ref _lastLogNotifyTicks, now, prev) == prev)
+            LogsChanged?.Invoke();
     }
 
     private void RaiseStateChanged() => StateChanged?.Invoke();

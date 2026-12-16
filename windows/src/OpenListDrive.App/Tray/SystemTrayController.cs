@@ -35,6 +35,7 @@ public sealed class SystemTrayController : IDisposable
     private const uint CMD_OPEN_ADMIN = 1006;
     private const uint CMD_SETTINGS = 1007;
     private const uint CMD_EXIT = 1008;
+    private const uint CMD_EXPORT_LOGS = 1009;
 
     private readonly AppCoordinator _coordinator;
     private readonly Action _onShowWindow;
@@ -139,6 +140,7 @@ public sealed class SystemTrayController : IDisposable
             AppendMenuW(menu, MF_STRING, CMD_SYNC_NOW, "立即同步全部目录任务");
             AppendMenuW(menu, MF_STRING, CMD_TOGGLE_LOCAL_SVC, _coordinator.LocalServiceState == LocalServiceState.Running ? "停止本地 OpenList 服务" : "启动本地 OpenList 服务");
             AppendMenuW(menu, MF_STRING, CMD_OPEN_ADMIN, "在浏览器打开 OpenList 管理后台");
+            AppendMenuW(menu, MF_STRING, CMD_EXPORT_LOGS, "导出诊断运行日志包到桌面 (.zip)");
             AppendMenuW(menu, MF_SEPARATOR, 0, "");
             AppendMenuW(menu, MF_STRING, CMD_SETTINGS, "设置…");
             AppendMenuW(menu, MF_STRING, CMD_EXIT, "完全退出 OpenList Drive");
@@ -160,6 +162,17 @@ public sealed class SystemTrayController : IDisposable
                     });
                     break;
                 case CMD_OPEN_ADMIN: _coordinator.OpenWebAdmin(); break;
+                case CMD_EXPORT_LOGS:
+                    _ = Task.Run(() =>
+                    {
+                        try
+                        {
+                            var zip = _coordinator.ExportDiagnosticBundleToDesktop();
+                            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"/select,\"{zip}\"") { UseShellExecute = true });
+                        }
+                        catch { }
+                    });
+                    break;
                 case CMD_SETTINGS: _onOpenSettings(); break;
                 case CMD_EXIT: _onExitCompletely(); break;
             }

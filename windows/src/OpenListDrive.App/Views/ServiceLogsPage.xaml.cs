@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using OpenListDrive.App.State;
+using OpenListDrive.Core.Logging;
 using OpenListDrive.Service;
 
 namespace OpenListDrive.App.Views;
@@ -17,12 +19,19 @@ public sealed partial class ServiceLogsPage : Page
         Loaded += (_, _) =>
         {
             _coordinator.StateChanged += OnStateChanged;
+            _coordinator.LogsChanged += OnLogsChanged;
             RefreshUi();
+            RefreshLogsOnly();
         };
-        Unloaded += (_, _) => _coordinator.StateChanged -= OnStateChanged;
+        Unloaded += (_, _) =>
+        {
+            _coordinator.StateChanged -= OnStateChanged;
+            _coordinator.LogsChanged -= OnLogsChanged;
+        };
     }
 
     private void OnStateChanged() => DispatcherQueue.TryEnqueue(RefreshUi);
+    private void OnLogsChanged() => DispatcherQueue.TryEnqueue(RefreshLogsOnly);
 
     private void RefreshUi()
     {
@@ -35,16 +44,41 @@ public sealed partial class ServiceLogsPage : Page
             _ => "已停止"
         };
         var bind = (_coordinator.Settings.LocalOpenListAllowLan || _coordinator.Settings.EnableLanSharing) ? "0.0.0.0（局域网已开启）" : "127.0.0.1（仅本机）";
-        ServiceStatusLine.Text = $"状态：{stateText}  •  内核版本：{_coordinator.InstalledKernelVersion}  •  监听：{bind}:{_coordinator.Settings.LocalOpenListPort}  •  备份数：{_coordinator.DatabaseBackups.Count}";
-
-        lock (_coordinator.LocalServiceLogs)
-        {
-            LogsTextBox.Text = string.Join(Environment.NewLine, _coordinator.LocalServiceLogs.TakeLast(250));
-        }
+        ServiceStatusLine.Text = $"状态：{stateText}  •  内核版本：{_coordinator.InstalledKernelVersion}  •  监听：{bind}:{_coordinator.Settings.LocalOpenListPort}  •  日志文件：{DiagnosticLogger.Shared.LogFilePath}";
 
         AuditLogsList.ItemsSource = _coordinator.AuditLogs.Select(a =>
             new AuditRowVm($"[{a.Timestamp.ToLocalTime():HH:mm:ss}] {a.Category} / {a.Action} ({a.Outcome})",
                 $"{a.TargetPath} — {a.Detail}")).ToList();
+    }
+
+    private void RefreshLogsOnly()
+    {
+        AppLogsTextBox.Text = string.Join(Environment.NewLine, DiagnosticLogger.Shared.GetRecentLines(300));
+        lock (_coordinator.LocalServiceLogs)
+        {
+            LogsTextBox.Text = string.Join(Environment.NewLine, _coordinator.LocalServiceLogs.TakeLast(300));
+        }
+    }
+
+    private void ExportDiagnostics_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var zipPath = _coordinator.ExportDiagnosticBundleToDesktop();
+            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{zipPath}\"") { UseShellExecute = true });
+            _coordinator.PostInfo($"已导出完整诊断日志包至桌面：{Path.GetFileName(zipPath)}（敏感凭据已自动脱敏）");
+        }
+        catch (Exception ex)
+        {
+            _coordinator.PostError($"导出日志失败：{ex.Message}");
+        }
+    }
+
+    private void CopyAppLogs_Click(object sender, RoutedEventArgs e)
+    {
+        var lines = DiagnosticLogger.Shared.GetRecentLines(400);
+        UiHelpers.CopyToClipboard(string.Join(Environment.NewLine, lines));
+        _coordinator.PostInfo($"已复制最近 {lines.Count} 条运行日志到剪贴板");
     }
 
     private void StartService_Click(object sender, RoutedEventArgs e) => _ = _coordinator.StartLocalOpenListAsync();

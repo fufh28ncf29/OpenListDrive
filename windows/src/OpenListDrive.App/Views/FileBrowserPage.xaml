@@ -107,10 +107,11 @@
                 CornerRadius="10"
                 Padding="10">
             <Grid>
-                <!-- 1. Gorgeous Large-Card Grid View (Default!) -->
+                <!-- 1. Gorgeous Large-Card Grid View (Default! Virtualized on-demand thumbnails) -->
                 <GridView x:Name="FilesGridView"
                           SelectionMode="Extended"
                           IsDoubleTapEnabled="True"
+                          ContainerContentChanging="FilesContainer_ContainerContentChanging"
                           DoubleTapped="FilesContainer_DoubleTapped"
                           RightTapped="FilesContainer_RightTapped">
                     <GridView.ContextFlyout>
@@ -159,9 +160,6 @@
                                                 <StackPanel HorizontalAlignment="Center" Spacing="0">
                                                     <Border Width="48" Height="13" CornerRadius="6,6,0,0" HorizontalAlignment="Left" Margin="6,0,0,-2" Background="#FF2B7CE9" />
                                                     <Border Width="116" Height="78" CornerRadius="10" Background="#FF4FA3FF">
-                                                        <Border.Shadow>
-                                                            <ThemeShadow />
-                                                        </Border.Shadow>
                                                         <Grid>
                                                             <Border Height="22" VerticalAlignment="Top" CornerRadius="10,10,0,0" Background="#28FFFFFF" />
                                                             <FontIcon Glyph="&#xE8B7;" FontSize="34" Foreground="White" Opacity="0.92" HorizontalAlignment="Center" VerticalAlignment="Center" />
@@ -240,6 +238,7 @@
                           Visibility="Collapsed"
                           SelectionMode="Extended"
                           IsDoubleTapEnabled="True"
+                          ContainerContentChanging="FilesContainer_ContainerContentChanging"
                           DoubleTapped="FilesContainer_DoubleTapped"
                           RightTapped="FilesContainer_RightTapped">
                     <ListView.ContextFlyout>

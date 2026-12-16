@@ -60,9 +60,23 @@ public sealed class FileTileViewModel : INotifyPropertyChanged
     public Visibility VideoBadgeVisibility => IsVideo ? Visibility.Visible : Visibility.Collapsed;
     public Visibility ListFallbackIconVisibility => _thumbnailSource is null ? Visibility.Visible : Visibility.Collapsed;
 
+    public bool ThumbnailLoadRequested { get; set; }
     public event PropertyChangedEventHandler? PropertyChanged;
     private void OnPropertyChanged([CallerMemberName] string? name = null)
         => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+
+    private static readonly Dictionary<uint, (SolidColorBrush Badge, SolidColorBrush CardBg)> BrushCache = new();
+
+    private static (SolidColorBrush Badge, SolidColorBrush CardBg) GetBrushes(Color c)
+    {
+        var key = ((uint)c.R << 16) | ((uint)c.G << 8) | c.B;
+        if (!BrushCache.TryGetValue(key, out var pair))
+        {
+            pair = (new SolidColorBrush(c), new SolidColorBrush(Color.FromArgb(22, c.R, c.G, c.B)));
+            BrushCache[key] = pair;
+        }
+        return pair;
+    }
 
     private static readonly HashSet<string> AudioExts = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -110,8 +124,9 @@ public sealed class FileTileViewModel : INotifyPropertyChanged
             : ext is "xls" or "xlsx" ? Color.FromArgb(255, 22, 163, 74)
             : Color.FromArgb(255, 100, 116, 139);
 
-        BadgeBrush = new SolidColorBrush(accentColor);
-        CardBackgroundBrush = new SolidColorBrush(Color.FromArgb(22, accentColor.R, accentColor.G, accentColor.B));
+        var (badge, cardBg) = GetBrushes(accentColor);
+        BadgeBrush = badge;
+        CardBackgroundBrush = cardBg;
     }
 }
 
@@ -121,6 +136,8 @@ public sealed partial class FileBrowserPage : Page
     private List<RemoteFileItem> _visibleItems = [];
     private List<FileTileViewModel> _tiles = [];
     private bool _isGridMode = true; // Default to macOS-inspired large-card GridView!
+    private long _lastRenderedDirectoryRevision = -1;
+    private bool _lastRenderedShowSidecars;
     private CancellationTokenSource? _thumbCts;
 
     public FileBrowserPage()
@@ -128,20 +145,27 @@ public sealed partial class FileBrowserPage : Page
         InitializeComponent();
         Loaded += (_, _) =>
         {
-            _coordinator.StateChanged += OnCoordinatorStateChanged;
-            RefreshUi();
+            _coordinator.DirectoryChanged += OnDirectoryChanged;
+            RefreshUi(forceRebuild: true);
         };
         Unloaded += (_, _) =>
         {
-            _coordinator.StateChanged -= OnCoordinatorStateChanged;
+            _coordinator.DirectoryChanged -= OnDirectoryChanged;
             _thumbCts?.Cancel();
         };
     }
 
-    private void OnCoordinatorStateChanged() => DispatcherQueue.TryEnqueue(RefreshUi);
+    private void OnDirectoryChanged() => DispatcherQueue.TryEnqueue(() => RefreshUi(forceRebuild: false));
 
-    private void RefreshUi()
+    private void RefreshUi(bool forceRebuild = false)
     {
+        var showSidecars = ShowSidecarsCheck.IsChecked == true;
+        if (!forceRebuild && _lastRenderedDirectoryRevision == _coordinator.DirectoryRevision && _lastRenderedShowSidecars == showSidecars)
+            return;
+
+        _lastRenderedDirectoryRevision = _coordinator.DirectoryRevision;
+        _lastRenderedShowSidecars = showSidecars;
+
         CurrentPathText.Text = _coordinator.CurrentPath;
         BackBtn.IsEnabled = _coordinator.BackStack.Count > 0;
         ForwardBtn.IsEnabled = _coordinator.ForwardStack.Count > 0;
@@ -150,13 +174,9 @@ public sealed partial class FileBrowserPage : Page
         ProgressStatusText.Text = _coordinator.DirectoryLoadProgressText ?? _coordinator.LocalIndexProgressText;
         BuildIndexBtn.Content = _coordinator.IsBuildingLocalIndex ? "停止索引" : "本地索引";
 
-        FilesGridView.Visibility = _isGridMode ? Visibility.Visible : Visibility.Collapsed;
-        FilesListView.Visibility = _isGridMode ? Visibility.Collapsed : Visibility.Visible;
-
-        var analysis = _coordinator.AnalyzeCurrentDirectoryMedia(revealHiddenSidecars: ShowSidecarsCheck.IsChecked == true);
+        var analysis = _coordinator.AnalyzeCurrentDirectoryMedia(revealHiddenSidecars: showSidecars);
         _visibleItems = analysis.VisibleItems.ToList();
 
-        // Preserve existing loaded thumbnails when StateChanged fires for unrelated updates (e.g. transfer progress)
         var existingThumbs = _tiles
             .Where(t => t.ThumbnailSource is not null)
             .GroupBy(t => t.Item.Path)
@@ -167,13 +187,18 @@ public sealed partial class FileBrowserPage : Page
             analysis.PairingsByVideoPath.TryGetValue(item.Path, out var pairing);
             var vm = new FileTileViewModel(item, pairing, _coordinator.CurrentProvider);
             if (existingThumbs.TryGetValue(item.Path, out var prevBmp))
+            {
                 vm.ThumbnailSource = prevBmp;
+                vm.ThumbnailLoadRequested = true;
+            }
             return vm;
         }).ToList();
 
+        _thumbCts?.Cancel();
+        _thumbCts = new CancellationTokenSource();
         _tiles = newTiles;
-        FilesGridView.ItemsSource = _tiles;
-        FilesListView.ItemsSource = _tiles;
+
+        ApplyActiveViewBinding();
 
         EmptyStatePanel.Visibility = !_coordinator.IsLoadingDirectory && _tiles.Count == 0
             ? Visibility.Visible : Visibility.Collapsed;
@@ -183,43 +208,53 @@ public sealed partial class FileBrowserPage : Page
             : "";
         StatusMetaText.Text = $"{_tiles.Count} 项{hiddenNote}";
         FooterIndexText.Text = $"本地目录索引：{_coordinator.LocalIndexDirectoryCount} 目录 / {_coordinator.LocalIndexItemCount} 项  •  双击视频在线流式预览，双击图片 ←/→ 翻页，拖入文件直接上传";
-
-        StartAsyncThumbnailLoading(_tiles);
     }
 
-    private void StartAsyncThumbnailLoading(List<FileTileViewModel> tiles)
+    private void ApplyActiveViewBinding()
     {
-        if (_coordinator.SelectedSite is not { } site || _coordinator.GetClient(site.Id) is not { } client)
-            return;
+        if (_isGridMode)
+        {
+            FilesListView.Visibility = Visibility.Collapsed;
+            FilesListView.ItemsSource = null;
+            FilesGridView.Visibility = Visibility.Visible;
+            FilesGridView.ItemsSource = _tiles;
+        }
+        else
+        {
+            FilesGridView.Visibility = Visibility.Collapsed;
+            FilesGridView.ItemsSource = null;
+            FilesListView.Visibility = Visibility.Visible;
+            FilesListView.ItemsSource = _tiles;
+        }
+    }
 
-        _thumbCts?.Cancel();
-        _thumbCts = new CancellationTokenSource();
-        var ct = _thumbCts.Token;
+    /// <summary>
+    /// WinUI 3 virtualization hook: loads thumbnails & folder covers strictly on-demand ONLY for cards
+    /// entering the visible viewport (prevents UI freeze even in folders with 10,000+ videos/images!).
+    /// </summary>
+    private void FilesContainer_ContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
+    {
+        if (args.InRecycleQueue || args.Item is not FileTileViewModel tile) return;
+        if (tile.ThumbnailLoadRequested || tile.ThumbnailSource is not null) return;
+        if (_coordinator.SelectedSite is not { } site || _coordinator.GetClient(site.Id) is not { } client) return;
+
+        var ct = _thumbCts?.Token ?? CancellationToken.None;
+        if (ct.IsCancellationRequested) return;
+
+        tile.ThumbnailLoadRequested = true;
         var siteId = site.Id;
 
-        foreach (var tile in tiles)
+        if (tile.MatchedPosterItem is { } poster)
         {
-            if (tile.ThumbnailSource is not null) continue;
-
-            // 1. Video with paired `.nfo` + `.jpg` / `-poster` / `-thumb` -> load high-res poster cover directly!
-            if (tile.MatchedPosterItem is { } poster)
-            {
-                _ = LoadTileImageAsync(tile, siteId, client, poster, preferFull: true, ct);
-                continue;
-            }
-
-            // 2. Standalone image or video with server-provided thumbnail
-            if (tile.IsImage || (tile.IsVideo && !string.IsNullOrWhiteSpace(tile.Item.Thumb)))
-            {
-                _ = LoadTileImageAsync(tile, siteId, client, tile.Item, preferFull: false, ct);
-                continue;
-            }
-
-            // 3. Folder media cover: check local SQLite index (or cached listing) for poster/folder image inside folder!
-            if (tile.Item.IsDir)
-            {
-                _ = LoadFolderCoverAsync(tile, siteId, client, ct);
-            }
+            _ = Task.Run(() => LoadTileImageAsync(tile, siteId, client, poster, preferFull: true, ct), ct);
+        }
+        else if (tile.IsImage || (tile.IsVideo && !string.IsNullOrWhiteSpace(tile.Item.Thumb)))
+        {
+            _ = Task.Run(() => LoadTileImageAsync(tile, siteId, client, tile.Item, preferFull: false, ct), ct);
+        }
+        else if (tile.Item.IsDir)
+        {
+            _ = Task.Run(() => LoadFolderCoverAsync(tile, siteId, client, ct), ct);
         }
     }
 
@@ -235,7 +270,7 @@ public sealed partial class FileBrowserPage : Page
                 if (ct.IsCancellationRequested) return;
                 try
                 {
-                    var bmp = await UiHelpers.CreateBitmapFromBytesAsync(bytes);
+                    var bmp = await UiHelpers.CreateBitmapFromBytesAsync(bytes, decodePixelWidth: 360);
                     if (bmp is not null && !ct.IsCancellationRequested)
                         tile.ThumbnailSource = bmp;
                 }
@@ -277,16 +312,16 @@ public sealed partial class FileBrowserPage : Page
 
     private void SwitchToGridView_Click(object sender, RoutedEventArgs e)
     {
+        if (_isGridMode) return;
         _isGridMode = true;
-        FilesGridView.Visibility = Visibility.Visible;
-        FilesListView.Visibility = Visibility.Collapsed;
+        ApplyActiveViewBinding();
     }
 
     private void SwitchToListView_Click(object sender, RoutedEventArgs e)
     {
+        if (!_isGridMode) return;
         _isGridMode = false;
-        FilesGridView.Visibility = Visibility.Collapsed;
-        FilesListView.Visibility = Visibility.Visible;
+        ApplyActiveViewBinding();
     }
 
     private void Back_Click(object sender, RoutedEventArgs e)
@@ -314,7 +349,7 @@ public sealed partial class FileBrowserPage : Page
     private void SearchBox_QuerySubmitted(AutoSuggestBox sender, AutoSuggestBoxQuerySubmittedEventArgs args)
         => _ = _coordinator.SearchAsync(args.QueryText, globalScope: true);
 
-    private void ShowSidecarsCheck_Changed(object sender, RoutedEventArgs e) => RefreshUi();
+    private void ShowSidecarsCheck_Changed(object sender, RoutedEventArgs e) => RefreshUi(forceRebuild: true);
 
     private void BuildLocalIndex_Click(object sender, RoutedEventArgs e)
     {

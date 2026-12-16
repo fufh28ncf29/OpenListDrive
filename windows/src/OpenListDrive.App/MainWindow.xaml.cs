@@ -51,7 +51,10 @@ public sealed partial class MainWindow : Window
             _ => typeof(FileBrowserPage)
         };
         if (ContentFrame.CurrentSourcePageType != pageType)
+        {
+            OpenListDrive.Core.Logging.DiagnosticLogger.Shared.Info("Navigation", $"Navigate -> {tag} ({pageType.Name})");
             ContentFrame.Navigate(pageType);
+        }
     }
 
     public void HideToTray()

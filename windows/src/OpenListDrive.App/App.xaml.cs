@@ -1,6 +1,7 @@
 using Microsoft.UI.Xaml;
 using OpenListDrive.App.State;
 using OpenListDrive.App.Tray;
+using OpenListDrive.Core.Logging;
 using OpenListDrive.Shell;
 
 namespace OpenListDrive.App;
@@ -12,19 +13,64 @@ public partial class App : Application
     public static MainWindow? MainAppWindow { get; private set; }
 
     private SystemTrayController? _tray;
+    private CancellationTokenSource? _hangWatchdogCts;
     private bool _isExiting;
     private bool _closePromptOpen;
 
     public App()
     {
         InitializeComponent();
+        InstallGlobalCrashHandlers();
+        DiagnosticLogger.Shared.Info("Lifecycle", "OpenList Drive application starting");
         Coordinator = new AppCoordinator();
+    }
+
+    private void InstallGlobalCrashHandlers()
+    {
+        UnhandledException += (_, e) =>
+        {
+            DiagnosticLogger.Shared.WriteCrashReport("WinUI.UnhandledException", e.Exception, e.Message);
+            e.Handled = true; // Prevent silent crash without writing diagnostics; keep logging alive!
+        };
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            DiagnosticLogger.Shared.WriteCrashReport("AppDomain.UnhandledException", e.ExceptionObject as Exception, $"IsTerminating={e.IsTerminating}");
+        };
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            DiagnosticLogger.Shared.WriteCrashReport("TaskScheduler.UnobservedTaskException", e.Exception);
+            e.SetObserved();
+        };
+    }
+
+    private void StartUiHangWatchdog(MainWindow window)
+    {
+        _hangWatchdogCts?.Cancel();
+        _hangWatchdogCts = new CancellationTokenSource();
+        var ct = _hangWatchdogCts.Token;
+        _ = Task.Run(async () =>
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await Task.Delay(4000, ct);
+                if (ct.IsCancellationRequested) break;
+                var pong = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var enqueued = window.DispatcherQueue.TryEnqueue(() => pong.TrySetResult(true));
+                if (!enqueued) continue;
+                var completed = await Task.WhenAny(pong.Task, Task.Delay(5000, ct));
+                if (completed != pong.Task && !ct.IsCancellationRequested)
+                {
+                    DiagnosticLogger.Shared.Warn("Watchdog", "UI thread did not respond within 5000ms (possible UI stall detected)");
+                }
+            }
+        }, ct);
     }
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         MainAppWindow = new MainWindow(Coordinator);
         MainAppWindow.AppWindow.Closing += OnMainWindowClosing;
+        StartUiHangWatchdog(MainAppWindow);
 
         _tray = new SystemTrayController(
             Coordinator,
@@ -110,6 +156,8 @@ public partial class App : Application
         _isExiting = true;
         _ = Task.Run(async () =>
         {
+            _hangWatchdogCts?.Cancel();
+            DiagnosticLogger.Shared.Info("Lifecycle", "User requested full exit; stopping all services and child processes");
             try { _tray?.Dispose(); } catch { }
             try { await Coordinator.ShutdownAsync(); } catch { }
             MainAppWindow?.DispatcherQueue.TryEnqueue(() =>
