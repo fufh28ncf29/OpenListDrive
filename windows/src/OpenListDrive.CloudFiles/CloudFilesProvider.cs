@@ -119,14 +119,14 @@ public sealed class CloudFilesProvider : IDisposable
             };
             watcher.Created += (_, e) => ScheduleNewLocalItemUpload(config, e.FullPath);
             watcher.Changed += (_, e) => ScheduleNewLocalItemUpload(config, e.FullPath);
-            watcher.Renamed += (_, e) =>
+            watcher.Renamed += (sender, e) =>
             {
                 _recentUploadEnqueues.TryRemove(e.OldFullPath, out _);
                 if (CancelUploadsForLocalPathAsync is not null)
                     _ = Task.Run(() => CancelUploadsForLocalPathAsync(e.OldFullPath));
                 ScheduleNewLocalItemUpload(config, e.FullPath);
             };
-            watcher.Deleted += (_, e) =>
+            watcher.Deleted += (sender, e) =>
             {
                 _recentUploadEnqueues.TryRemove(e.FullPath, out _);
                 if (CancelUploadsForLocalPathAsync is not null)
