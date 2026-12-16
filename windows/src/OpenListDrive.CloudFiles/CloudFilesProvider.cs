@@ -26,6 +26,7 @@ public sealed class CloudFilesProvider : IDisposable
     private readonly Func<Guid, OpenListClient?> _clientResolver;
     private readonly ConcurrentDictionary<Guid, ActiveConnection> _connections = new();
     private readonly ConcurrentDictionary<string, byte> _inFlightUploads = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _recentUploadEnqueues = new(StringComparer.OrdinalIgnoreCase);
 
     // Keep delegates pinned for the lifetime of the provider so GC never collects native callback thunks!
     private readonly CfApiNative.CF_CALLBACK _fetchDataDelegate;
@@ -41,6 +42,7 @@ public sealed class CloudFilesProvider : IDisposable
     /// Hooks wired by AppCoordinator to route ALL CFAPI uploads & on-demand hydrations into the unified TransferEngine Task Center!
     /// </summary>
     public Func<string, Guid, string, TransferOrigin, string?, Func<RemoteFileItem?, Task>?, Task>? EnqueueUploadTaskAsync { get; set; }
+    public Func<Guid, string, bool>? IsRemoteUploadActive { get; set; }
     public Func<TransferKind, TransferOrigin, string?, string, Guid?, string, Guid?, string, long, Guid>? BeginTrackedTransfer { get; set; }
     public Action<Guid, long, long, double>? UpdateTrackedTransfer { get; set; }
     public Func<Guid, bool, string?, Task>? CompleteTrackedTransferAsync { get; set; }
@@ -51,6 +53,7 @@ public sealed class CloudFilesProvider : IDisposable
         public required long ConnectionKey { get; init; }
         public required GCHandle ContextHandle { get; init; }
         public FileSystemWatcher? Watcher { get; init; }
+        public CancellationTokenSource? ScannerCts { get; init; }
     }
 
     public CloudFilesProvider(MetadataDatabase db, Func<Guid, OpenListClient?> clientResolver)
@@ -102,7 +105,7 @@ public sealed class CloudFilesProvider : IDisposable
             Marshal.ThrowExceptionForHR(hr);
         }
 
-        // Watch for brand-new normal files/folders copied or dragged into the CFAPI root by the user!
+        // 1. Instant detection via FileSystemWatcher (512KB buffer + Created/Changed/Renamed + Error auto-scan)
         FileSystemWatcher? watcher = null;
         try
         {
@@ -110,23 +113,35 @@ public sealed class CloudFilesProvider : IDisposable
             {
                 IncludeSubdirectories = true,
                 NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size,
-                InternalBufferSize = 64 * 1024,
+                InternalBufferSize = 512 * 1024,
                 EnableRaisingEvents = true
             };
             watcher.Created += (_, e) => ScheduleNewLocalItemUpload(config, e.FullPath);
             watcher.Changed += (_, e) => ScheduleNewLocalItemUpload(config, e.FullPath);
+            watcher.Renamed += (_, e) => ScheduleNewLocalItemUpload(config, e.FullPath);
+            watcher.Error += (_, e) =>
+            {
+                DiagnosticLogger.Shared.Warn("CloudFiles", $"FileSystemWatcher overflow/error for '{config.LocalRootPath}': {e.GetException().Message}; running reconciliation scan.");
+                _ = Task.Run(() => ScanDirtyLocalItems(config));
+            };
         }
         catch (Exception ex)
         {
             DiagnosticLogger.Shared.Warn("CloudFiles", $"Watcher init skipped for {config.LocalRootPath}: {ex.Message}");
         }
 
+        // 2. Periodic non-hydrating reconciliation scanner (every 4s) so NO dropped file/software/folder can EVER be missed
+        //    even on same-volume NTFS moves, FSW buffer overflow during 981-placeholder bursts, or pre-existing local files!
+        var scannerCts = new CancellationTokenSource();
+        StartDirtyScannerLoop(config, scannerCts.Token);
+
         _connections[config.Id] = new ActiveConnection
         {
             Config = config,
             ConnectionKey = key,
             ContextHandle = handle,
-            Watcher = watcher
+            Watcher = watcher,
+            ScannerCts = scannerCts
         };
         DiagnosticLogger.Shared.Info("CloudFiles", $"Connected CFAPI provider for '{config.DisplayName}' at '{config.LocalRootPath}' (key={key})");
     }
@@ -135,9 +150,101 @@ public sealed class CloudFilesProvider : IDisposable
     {
         if (_connections.TryRemove(syncRootId, out var conn))
         {
+            try { conn.ScannerCts?.Cancel(); conn.ScannerCts?.Dispose(); } catch { }
             try { conn.Watcher?.Dispose(); } catch { }
             try { _ = CfApiNative.CfDisconnectSyncRoot(conn.ConnectionKey); } catch { }
             if (conn.ContextHandle.IsAllocated) conn.ContextHandle.Free();
+        }
+    }
+
+    private void StartDirtyScannerLoop(CloudSyncRootConfig config, CancellationToken ct)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(2000, ct);
+                while (!ct.IsCancellationRequested)
+                {
+                    try { ScanDirtyLocalItems(config); }
+                    catch (Exception ex) { DiagnosticLogger.Shared.Warn("CloudFiles", $"Dirty scanner warning: {ex.Message}"); }
+                    await Task.Delay(4000, ct);
+                }
+            }
+            catch (OperationCanceledException) { }
+        }, ct);
+    }
+
+    /// <summary>
+    /// Fast, ZERO-hydration Win32 directory walk using `FindFirstFileW` / `FindNextFileW`.
+    /// NEVER opens or triggers `FETCH_PLACEHOLDERS` / `FETCH_DATA` on cloud-only directories or files!
+    /// Detects every brand-new normal file/folder or modified (NOT_IN_SYNC) local placeholder and enqueues it for upload.
+    /// </summary>
+    private void ScanDirtyLocalItems(CloudSyncRootConfig config)
+    {
+        if (!OperatingSystem.IsWindows() || !Directory.Exists(config.LocalRootPath)) return;
+        var rootFull = Path.GetFullPath(config.LocalRootPath).TrimEnd('\\');
+        var queue = new Queue<string>();
+        queue.Enqueue(rootFull);
+
+        var visitedDirs = 0;
+        while (queue.Count > 0 && visitedDirs < 4000)
+        {
+            var currentDir = queue.Dequeue();
+            visitedDirs++;
+
+            var searchPattern = currentDir + @"\*";
+            var handle = CfApiNative.FindFirstFileW(searchPattern, out var data);
+            if (handle == CfApiNative.INVALID_HANDLE_VALUE) continue;
+            try
+            {
+                do
+                {
+                    var name = data.cFileName;
+                    if (string.IsNullOrEmpty(name) || name == "." || name == "..") continue;
+
+                    var fullPath = Path.Combine(currentDir, name);
+                    var rel = fullPath[rootFull.Length..].TrimStart('\\').Replace('\\', '/');
+                    if (IgnoreRuleMatcher.ShouldIgnore(rel, IgnoreRuleMatcher.DefaultPatterns)) continue;
+
+                    var attrs = data.dwFileAttributes;
+                    var isDir = (attrs & CfApiNative.FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    var isCloudOnlyAttr = (attrs & (CfApiNative.FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | CfApiNative.FILE_ATTRIBUTE_RECALL_ON_OPEN | CfApiNative.FILE_ATTRIBUTE_OFFLINE)) != 0;
+                    var state = CfApiNative.GetPlaceholderStateSafe(attrs, data.dwReserved0);
+                    var isPlaceholder = (state & CfApiNative.CF_PLACEHOLDER_STATE.PLACEHOLDER) != 0;
+                    var isPartial = (state & CfApiNative.CF_PLACEHOLDER_STATE.PARTIAL) != 0;
+                    var isInSync = (state & CfApiNative.CF_PLACEHOLDER_STATE.IN_SYNC) != 0;
+
+                    if (isDir)
+                    {
+                        if (!isPlaceholder)
+                        {
+                            // Brand-new local folder dragged/created by the user!
+                            ScheduleNewLocalItemUpload(config, fullPath);
+                            queue.Enqueue(fullPath);
+                        }
+                        else if (!isPartial && !isCloudOnlyAttr)
+                        {
+                            // Already locally populated cloud folder -> safe to scan inside WITHOUT triggering FETCH_PLACEHOLDERS!
+                            queue.Enqueue(fullPath);
+                        }
+                    }
+                    else
+                    {
+                        if (isCloudOnlyAttr || isPartial) continue; // Cloud-only unhydrated placeholder -> NEVER touch!
+                        if (!isPlaceholder || !isInSync)
+                        {
+                            // Normal dragged-in file OR locally modified placeholder -> MUST upload!
+                            ScheduleNewLocalItemUpload(config, fullPath);
+                        }
+                    }
+                }
+                while (CfApiNative.FindNextFileW(handle, out data));
+            }
+            finally
+            {
+                CfApiNative.FindClose(handle);
+            }
         }
     }
 
@@ -373,13 +480,20 @@ public sealed class CloudFilesProvider : IDisposable
                 while (transferred < reqLength)
                 {
                     var toRead = (int)Math.Min(chunkSize, reqLength - transferred);
-                    var read = await client.ReadRangeAsync(item, reqOffset + transferred, buffer.AsMemory(0, toRead));
-                    if (read <= 0) break;
+                    // Fill full 4096-byte-aligned chunk (or exact EOF) so Windows CFAPI never rejects partial HTTP reads with 0x8007018E!
+                    var filled = 0;
+                    while (filled < toRead)
+                    {
+                        var got = await client.ReadRangeAsync(item, reqOffset + transferred + filled, buffer.AsMemory(filled, toRead - filled));
+                        if (got <= 0) break;
+                        filled += got;
+                    }
+                    if (filled <= 0) break;
 
-                    var nativeBuf = Marshal.AllocHGlobal(read);
+                    var nativeBuf = Marshal.AllocHGlobal(filled);
                     try
                     {
-                        Marshal.Copy(buffer, 0, nativeBuf, read);
+                        Marshal.Copy(buffer, 0, nativeBuf, filled);
                         var opInfo = new CfApiNative.CF_OPERATION_INFO
                         {
                             StructSize = (uint)Marshal.SizeOf<CfApiNative.CF_OPERATION_INFO>(),
@@ -394,12 +508,12 @@ public sealed class CloudFilesProvider : IDisposable
                             CompletionStatus = CfApiNative.S_OK,
                             Buffer = nativeBuf,
                             Offset = reqOffset + transferred,
-                            Length = read
+                            Length = filled
                         };
                         var hr = CfApiNative.CfExecute(in opInfo, ref opParams);
                         if (hr != CfApiNative.S_OK)
                         {
-                            DiagnosticLogger.Shared.Error("CloudFiles", $"CfExecute(TRANSFER_DATA) HR=0x{hr:X8} for '{remotePath}'");
+                            DiagnosticLogger.Shared.Error("CloudFiles", $"CfExecute(TRANSFER_DATA) HR=0x{hr:X8} for '{remotePath}' (offset={reqOffset + transferred}, len={filled})");
                             if (trackedTaskId != Guid.Empty && CompleteTrackedTransferAsync is not null)
                                 await CompleteTrackedTransferAsync(trackedTaskId, false, $"下载中断 (0x{hr:X8})");
                             return;
@@ -407,7 +521,7 @@ public sealed class CloudFilesProvider : IDisposable
                     }
                     finally { Marshal.FreeHGlobal(nativeBuf); }
 
-                    transferred += read;
+                    transferred += filled;
                     var elapsed = Math.Max(0.05, (DateTimeOffset.UtcNow - startAt).TotalSeconds);
                     if (trackedTaskId != Guid.Empty)
                         UpdateTrackedTransfer?.Invoke(trackedTaskId, transferred, reqLength, transferred / elapsed);
@@ -437,16 +551,22 @@ public sealed class CloudFilesProvider : IDisposable
 
     /// <summary>
     /// Detects brand-new normal files/folders dragged or copied into the CFAPI folder in Explorer,
-    /// waits until the write finishes, uploads to OpenList, and converts to an IN_SYNC placeholder!
+    /// waits until Explorer finishes copying, routes into the unified TransferEngine, and converts to IN_SYNC placeholder!
     /// </summary>
     private void ScheduleNewLocalItemUpload(CloudSyncRootConfig config, string fullLocalPath)
     {
+        if (string.IsNullOrWhiteSpace(fullLocalPath)) return;
+        // Short cooldown (30s) so the 4-second dirty scanner doesn't re-enqueue a task already queued or just failed
+        if (_recentUploadEnqueues.TryGetValue(fullLocalPath, out var lastAt)
+            && (DateTimeOffset.UtcNow - lastAt).TotalSeconds < 30)
+            return;
+
         if (!_inFlightUploads.TryAdd(fullLocalPath, 0)) return;
         _ = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(700); // Debounce Explorer copy burst
+                await Task.Delay(500); // Brief debounce for Explorer write burst
                 var rootFull = Path.GetFullPath(config.LocalRootPath).TrimEnd('\\');
                 if (!fullLocalPath.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase)) return;
                 var rel = fullLocalPath[rootFull.Length..].TrimStart('\\').Replace('\\', '/');
@@ -454,23 +574,34 @@ public sealed class CloudFilesProvider : IDisposable
                     return;
 
                 var remotePath = OpenListPath.Join(config.RemoteRootPath, rel);
+                if (IsRemoteUploadActive?.Invoke(config.SiteId, remotePath) == true) return;
 
                 if (Directory.Exists(fullLocalPath))
                 {
-                    var attr = (uint)File.GetAttributes(fullLocalPath);
-                    var state = CfApiNative.CfGetPlaceholderStateFromAttributeTag(attr, 0);
-                    if ((state & CfApiNative.CF_PLACEHOLDER_STATE.PLACEHOLDER) != 0) return;
+                    if (CfApiNative.TryGetPlaceholderInfo(fullLocalPath, out _, out var dirState)
+                        && (dirState & CfApiNative.CF_PLACEHOLDER_STATE.PLACEHOLDER) != 0)
+                        return;
 
                     var client = _clientResolver(config.SiteId);
                     if (client is null) return;
-                    try
-                    {
-                        await client.MkdirAsync(remotePath);
-                        ActivityRecorded?.Invoke(new CloudActivityEvent(DateTimeOffset.Now, TransferOrigin.CloudFilesApi, "新建云端目录", remotePath));
-                    }
-                    catch { }
+                    _recentUploadEnqueues[fullLocalPath] = DateTimeOffset.UtcNow;
 
-                    // Also enqueue any files already copied inside the dragged folder!
+                    if (OpenListPath.Parent(remotePath) != "/")
+                    {
+                        try
+                        {
+                            await client.MkdirAsync(remotePath);
+                            DiagnosticLogger.Shared.Info("CloudFiles", $"Created remote folder for dragged CFAPI directory: '{remotePath}'");
+                            ActivityRecorded?.Invoke(new CloudActivityEvent(DateTimeOffset.Now, TransferOrigin.CloudFilesApi, "新建云端目录", remotePath));
+                            ConvertLocalPathToInSyncPlaceholder(fullLocalPath, remotePath, isDirectory: true);
+                        }
+                        catch (Exception ex)
+                        {
+                            DiagnosticLogger.Shared.Warn("CloudFiles", $"MkdirAsync failed for '{remotePath}': {ex.Message}");
+                        }
+                    }
+
+                    // Enqueue any files already copied inside the dragged folder!
                     try
                     {
                         foreach (var childFile in Directory.EnumerateFiles(fullLocalPath, "*", SearchOption.AllDirectories))
@@ -481,26 +612,60 @@ public sealed class CloudFilesProvider : IDisposable
                 }
 
                 if (!File.Exists(fullLocalPath)) return;
-                var fileAttr = (uint)File.GetAttributes(fullLocalPath);
-                // Ignore pure cloud-only unhydrated placeholders (RecallOnDataAccess = 0x00400000)
-                if ((fileAttr & 0x00400000) != 0) return;
+                if (CfApiNative.TryGetPlaceholderInfo(fullLocalPath, out var fileAttr, out var fileState))
+                {
+                    // Ignore pure cloud-only unhydrated placeholders OR already-synced placeholders
+                    if ((fileAttr & (CfApiNative.FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | CfApiNative.FILE_ATTRIBUTE_OFFLINE)) != 0) return;
+                    if ((fileState & CfApiNative.CF_PLACEHOLDER_STATE.PLACEHOLDER) != 0
+                        && (fileState & CfApiNative.CF_PLACEHOLDER_STATE.IN_SYNC) != 0)
+                        return;
+                }
 
-                // Wait until Windows Explorer finishes copying all bytes (checks BOTH unlock AND file-size stability!)
+                DiagnosticLogger.Shared.Info("CloudFiles", $"Detected local file in CFAPI: '{fullLocalPath}' -> '{remotePath}', waiting for copy to complete…");
+                ActivityRecorded?.Invoke(new CloudActivityEvent(DateTimeOffset.Now, TransferOrigin.CloudFilesApi, "检测到本地文件", $"{Path.GetFileName(fullLocalPath)}（等待写入完成）"));
+
+                // Wait until Windows Explorer finishes copying ALL bytes (checks BOTH write-lock release AND 2 consecutive stable sizes; up to 30 min!)
                 long lastLen = -1;
-                for (var attempt = 0; attempt < 30; attempt++)
+                var stableCount = 0;
+                var waitStart = DateTimeOffset.UtcNow;
+                while ((DateTimeOffset.UtcNow - waitStart) < TimeSpan.FromMinutes(30))
                 {
                     if (!File.Exists(fullLocalPath)) return;
                     try
                     {
-                        var len = new FileInfo(fullLocalPath).Length;
-                        await using (var probe = new FileStream(fullLocalPath, FileMode.Open, FileAccess.Read, FileShare.Read)) { }
-                        if (len == lastLen) break;
-                        lastLen = len;
+                        // Opening with FileShare.Read fails while Explorer holds Write access, yet coexists cleanly with Windows Defender read-only scan!
+                        long len;
+                        using (var probe = new FileStream(fullLocalPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                        {
+                            len = probe.Length;
+                        }
+                        if (len == lastLen)
+                        {
+                            stableCount++;
+                            if (stableCount >= 2) break;
+                        }
+                        else
+                        {
+                            lastLen = len;
+                            stableCount = 0;
+                        }
                     }
-                    catch (IOException) { }
+                    catch (IOException)
+                    {
+                        stableCount = 0;
+                    }
                     await Task.Delay(500);
                 }
 
+                if (OpenListPath.Parent(remotePath) == "/")
+                {
+                    // Only report root-drop error once per 10 minutes unless user moves/deletes the file
+                    _recentUploadEnqueues[fullLocalPath] = DateTimeOffset.UtcNow.AddMinutes(10);
+                }
+                else
+                {
+                    _recentUploadEnqueues[fullLocalPath] = DateTimeOffset.UtcNow;
+                }
                 await UploadLocalFileAndMarkInSyncAsync(config, fullLocalPath, remotePath);
             }
             catch (Exception ex)
@@ -514,6 +679,30 @@ public sealed class CloudFilesProvider : IDisposable
         });
     }
 
+    private static void ConvertLocalPathToInSyncPlaceholder(string fullLocalPath, string remotePath, bool isDirectory)
+    {
+        try
+        {
+            using var h = isDirectory
+                ? CfApiNative.OpenDirectoryHandle(fullLocalPath)
+                : OpenPlaceholderHandle(fullLocalPath);
+            if (h.IsInvalid) return;
+            var idBytes = Encoding.UTF8.GetBytes(remotePath);
+            var idPtr = Marshal.AllocHGlobal(idBytes.Length);
+            try
+            {
+                Marshal.Copy(idBytes, 0, idPtr, idBytes.Length);
+                var convertFlags = isDirectory
+                    ? CfApiNative.CF_CONVERT_FLAGS.MARK_IN_SYNC
+                    : CfApiNative.CF_CONVERT_FLAGS.MARK_IN_SYNC;
+                _ = CfApiNative.CfConvertToPlaceholder(h.DangerousGetHandle(), idPtr, (uint)idBytes.Length, convertFlags, out _, IntPtr.Zero);
+            }
+            finally { Marshal.FreeHGlobal(idPtr); }
+            _ = CfApiNative.CfSetInSyncState(h.DangerousGetHandle(), CfApiNative.CF_IN_SYNC_STATE.IN_SYNC, CfApiNative.CF_SET_IN_SYNC_FLAGS.NONE, IntPtr.Zero);
+        }
+        catch { }
+    }
+
     private async Task UploadLocalFileAndMarkInSyncAsync(CloudSyncRootConfig config, string fullLocalPath, string remotePath)
     {
         var client = _clientResolver(config.SiteId);
@@ -521,8 +710,13 @@ public sealed class CloudFilesProvider : IDisposable
         try
         {
             var fi = new FileInfo(fullLocalPath);
+            // ONLY skip if the local file is ALREADY an IN_SYNC CFAPI placeholder matching our DB!
+            // NEVER skip a brand-new normal non-placeholder file dragged in by the user!
             var existing = await _db.FetchItemAsync(config.SiteId, remotePath);
-            if (existing is not null && existing.Size == fi.Length && existing.LocalModified.HasValue
+            if (CfApiNative.TryGetPlaceholderInfo(fullLocalPath, out _, out var curState)
+                && (curState & CfApiNative.CF_PLACEHOLDER_STATE.PLACEHOLDER) != 0
+                && (curState & CfApiNative.CF_PLACEHOLDER_STATE.IN_SYNC) != 0
+                && existing is not null && existing.Size == fi.Length && existing.LocalModified.HasValue
                 && Math.Abs((fi.LastWriteTimeUtc - existing.LocalModified.Value.UtcDateTime).TotalSeconds) < 1.5)
                 return;
 
@@ -533,20 +727,8 @@ public sealed class CloudFilesProvider : IDisposable
             async Task OnUploadConfirmedAsync(RemoteFileItem? confirmed)
             {
                 if (confirmed is null) return;
-                try
-                {
-                    using var h = OpenPlaceholderHandle(fullLocalPath);
-                    var idBytes = Encoding.UTF8.GetBytes(confirmed.Path);
-                    var idPtr = Marshal.AllocHGlobal(idBytes.Length);
-                    try
-                    {
-                        Marshal.Copy(idBytes, 0, idPtr, idBytes.Length);
-                        _ = CfApiNative.CfConvertToPlaceholder(h.DangerousGetHandle(), idPtr, (uint)idBytes.Length, CfApiNative.CF_CONVERT_FLAGS.MARK_IN_SYNC, out _, IntPtr.Zero);
-                    }
-                    finally { Marshal.FreeHGlobal(idPtr); }
-                    _ = CfApiNative.CfSetInSyncState(h.DangerousGetHandle(), CfApiNative.CF_IN_SYNC_STATE.IN_SYNC, CfApiNative.CF_SET_IN_SYNC_FLAGS.NONE, IntPtr.Zero);
-                }
-                catch { }
+                ConvertLocalPathToInSyncPlaceholder(fullLocalPath, confirmed.Path, isDirectory: false);
+                _recentUploadEnqueues.TryRemove(fullLocalPath, out _);
 
                 await _db.UpsertItemAsync(new IndexedFileRecord
                 {

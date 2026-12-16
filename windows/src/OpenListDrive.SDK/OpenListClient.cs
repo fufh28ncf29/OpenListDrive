@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using OpenListDrive.Core.Logging;
 using OpenListDrive.Core.Models;
 using OpenListDrive.Core.Paths;
 using OpenListDrive.Core.Security;
@@ -353,33 +354,52 @@ public sealed class OpenListClient : IDisposable
         using (resp)
         {
             var respText = await resp.Content.ReadAsStringAsync(ct);
+            DiagnosticLogger.Shared.Info("OpenListSDK", $"PUT /api/fs/put '{normPath}' ({fileSize} bytes) -> HTTP {(int)resp.StatusCode}");
             ValidateEnvelope(resp.StatusCode, respText);
         }
 
-        // Mandatory Upload Confirmation (with 1 eventual-consistency refresh retry!)
-        RemoteFileItem confirmed;
-        try
+        // Mandatory Upload Confirmation (with up to 3 eventual-consistency refresh retries for remote/crypt drives!)
+        RemoteFileItem? confirmed = null;
+        Exception? lastVerifyErr = null;
+        int[] retryDelaysMs = [0, 600, 1500, 3000];
+        for (var attempt = 0; attempt < retryDelaysMs.Length; attempt++)
         {
-            confirmed = await GetItemAsync(normPath, ct: ct);
-        }
-        catch (OpenListException ex) when (ex.IsConfirmedNotFound)
-        {
-            _ = await SafeListRefreshAsync(OpenListPath.Parent(normPath), ct);
+            if (retryDelaysMs[attempt] > 0)
+            {
+                await Task.Delay(retryDelaysMs[attempt], ct);
+                _ = await SafeListRefreshAsync(OpenListPath.Parent(normPath), ct);
+            }
             try
             {
                 confirmed = await GetItemAsync(normPath, ct: ct);
+                break;
             }
-            catch (Exception inner)
+            catch (OpenListException ex) when (ex.IsConfirmedNotFound || ex.Kind == OpenListErrorKind.ServerError)
             {
-                throw new OpenListException(OpenListErrorKind.UploadVerificationFailed,
-                    $"上传返回成功，但云端确认读取失败: {inner.Message}", inner: inner);
+                lastVerifyErr = ex;
+                if (attempt == 0)
+                    _ = await SafeListRefreshAsync(OpenListPath.Parent(normPath), ct);
             }
+        }
+
+        if (confirmed is null)
+        {
+            throw new OpenListException(OpenListErrorKind.UploadVerificationFailed,
+                $"上传返回成功，但云端确认读取失败: {lastVerifyErr?.Message}", inner: lastVerifyErr);
         }
 
         if (confirmed.Size >= 0 && confirmed.Size != fileSize)
         {
-            throw new OpenListException(OpenListErrorKind.UploadVerificationFailed,
-                $"云端文件大小不匹配（本地 {fileSize} 字节，云端 {confirmed.Size} 字节）");
+            var isCrypt = (confirmed.Provider ?? "").Contains("crypt", StringComparison.OrdinalIgnoreCase);
+            if (isCrypt && confirmed.Size > 0)
+            {
+                DiagnosticLogger.Shared.Warn("OpenListSDK", $"Crypt drive size note for '{normPath}': local={fileSize}, remote={confirmed.Size}");
+            }
+            else
+            {
+                throw new OpenListException(OpenListErrorKind.UploadVerificationFailed,
+                    $"云端文件大小不匹配（本地 {fileSize} 字节，云端 {confirmed.Size} 字节）");
+            }
         }
 
         if (verifyChecksum && confirmed.PreferredHash is { } hash)

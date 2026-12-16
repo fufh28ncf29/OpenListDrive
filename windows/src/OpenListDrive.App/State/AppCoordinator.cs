@@ -139,6 +139,8 @@ public sealed class AppCoordinator
                 deleteLocalSourceOnComplete: false,
                 onCompleted: onDone);
         };
+        CloudFilesProvider.IsRemoteUploadActive = (siteId, remotePath)
+            => TransferEngine.HasActiveUpload(siteId, remotePath);
         CloudFilesProvider.BeginTrackedTransfer = (kind, origin, detail, fileName, srcSite, srcPath, dstSite, dstPath, totalBytes)
             => TransferEngine.BeginExternalTrackedTask(kind, origin, detail, fileName, srcSite, srcPath, dstSite, dstPath, totalBytes).Id;
         CloudFilesProvider.UpdateTrackedTransfer = (taskId, done, total, bps)
@@ -328,6 +330,11 @@ public sealed class AppCoordinator
             RaiseStateChanged();
         };
         TransferEngine.TransferCompleted += OnTransferCompleted;
+        TransferEngine.TransferFailed += (task, err) =>
+        {
+            RecordCloudActivity(new CloudActivityEvent(DateTimeOffset.Now, task.Origin, "上传/传输失败", $"{task.FileName}：{err}"));
+            PostError($"[{task.OriginDisplayName}] {task.FileName} 传输失败：{err}");
+        };
         TransferEngine.Configure(
             Math.Max(Settings.MaxConcurrentUploads, Settings.MaxConcurrentDownloads),
             Settings.UploadSpeedLimitKBps,

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using OpenListDrive.Core.Logging;
 using OpenListDrive.Core.Models;
 using OpenListDrive.Core.Paths;
 using OpenListDrive.Core.Rules;
@@ -33,6 +34,7 @@ public sealed class TransferEngine
 
     public event Action<IReadOnlyList<TransferTaskRecord>>? TransfersUpdated;
     public event Action<TransferTaskRecord>? TransferCompleted;
+    public event Action<TransferTaskRecord, string>? TransferFailed;
 
     public TransferEngine(MetadataDatabase db, AppDataContainer container)
     {
@@ -78,6 +80,16 @@ public sealed class TransferEngine
         return (up, down);
     }
 
+    public bool HasActiveUpload(Guid destinationSiteId, string remotePath)
+    {
+        var normRemote = OpenListPath.Normalize(remotePath);
+        return _tasks.Values.Any(t =>
+            t.Kind == TransferKind.Upload
+            && t.DestinationSiteId == destinationSiteId
+            && t.DestinationPath.Equals(normRemote, StringComparison.Ordinal)
+            && t.State is TransferState.Queued or TransferState.Running or TransferState.Verifying);
+    }
+
     public async Task<TransferTaskRecord> EnqueueUploadAsync(
         string localPath,
         Guid destinationSiteId,
@@ -112,6 +124,7 @@ public sealed class TransferEngine
         };
         if (deleteLocalSourceOnComplete) _cleanupFilesOnComplete[task.Id] = localPath;
         if (onCompleted is not null) _completionCallbacks[task.Id] = onCompleted;
+        DiagnosticLogger.Shared.Info("Transfer", $"Enqueued upload [{origin}] '{localPath}' -> '{normRemote}' ({size} bytes)");
         await AddAndPumpAsync(task);
         return task;
     }
@@ -437,7 +450,10 @@ public sealed class TransferEngine
                     if (_clients.TryGetValue(dstSite, out var client))
                     {
                         var parent = OpenListPath.Parent(task.DestinationPath);
-                        if (parent != "/") { try { await client.MkdirAsync(parent, ct); } catch { } }
+                        if (parent == "/")
+                            throw new InvalidOperationException("无法直接上传到 OpenList 根路径 /，请拖入具体的网盘子文件夹（例如 liantong、crypt_liantong2 等）中");
+                        try { await client.MkdirAsync(parent, ct); } catch { }
+                        DiagnosticLogger.Shared.Info("Transfer", $"Starting upload [{task.Origin}] '{task.SourcePath}' -> '{task.DestinationPath}' ({task.TotalBytes} bytes)");
                         confirmedUploadedItem = await client.UploadFileStreamAsync(task.SourcePath, task.DestinationPath, verifyChecksum: _verifyChecksums, throttle: _uploadThrottle, progress: OnProgress, ct: ct);
                     }
                     else if (_webdavClients.TryGetValue(dstSite, out var dav))
@@ -513,6 +529,7 @@ public sealed class TransferEngine
             }
 
             NotifyUpdated();
+            DiagnosticLogger.Shared.Info("Transfer", $"Completed [{task.Origin}] {task.Kind}: '{task.FileName}' -> '{task.DestinationPath}'");
             TransferCompleted?.Invoke(task);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -524,14 +541,18 @@ public sealed class TransferEngine
             task.BytesPerSecond = 0;
             task.ErrorMessage = ex.Message;
             task.RetryCount++;
-            if (task.RetryCount <= task.MaxRetries)
+            var nonRetryable = ex is InvalidOperationException || (ex is OpenListException ole && ole.Kind is OpenListErrorKind.PermissionDenied or OpenListErrorKind.DriverUnsupported);
+            if (!nonRetryable && task.RetryCount <= task.MaxRetries)
             {
+                DiagnosticLogger.Shared.Warn("Transfer", $"Retry {task.RetryCount}/{task.MaxRetries} [{task.Origin}] '{task.FileName}': {ex.Message}");
                 task.State = TransferState.Queued;
                 await Task.Delay(1500 * task.RetryCount);
             }
             else
             {
+                DiagnosticLogger.Shared.Error("Transfer", $"Failed [{task.Origin}] '{task.FileName}' -> '{task.DestinationPath}': {ex.Message}");
                 task.State = TransferState.Failed;
+                TransferFailed?.Invoke(task, ex.Message);
             }
             task.UpdatedAt = DateTimeOffset.UtcNow;
             await _db.UpsertTransferAsync(task);

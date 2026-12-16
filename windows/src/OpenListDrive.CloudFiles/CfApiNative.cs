@@ -428,6 +428,90 @@ public static unsafe class CfApiNative
         uint fileAttributes,
         uint reparseTag);
 
+    public const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
+    public const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
+    public const uint FILE_ATTRIBUTE_OFFLINE = 0x00001000;
+    public const uint FILE_ATTRIBUTE_RECALL_ON_OPEN = 0x00040000;
+    public const uint FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x00400000;
+    public static readonly IntPtr INVALID_HANDLE_VALUE = new(-1);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct WIN32_FIND_DATAW
+    {
+        public uint dwFileAttributes;
+        public uint ftCreationTimeLow;
+        public uint ftCreationTimeHigh;
+        public uint ftLastAccessTimeLow;
+        public uint ftLastAccessTimeHigh;
+        public uint ftLastWriteTimeLow;
+        public uint ftLastWriteTimeHigh;
+        public uint nFileSizeHigh;
+        public uint nFileSizeLow;
+        public uint dwReserved0; // ReparseTag when FILE_ATTRIBUTE_REPARSE_POINT is set!
+        public uint dwReserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string cFileName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+        public string cAlternateFileName;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr FindFirstFileW(string lpFileName, out WIN32_FIND_DATAW lpFindFileData);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool FindNextFileW(IntPtr hFindFile, out WIN32_FIND_DATAW lpFindFileData);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool FindClose(IntPtr hFindFile);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile);
+
+    public static Microsoft.Win32.SafeHandles.SafeFileHandle OpenDirectoryHandle(string dirPath)
+        => CreateFileW(
+            dirPath,
+            0x00100180, // FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE
+            0x00000007, // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+            IntPtr.Zero,
+            3,          // OPEN_EXISTING
+            0x02000000, // FILE_FLAG_BACKUP_SEMANTICS
+            IntPtr.Zero);
+
+    /// <summary>
+    /// Accurately queries the Windows CFAPI placeholder state using real Win32 `dwFileAttributes` + `dwReserved0` (reparse tag)
+    /// without hydrating the file or directory. Avoids the `INVALID (0xFFFFFFFF)` bitmask trap when `reparseTag == 0`.
+    /// </summary>
+    public static bool TryGetPlaceholderInfo(string fullPath, out uint fileAttributes, out CF_PLACEHOLDER_STATE placeholderState)
+    {
+        fileAttributes = 0;
+        placeholderState = CF_PLACEHOLDER_STATE.NO_STATES;
+        if (!OperatingSystem.IsWindows() || string.IsNullOrEmpty(fullPath)) return false;
+
+        var trimmed = fullPath.TrimEnd('\\');
+        var handle = FindFirstFileW(trimmed, out var data);
+        if (handle == INVALID_HANDLE_VALUE) return false;
+        FindClose(handle);
+
+        fileAttributes = data.dwFileAttributes;
+        placeholderState = GetPlaceholderStateSafe(data.dwFileAttributes, data.dwReserved0);
+        return true;
+    }
+
+    public static CF_PLACEHOLDER_STATE GetPlaceholderStateSafe(uint fileAttributes, uint reparseTag)
+    {
+        if ((fileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 || reparseTag == 0)
+            return CF_PLACEHOLDER_STATE.NO_STATES;
+        var st = CfGetPlaceholderStateFromAttributeTag(fileAttributes, reparseTag);
+        return st == CF_PLACEHOLDER_STATE.INVALID ? CF_PLACEHOLDER_STATE.NO_STATES : st;
+    }
+
     public static bool IsCloudFilterAvailable()
     {
         if (!OperatingSystem.IsWindows()) return false;
