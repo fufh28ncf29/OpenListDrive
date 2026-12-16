@@ -1,0 +1,909 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using OpenListDrive.CloudFiles;
+using OpenListDrive.Core.Logging;
+using OpenListDrive.Core.Media;
+using OpenListDrive.Core.Models;
+using OpenListDrive.Core.Paths;
+using OpenListDrive.Core.Security;
+using OpenListDrive.Core.Storage;
+using OpenListDrive.SDK;
+using OpenListDrive.Service;
+using OpenListDrive.Shell;
+using OpenListDrive.SyncEngine;
+using OpenListDrive.VirtualDisk;
+
+namespace OpenListDrive.App.State;
+
+/// <summary>
+/// Central Windows AppCoordinator (full parity with macOS AppCoordinator + Windows CFAPI Sync Roots,
+/// WinFsp Virtual Disk mounts, Native Share Center, and Explorer Shell IPC!).
+/// </summary>
+public sealed class AppCoordinator
+{
+    public AppDataContainer Container { get; }
+    public ConfigurationStore ConfigStore { get; }
+    public ICredentialVault CredentialVault { get; }
+    public MetadataDatabase Database { get; }
+    public OpenListProcessManager ProcessManager { get; }
+    public KernelUpdateManager KernelUpdateManager { get; }
+    public AppUpdateManager AppUpdateManager { get; }
+    public OpenListDrive.SyncEngine.SyncEngine SyncEngine { get; }
+    public TransferEngine TransferEngine { get; }
+    public CloudSyncRootManager CloudSyncRootManager { get; }
+    public CloudFilesProvider CloudFilesProvider { get; }
+    public VirtualDriveManager VirtualDriveManager { get; }
+    public ShareService ShareService { get; }
+    public ShellIpcBridge ShellIpcBridge { get; }
+
+    // Observable state
+    public AppSettings Settings { get; set; } = new();
+    public List<SiteProfile> Sites { get; private set; } = [];
+    public Guid? SelectedSiteId { get; set; }
+    public SiteProfile? SelectedSite => Sites.FirstOrDefault(s => s.Id == SelectedSiteId) ?? Sites.FirstOrDefault();
+
+    public LocalServiceState LocalServiceState { get; private set; } = LocalServiceState.Stopped;
+    public List<string> LocalServiceLogs { get; } = [];
+    public string InstalledKernelVersion { get; private set; } = "检测中...";
+    public List<DatabaseBackupInfo> DatabaseBackups { get; private set; } = [];
+
+    // File browser + Local Index + Progressive loading
+    public string CurrentPath { get; private set; } = "/";
+    public Stack<string> BackStack { get; } = new();
+    public Stack<string> ForwardStack { get; } = new();
+    public IReadOnlyList<RemoteFileItem> DirectoryItems { get; private set; } = [];
+    public string CurrentProvider { get; private set; } = "";
+    public bool CurrentDirectoryCanWrite { get; private set; }
+    public bool IsLoadingDirectory { get; private set; }
+    public string? DirectoryLoadProgressText { get; private set; }
+    public Dictionary<Guid, List<StorageMountInfo>> StoragesBySite { get; } = new();
+    public Dictionary<Guid, UserAccountInfo> UserInfoBySite { get; } = new();
+    public HashSet<string> Favorites { get; private set; } = new(StringComparer.Ordinal);
+    public List<RecentAccessItem> RecentItems { get; private set; } = [];
+
+    public int LocalIndexDirectoryCount { get; private set; }
+    public int LocalIndexItemCount { get; private set; }
+    public bool IsBuildingLocalIndex { get; private set; }
+    public string LocalIndexProgressText { get; private set; } = "";
+
+    // Sync, Transfer, Cloud Roots, Virtual Disks, Shares
+    public SyncEngineStatus SyncStatus { get; private set; } = SyncEngineStatus.Idle;
+    public List<FolderSyncTask> FolderSyncTasks { get; private set; } = [];
+    public HashSet<Guid> RunningSyncTaskIds { get; } = [];
+    public List<SyncConflictRecord> Conflicts { get; private set; } = [];
+    public List<TransferTaskRecord> Transfers { get; private set; } = [];
+    public double UploadSpeedBps { get; private set; }
+    public double DownloadSpeedBps { get; private set; }
+    public long CacheUsageBytes { get; private set; }
+
+    public List<CloudSyncRootConfig> CloudSyncRoots { get; private set; } = [];
+    public List<VirtualDriveMountConfig> VirtualDriveMounts { get; private set; } = [];
+    public List<ShareRecord> ShareHistory { get; private set; } = [];
+    public List<AuditLogEntry> AuditLogs { get; private set; } = [];
+
+    public string? BannerInfo { get; set; }
+    public string? BannerError { get; set; }
+
+    public event Action? StateChanged;
+    public event Action<string, bool>? BannerNotification;
+
+    private readonly ConcurrentDictionary<Guid, OpenListClient> _clients = new();
+    private readonly ConcurrentDictionary<Guid, WebDavClient> _webdavClients = new();
+    private readonly ConcurrentDictionary<string, (DirectoryListing Listing, DateTimeOffset At)> _memDirCache = new();
+    private CancellationTokenSource? _dirLoadCts;
+    private CancellationTokenSource? _localIndexCts;
+    private CancellationTokenSource? _periodicSyncCts;
+
+    public AppCoordinator(string? customRoot = null)
+    {
+        Container = new AppDataContainer(customRoot);
+        DiagnosticLogger.Shared.ConfigureLogDirectory(Container.LogsDirectory);
+        ConfigStore = new ConfigurationStore(Container);
+        CredentialVault = new WindowsCredentialVault(Container.VaultDirectory);
+        Database = new MetadataDatabase(Container.DatabasePath);
+        ProcessManager = new OpenListProcessManager(Container);
+        KernelUpdateManager = new KernelUpdateManager(Container, ProcessManager);
+        AppUpdateManager = new AppUpdateManager();
+        SyncEngine = new OpenListDrive.SyncEngine.SyncEngine(Database, Container);
+        TransferEngine = new TransferEngine(Database, Container);
+        CloudSyncRootManager = new CloudSyncRootManager();
+        CloudFilesProvider = new CloudFilesProvider(Database, GetClient);
+        VirtualDriveManager = new VirtualDriveManager(Database, Container, GetClient, id => Sites.FirstOrDefault(s => s.Id == id));
+        ShareService = new ShareService(Database, GetClient);
+        ShellIpcBridge = new ShellIpcBridge();
+
+        // Wire mutual-exclusion providers so FolderSync NEVER overlaps CFAPI Sync Roots or WinFsp Virtual Drives!
+        SyncEngine.CloudSyncRootPathsProvider = () => CloudSyncRoots.Where(r => r.Enabled).Select(r => r.LocalRootPath);
+        SyncEngine.MountedVirtualDriveLettersProvider = () => VirtualDriveManager.MountedDriveLetters;
+    }
+
+    public string SyncStatusDisplay => SyncStatus switch
+    {
+        SyncEngineStatus.Idle => "已同步",
+        SyncEngineStatus.Syncing => "正在同步",
+        SyncEngineStatus.PausedByUser => "已暂停",
+        SyncEngineStatus.PausedAuthExpired => "认证失效，已暂停",
+        SyncEngineStatus.PausedMassDeleteGuard => "批量删除保护等待确认",
+        SyncEngineStatus.Offline => "网络已断开",
+        SyncEngineStatus.Error => "同步异常",
+        _ => "就绪"
+    };
+
+    public OpenListClient? GetClient(Guid siteId) => _clients.TryGetValue(siteId, out var c) ? c : null;
+
+    public bool CanModifyCurrentDirectory
+        => CurrentDirectoryCanWrite && !(SelectedSite?.IsPathProtectedReadOnly(CurrentPath) ?? false);
+
+    public MediaSidecarAnalysis AnalyzeCurrentDirectoryMedia(bool revealHiddenSidecars = false)
+        => MediaSidecarMatcher.Analyze(DirectoryItems, Settings.EnableSmartMediaSidecars, !revealHiddenSidecars);
+
+    // MARK: - Bootstrap
+
+    public async Task BootstrapAsync()
+    {
+        Settings = await ConfigStore.LoadSettingsAsync();
+        Sites = await ConfigStore.LoadSitesAsync();
+        InstalledKernelVersion = await ProcessManager.GetInstalledKernelVersionAsync();
+        DatabaseBackups = ProcessManager.ConfigManager.ListBackups();
+
+        ProcessManager.StateChanged += s => { LocalServiceState = s; RaiseStateChanged(); };
+        ProcessManager.LogLineReceived += line =>
+        {
+            lock (LocalServiceLogs)
+            {
+                LocalServiceLogs.Add(line);
+                if (LocalServiceLogs.Count > 1000) LocalServiceLogs.RemoveRange(0, LocalServiceLogs.Count - 1000);
+            }
+            RaiseStateChanged();
+        };
+
+        TransferEngine.TransfersUpdated += list =>
+        {
+            Transfers = list.ToList();
+            var speeds = TransferEngine.GetCurrentSpeeds();
+            UploadSpeedBps = speeds.UploadBps;
+            DownloadSpeedBps = speeds.DownloadBps;
+            RaiseStateChanged();
+        };
+        TransferEngine.Configure(
+            Math.Max(Settings.MaxConcurrentUploads, Settings.MaxConcurrentDownloads),
+            Settings.UploadSpeedLimitKBps,
+            Settings.DownloadSpeedLimitKBps,
+            Settings.VerifyChecksumWhenSupported);
+        await TransferEngine.RestorePersistedTasksAsync();
+
+        SyncEngine.UpdateSettings(Settings);
+        SyncEngine.StatusChanged += s => { SyncStatus = s; RaiseStateChanged(); };
+        SyncEngine.TaskUpdated += (task, running) =>
+        {
+            if (running) RunningSyncTaskIds.Add(task.Id);
+            else RunningSyncTaskIds.Remove(task.Id);
+            var idx = FolderSyncTasks.FindIndex(t => t.Id == task.Id);
+            if (idx >= 0) FolderSyncTasks[idx] = task;
+            RaiseStateChanged();
+        };
+
+        ShellIpcBridge.CommandReceived += cmd => _ = Task.Run(() => HandleShellCommandAsync(cmd));
+        ShellIpcBridge.StartServer();
+        if (Settings.EnableExplorerContextMenu)
+        {
+            try { ExplorerCommandRegistry.RegisterForCurrentUser(); } catch { }
+        }
+
+        if (Sites.Count == 0)
+        {
+            var local = SiteProfile.DefaultLocal(Settings.LocalOpenListPort);
+            Sites.Add(local);
+            await ConfigStore.SaveSitesAsync(Sites);
+        }
+        SelectedSiteId = Sites[0].Id;
+
+        if ((Settings.OperationMode is OperationMode.LocalServer or OperationMode.Hybrid) && Settings.LocalOpenListAutoStart)
+        {
+            await StartLocalOpenListAsync();
+        }
+
+        foreach (var site in Sites.Where(s => s.Enabled))
+            await ConnectSiteAsync(site);
+
+        await RefreshSnapshotsAsync();
+        await SyncEngine.StartAllWatchersAsync();
+        StartPeriodicSyncLoop();
+
+        if (Settings.AutoConnectCloudSyncRoots)
+        {
+            foreach (var root in CloudSyncRoots.Where(r => r.Enabled && r.AutoConnectOnLaunch))
+            {
+                try { CloudFilesProvider.ConnectSyncRoot(root); } catch (Exception ex) { DiagnosticLogger.Shared.Warn("CloudFiles", ex.Message); }
+            }
+        }
+
+        if (Settings.AutoMountVirtualDrives)
+        {
+            foreach (var mount in VirtualDriveMounts.Where(m => m.AutoMountOnLaunch))
+            {
+                try { await VirtualDriveManager.MountAsync(mount); } catch (Exception ex) { DiagnosticLogger.Shared.Warn("VirtualDisk", ex.Message); }
+            }
+        }
+
+        if (FolderSyncTasks.Any(t => t.Enabled))
+            _ = Task.Run(() => TriggerManualSyncAllAsync(showEmptyHint: false));
+
+        if (SelectedSite is { } s0)
+        {
+            await RefreshLocalIndexStatsAsync(s0.Id);
+            await LoadDirectoryAsync(s0.RootPath, recordHistory: false, refresh: false);
+        }
+        RaiseStateChanged();
+    }
+
+    public async Task ShutdownAsync()
+    {
+        _periodicSyncCts?.Cancel();
+        _dirLoadCts?.Cancel();
+        _localIndexCts?.Cancel();
+        SyncEngine.StopAllWatchers();
+        CloudFilesProvider.Dispose();
+        VirtualDriveManager.Dispose();
+        ShareService.Dispose();
+        ShellIpcBridge.Dispose();
+        await ProcessManager.StopAsync();
+        Database.Dispose();
+    }
+
+    // MARK: - Local OpenList Service
+
+    public async Task StartLocalOpenListAsync(string? initialPassword = null)
+    {
+        try
+        {
+            var local = Sites.FirstOrDefault(s => s.IsLocal);
+            var pwd = initialPassword;
+            if (local is not null)
+            {
+                var creds = CredentialVault.Load(local.Id);
+                if (string.IsNullOrEmpty(pwd))
+                {
+                    pwd = !string.IsNullOrEmpty(creds?.Password) ? creds.Password : $"OpenList-{Guid.NewGuid():N}"[..17];
+                    CredentialVault.Save(local.Id, new SiteCredentials(pwd, creds?.Token, creds?.TokenUpdatedAt));
+                }
+                else
+                {
+                    CredentialVault.Save(local.Id, new SiteCredentials(pwd));
+                }
+            }
+
+            await ProcessManager.StartAsync(
+                Settings.LocalOpenListPort,
+                Settings.LocalOpenListAllowLan || Settings.EnableLanSharing,
+                pwd,
+                Settings.AutoRestartOnCrash);
+            InstalledKernelVersion = await ProcessManager.GetInstalledKernelVersionAsync();
+
+            if (local is not null)
+            {
+                await ConnectSiteAsync(local);
+                if (local.BlocksSync && !string.IsNullOrEmpty(pwd))
+                {
+                    await ProcessManager.SetAdminPasswordAsync(pwd);
+                    await ProcessManager.RestartAsync(Settings.LocalOpenListPort, Settings.LocalOpenListAllowLan || Settings.EnableLanSharing);
+                    await ConnectSiteAsync(local);
+                }
+            }
+            PostInfo($"本地 OpenList 服务已启动（端口 {Settings.LocalOpenListPort}）");
+        }
+        catch (Exception ex)
+        {
+            PostError($"启动本地 OpenList 失败：{ex.Message}");
+        }
+    }
+
+    public async Task StopLocalOpenListAsync()
+    {
+        await ProcessManager.StopAsync();
+        PostInfo("本地 OpenList 服务已停止");
+    }
+
+    public async Task RestartLocalOpenListAsync()
+    {
+        try
+        {
+            await ProcessManager.RestartAsync(Settings.LocalOpenListPort, Settings.LocalOpenListAllowLan || Settings.EnableLanSharing);
+            PostInfo("本地 OpenList 服务已重启");
+        }
+        catch (Exception ex) { PostError($"重启失败：{ex.Message}"); }
+    }
+
+    public string? GetLocalAdminPassword()
+    {
+        var local = Sites.FirstOrDefault(s => s.IsLocal);
+        return local is null ? null : CredentialVault.Load(local.Id)?.Password;
+    }
+
+    public async Task ResetLocalAdminPasswordAsync(string newPassword)
+    {
+        var pwd = newPassword.Trim();
+        if (string.IsNullOrEmpty(pwd)) return;
+        try
+        {
+            await ProcessManager.SetAdminPasswordAsync(pwd);
+            if (Sites.FirstOrDefault(s => s.IsLocal) is { } local)
+            {
+                CredentialVault.Save(local.Id, new SiteCredentials(pwd));
+                await ConnectSiteAsync(local);
+            }
+            PostInfo("本地管理员密码已重设并重新登录");
+        }
+        catch (Exception ex) { PostError($"重设密码失败：{ex.Message}"); }
+    }
+
+    // MARK: - Multi-Site Connection
+
+    public async Task AddOrUpdateSiteAsync(SiteProfile site, string? password = null, string? token = null)
+    {
+        var idx = Sites.FindIndex(s => s.Id == site.Id);
+        if (idx >= 0) Sites[idx] = site; else Sites.Add(site);
+        await ConfigStore.SaveSitesAsync(Sites);
+
+        if (!string.IsNullOrEmpty(password) || !string.IsNullOrEmpty(token))
+        {
+            var prev = CredentialVault.Load(site.Id);
+            CredentialVault.Save(site.Id, new SiteCredentials(
+                string.IsNullOrEmpty(password) ? (prev?.Password ?? "") : password,
+                token ?? prev?.Token,
+                token is not null ? DateTimeOffset.UtcNow : prev?.TokenUpdatedAt));
+        }
+        SelectedSiteId ??= site.Id;
+        await ConnectSiteAsync(site);
+        RaiseStateChanged();
+    }
+
+    public async Task RemoveSiteAsync(SiteProfile site)
+    {
+        Sites.RemoveAll(s => s.Id == site.Id);
+        await ConfigStore.SaveSitesAsync(Sites);
+        CredentialVault.Delete(site.Id);
+        _clients.TryRemove(site.Id, out _);
+        _webdavClients.TryRemove(site.Id, out _);
+        if (SelectedSiteId == site.Id) SelectedSiteId = Sites.FirstOrDefault()?.Id;
+        RaiseStateChanged();
+    }
+
+    public async Task ConnectSiteAsync(SiteProfile site)
+    {
+        if (!Uri.TryCreate(site.BaseUrl, UriKind.Absolute, out var uri))
+        {
+            UpdateSiteAuthState(site.Id, SiteAuthState.Unreachable);
+            return;
+        }
+        var creds = CredentialVault.Load(site.Id);
+
+        if (site.IsWebDav)
+        {
+            var dav = new WebDavClient(uri, site.Username, creds?.Password ?? "", Settings.RequestTimeoutSeconds);
+            _webdavClients[site.Id] = dav;
+            TransferEngine.RegisterWebDavClient(site.Id, dav);
+            UpdateSiteAuthState(site.Id, await dav.PingAsync() ? SiteAuthState.Authenticated : SiteAuthState.Unreachable);
+            return;
+        }
+
+        var client = new OpenListClient(uri, creds?.Token, Settings.ProxyMode, Settings.ProxyHost, Settings.ProxyPort, Settings.RequestTimeoutSeconds);
+        _clients[site.Id] = client;
+        SyncEngine.RegisterClient(site.Id, client);
+        TransferEngine.RegisterClient(site.Id, client);
+
+        if (!await client.PingAsync())
+        {
+            UpdateSiteAuthState(site.Id, SiteAuthState.Unreachable);
+            return;
+        }
+
+        try
+        {
+            if (!string.IsNullOrEmpty(creds?.Token)) client.SetToken(creds.Token);
+            else if (!string.IsNullOrEmpty(creds?.Password))
+            {
+                var tok = await client.LoginAsync(site.Username, creds.Password);
+                CredentialVault.Save(site.Id, new SiteCredentials(creds.Password, tok, DateTimeOffset.UtcNow));
+            }
+            var user = await client.MeAsync();
+            UserInfoBySite[site.Id] = user;
+            UpdateSiteAuthState(site.Id, SiteAuthState.Authenticated, DateTimeOffset.UtcNow);
+            if (user.IsAdmin) StoragesBySite[site.Id] = await client.ListStoragesAsync();
+        }
+        catch (OpenListException ex) when (ex.IsAuthFailure)
+        {
+            if (!string.IsNullOrEmpty(creds?.Password))
+            {
+                try
+                {
+                    var tok = await client.LoginAsync(site.Username, creds.Password);
+                    CredentialVault.Save(site.Id, new SiteCredentials(creds.Password, tok, DateTimeOffset.UtcNow));
+                    var user = await client.MeAsync();
+                    UserInfoBySite[site.Id] = user;
+                    UpdateSiteAuthState(site.Id, SiteAuthState.Authenticated, DateTimeOffset.UtcNow);
+                    if (user.IsAdmin) StoragesBySite[site.Id] = await client.ListStoragesAsync();
+                    return;
+                }
+                catch { }
+            }
+            UpdateSiteAuthState(site.Id, SiteAuthState.Expired);
+            if (Settings.AutoPauseOnAuthFailure)
+            {
+                SyncEngine.Pause();
+                SyncStatus = SyncEngineStatus.PausedAuthExpired;
+            }
+        }
+        catch
+        {
+            UpdateSiteAuthState(site.Id, SiteAuthState.Unreachable);
+        }
+    }
+
+    private void UpdateSiteAuthState(Guid siteId, SiteAuthState state, DateTimeOffset? connectedAt = null)
+    {
+        var site = Sites.FirstOrDefault(s => s.Id == siteId);
+        if (site is not null)
+        {
+            site.AuthState = state;
+            if (connectedAt.HasValue) site.LastConnectedAt = connectedAt;
+            _ = ConfigStore.SaveSitesAsync(Sites);
+        }
+        if (!Sites.Any(s => s.Enabled && s.BlocksSync) && SyncStatus == SyncEngineStatus.PausedAuthExpired)
+        {
+            SyncEngine.Resume();
+            SyncStatus = SyncEngineStatus.Idle;
+        }
+        RaiseStateChanged();
+    }
+
+    // MARK: - Instant Local Directory Index + Progressive Huge-Folder Navigation
+
+    public async Task LoadDirectoryAsync(string path, bool recordHistory = true, bool refresh = false)
+    {
+        var site = SelectedSite;
+        if (site is null) { DirectoryItems = []; RaiseStateChanged(); return; }
+
+        var normPath = OpenListPath.Normalize(path);
+        if (recordHistory && normPath != CurrentPath)
+        {
+            BackStack.Push(CurrentPath);
+            ForwardStack.Clear();
+        }
+
+        _dirLoadCts?.Cancel();
+        _dirLoadCts = new CancellationTokenSource();
+        var ct = _dirLoadCts.Token;
+
+        CurrentPath = normPath;
+        var cacheKey = $"{site.Id:D}::{normPath}";
+        var ttl = Math.Max(15, Settings.LocalIndexTtlSeconds);
+        var renderedFromCache = false;
+        var needsRemoteRefresh = true;
+
+        if (refresh) _memDirCache.TryRemove(cacheKey, out _);
+
+        if (!refresh && _memDirCache.TryGetValue(cacheKey, out var mem))
+        {
+            DirectoryItems = mem.Listing.Items;
+            CurrentProvider = mem.Listing.Provider;
+            CurrentDirectoryCanWrite = mem.Listing.CanWrite;
+            renderedFromCache = true;
+            needsRemoteRefresh = (DateTimeOffset.UtcNow - mem.At).TotalSeconds >= ttl;
+        }
+        else if (!refresh && Settings.EnableLocalDirectoryIndex)
+        {
+            var disk = await Database.FetchCachedDirectoryListingAsync(site.Id, normPath, ct);
+            if (disk is not null)
+            {
+                _memDirCache[cacheKey] = (disk.Value.Listing, disk.Value.IndexedAt);
+                DirectoryItems = disk.Value.Listing.Items;
+                CurrentProvider = disk.Value.Listing.Provider;
+                CurrentDirectoryCanWrite = disk.Value.Listing.CanWrite;
+                renderedFromCache = true;
+                needsRemoteRefresh = (DateTimeOffset.UtcNow - disk.Value.IndexedAt).TotalSeconds >= ttl;
+            }
+        }
+
+        if (renderedFromCache && !needsRemoteRefresh)
+        {
+            IsLoadingDirectory = false;
+            DirectoryLoadProgressText = null;
+            RaiseStateChanged();
+            return;
+        }
+
+        IsLoadingDirectory = !renderedFromCache;
+        if (!renderedFromCache)
+        {
+            DirectoryItems = [];
+            DirectoryLoadProgressText = "正在读取云端目录（大型云盘首次读取可能需稍候）…";
+        }
+        RaiseStateChanged();
+
+        var targetSiteId = site.Id;
+        var fetchTask = Task.Run(async () =>
+        {
+            try
+            {
+                DirectoryListing listing;
+                if (site.IsWebDav && _webdavClients.TryGetValue(targetSiteId, out var dav))
+                {
+                    listing = await dav.ListDirectoryAsync(normPath, ct);
+                }
+                else if (_clients.TryGetValue(targetSiteId, out var client))
+                {
+                    listing = await client.ListAllEntriesProgressiveAsync(normPath, perPage: 250, refresh: refresh, onBatch: (partial, _) =>
+                    {
+                        if (ct.IsCancellationRequested || SelectedSiteId != targetSiteId || CurrentPath != normPath) return;
+                        DirectoryItems = partial.Items;
+                        CurrentProvider = partial.Provider;
+                        CurrentDirectoryCanWrite = partial.CanWrite;
+                        IsLoadingDirectory = false;
+                        DirectoryLoadProgressText = partial.Items.Count < partial.Total
+                            ? $"已加载 {partial.Items.Count} / {partial.Total} 项…"
+                            : null;
+                        RaiseStateChanged();
+                    }, ct: ct);
+                }
+                else return;
+
+                if (ct.IsCancellationRequested) return;
+                if (Settings.EnableLocalDirectoryIndex)
+                    await Database.SaveDirectoryListingAsync(targetSiteId, normPath, listing, ct);
+
+                _memDirCache[cacheKey] = (listing, DateTimeOffset.UtcNow);
+                if (SelectedSiteId == targetSiteId && CurrentPath == normPath)
+                {
+                    DirectoryItems = listing.Items;
+                    CurrentProvider = listing.Provider;
+                    CurrentDirectoryCanWrite = listing.CanWrite;
+                    DirectoryLoadProgressText = null;
+                }
+                await RefreshLocalIndexStatsAsync(targetSiteId);
+            }
+            catch (OperationCanceledException) { }
+            catch (OpenListException ex) when (ex.IsAuthFailure)
+            {
+                UpdateSiteAuthState(targetSiteId, SiteAuthState.Expired);
+                PostError($"站点「{site.Name}」认证已失效，请重新登录");
+            }
+            catch (Exception ex)
+            {
+                if (!renderedFromCache && DirectoryItems.Count == 0)
+                    PostError($"加载目录失败：{ex.Message}");
+            }
+            finally
+            {
+                if (SelectedSiteId == targetSiteId && CurrentPath == normPath)
+                {
+                    IsLoadingDirectory = false;
+                    DirectoryLoadProgressText = null;
+                    RaiseStateChanged();
+                }
+            }
+        }, ct);
+
+        if (!renderedFromCache) await fetchTask;
+    }
+
+    public void StartLocalDirectoryIndexing(string? fromPath = null)
+    {
+        var site = SelectedSite;
+        if (site is null || site.IsWebDav || !_clients.TryGetValue(site.Id, out var client))
+        {
+            PostError("请先连接一个 OpenList 站点再建立本地索引");
+            return;
+        }
+        StopLocalDirectoryIndexing();
+        _localIndexCts = new CancellationTokenSource();
+        var ct = _localIndexCts.Token;
+        var startRoot = OpenListPath.Normalize(fromPath ?? CurrentPath);
+        var targetSiteId = site.Id;
+        IsBuildingLocalIndex = true;
+        LocalIndexProgressText = $"正在索引 {startRoot}…";
+        RaiseStateChanged();
+
+        _ = Task.Run(async () =>
+        {
+            var queue = new Queue<string>();
+            var visited = new HashSet<string>(StringComparer.Ordinal);
+            queue.Enqueue(startRoot);
+            int dirs = 0, items = 0;
+
+            while (queue.Count > 0 && dirs < 1500 && !ct.IsCancellationRequested)
+            {
+                var dir = queue.Dequeue();
+                if (!visited.Add(dir)) continue;
+                try
+                {
+                    var listing = await client.ListAllEntriesAsync(dir, refresh: false, ct: ct);
+                    await Database.SaveDirectoryListingAsync(targetSiteId, dir, listing, ct);
+                    _memDirCache[$"{targetSiteId:D}::{dir}"] = (listing, DateTimeOffset.UtcNow);
+                    dirs++;
+                    items += listing.Items.Count;
+                    foreach (var child in listing.Items.Where(i => i.IsDir))
+                        if (!visited.Contains(child.Path)) queue.Enqueue(child.Path);
+
+                    LocalIndexProgressText = $"已索引 {dirs} 目录 / {items} 项";
+                    if (dirs % 8 == 0) await RefreshLocalIndexStatsAsync(targetSiteId);
+                    RaiseStateChanged();
+                    await Task.Delay(60, ct);
+                }
+                catch { }
+            }
+            await RefreshLocalIndexStatsAsync(targetSiteId);
+            IsBuildingLocalIndex = false;
+            LocalIndexProgressText = "";
+            if (!ct.IsCancellationRequested)
+                PostInfo($"本地索引完成：共缓存 {dirs} 个目录、{items} 个项目");
+            RaiseStateChanged();
+        }, ct);
+    }
+
+    public void StopLocalDirectoryIndexing()
+    {
+        _localIndexCts?.Cancel();
+        _localIndexCts = null;
+        IsBuildingLocalIndex = false;
+        LocalIndexProgressText = "";
+        RaiseStateChanged();
+    }
+
+    public async Task SearchAsync(string query, bool globalScope)
+    {
+        var site = SelectedSite;
+        if (site is null) return;
+        var q = query.Trim();
+        if (string.IsNullOrEmpty(q)) { await LoadDirectoryAsync(CurrentPath, recordHistory: false, refresh: false); return; }
+
+        var parent = globalScope ? "/" : CurrentPath;
+        var localHits = Settings.EnableLocalDirectoryIndex
+            ? await Database.SearchLocalIndexAsync(site.Id, parent, q)
+            : [];
+        if (localHits.Count > 0)
+        {
+            DirectoryItems = localHits;
+            RaiseStateChanged();
+        }
+        if (_clients.TryGetValue(site.Id, out var client))
+        {
+            try
+            {
+                var remote = await client.SearchAsync(parent, q);
+                if (remote.Count > 0)
+                {
+                    var seen = localHits.Select(x => x.Path).ToHashSet(StringComparer.Ordinal);
+                    var merged = localHits.Concat(remote.Where(r => !seen.Contains(r.Path))).ToList();
+                    DirectoryItems = merged;
+                    RaiseStateChanged();
+                }
+            }
+            catch
+            {
+                if (localHits.Count == 0)
+                    PostError("搜索未命中（可点击「本地索引」建立高速本地搜索索引）");
+            }
+        }
+    }
+
+    // MARK: - Cloud Files Sync Roots & WinFsp Virtual Disk Actions
+
+    public async Task AddAndConnectCloudSyncRootAsync(CloudSyncRootConfig config)
+    {
+        try
+        {
+            await CloudSyncRootManager.RegisterSyncRootAsync(
+                config,
+                FolderSyncTasks.Select(t => t.LocalFolderPath),
+                VirtualDriveManager.MountedDriveLetters);
+            await Database.SaveCloudSyncRootAsync(config);
+            CloudFilesProvider.ConnectSyncRoot(config);
+            await RefreshSnapshotsAsync();
+            PostInfo($"已注册并连接资源管理器云盘根目录「{config.DisplayName}」");
+        }
+        catch (Exception ex) { PostError($"创建云盘同步根目录失败：{ex.Message}"); }
+    }
+
+    public async Task RemoveCloudSyncRootAsync(CloudSyncRootConfig config)
+    {
+        CloudFilesProvider.DisconnectSyncRoot(config.Id);
+        CloudSyncRootManager.UnregisterSyncRoot(config);
+        await Database.DeleteCloudSyncRootAsync(config.Id);
+        await RefreshSnapshotsAsync();
+        PostInfo($"已注销云盘同步根目录「{config.DisplayName}」（本地已下载文件已保留）");
+    }
+
+    public async Task MountVirtualDriveAsync(VirtualDriveMountConfig config)
+    {
+        try
+        {
+            var active = await VirtualDriveManager.MountAsync(config);
+            await RefreshSnapshotsAsync();
+            PostInfo(active.StatusMessage);
+        }
+        catch (Exception ex) { PostError($"挂载虚拟磁盘失败：{ex.Message}"); }
+    }
+
+    public async Task UnmountVirtualDriveAsync(Guid mountId)
+    {
+        await VirtualDriveManager.UnmountAsync(mountId);
+        await RefreshSnapshotsAsync();
+        PostInfo("已安全卸载虚拟磁盘");
+    }
+
+    // MARK: - Folder Sync & Shell IPC
+
+    public async Task AddFolderSyncTaskAsync(FolderSyncTask task)
+    {
+        try
+        {
+            await SyncEngine.AddFolderSyncTaskAsync(task);
+            await RefreshSnapshotsAsync();
+            PostInfo($"已创建同步任务「{task.Name}」，正在启动首次同步…");
+            _ = Task.Run(() => RunFolderSyncNowAsync(task));
+        }
+        catch (Exception ex) { PostError(ex.Message); }
+    }
+
+    public async Task RunFolderSyncNowAsync(FolderSyncTask task)
+    {
+        try
+        {
+            if (SyncStatus == SyncEngineStatus.PausedByUser) SyncEngine.Resume();
+            await SyncEngine.RunFolderSyncAsync(task, forceRemoteRefresh: true);
+            await RefreshSnapshotsAsync();
+        }
+        catch (Exception ex) { PostError($"同步「{task.Name}」失败：{ex.Message}"); }
+    }
+
+    public async Task TriggerManualSyncAllAsync(bool showEmptyHint = true)
+    {
+        var enabled = FolderSyncTasks.Where(t => t.Enabled).ToList();
+        if (enabled.Count == 0)
+        {
+            if (showEmptyHint) PostInfo("当前没有启用的本地目录同步任务");
+            return;
+        }
+        foreach (var t in enabled) await RunFolderSyncNowAsync(t);
+    }
+
+    public void TogglePauseSync()
+    {
+        if (SyncStatus == SyncEngineStatus.PausedByUser) SyncEngine.Resume();
+        else SyncEngine.Pause();
+    }
+
+    public async Task HandleShellCommandAsync(ShellCommandMessage cmd)
+    {
+        DiagnosticLogger.Shared.Info("ShellIPC", $"Received {cmd.Action} for '{cmd.TargetPath}'");
+        switch (cmd.Action)
+        {
+            case ShellVerbAction.SyncNow:
+                await TriggerManualSyncAllAsync();
+                break;
+            case ShellVerbAction.PinAlwaysKeepOffline when File.Exists(cmd.TargetPath):
+                try { CloudFilesProvider.PinAndHydrateFile(cmd.TargetPath); PostInfo($"已设为始终保留离线：{Path.GetFileName(cmd.TargetPath)}"); }
+                catch (Exception ex) { PostError($"离线固定失败：{ex.Message}"); }
+                break;
+            case ShellVerbAction.FreeLocalSpace when File.Exists(cmd.TargetPath) && SelectedSite is { } sFree:
+                try { await CloudFilesProvider.FreeLocalSpaceSafelyAsync(sFree.Id, CurrentPath, cmd.TargetPath); PostInfo($"已释放本地空间：{Path.GetFileName(cmd.TargetPath)}"); }
+                catch (Exception ex) { PostError(ex.Message); }
+                break;
+            case ShellVerbAction.UploadToOpenList when SelectedSite is { } sUp && !string.IsNullOrEmpty(cmd.TargetPath):
+                if (Directory.Exists(cmd.TargetPath))
+                {
+                    var cnt = await TransferEngine.EnqueueFolderUploadAsync(cmd.TargetPath, sUp.Id, CurrentPath, Settings.DefaultIgnorePatterns);
+                    PostInfo($"已将文件夹内 {cnt} 个文件加入上传队列");
+                }
+                else if (File.Exists(cmd.TargetPath))
+                {
+                    await TransferEngine.EnqueueUploadAsync(cmd.TargetPath, sUp.Id, OpenListPath.Join(CurrentPath, Path.GetFileName(cmd.TargetPath)));
+                    PostInfo($"已加入上传队列：{Path.GetFileName(cmd.TargetPath)}");
+                }
+                break;
+            case ShellVerbAction.OpenInOpenListWeb:
+                OpenWebAdmin();
+                break;
+            case ShellVerbAction.RetryFailedTransfer:
+                await TransferEngine.RetryAllFailedAsync();
+                break;
+            default:
+                App.MainAppWindow?.DispatcherQueue.TryEnqueue(() => App.MainAppWindow.ShowAndFocus());
+                break;
+        }
+    }
+
+    // MARK: - Helpers
+
+    public void OpenPrimaryDriveInExplorer()
+    {
+        var activeMount = VirtualDriveManager.ActiveMounts.FirstOrDefault();
+        if (activeMount is not null) { OpenPathInExplorer($"{activeMount.Config.DriveLetter}:\\"); return; }
+        var cfRoot = CloudSyncRoots.FirstOrDefault(r => r.Enabled && Directory.Exists(r.LocalRootPath));
+        if (cfRoot is not null) { OpenPathInExplorer(cfRoot.LocalRootPath); return; }
+        var task = FolderSyncTasks.FirstOrDefault(t => Directory.Exists(t.LocalFolderPath));
+        if (task is not null) { OpenPathInExplorer(task.LocalFolderPath); return; }
+        OpenPathInExplorer(Settings.DefaultDownloadDirectory);
+    }
+
+    public static void OpenPathInExplorer(string path)
+    {
+        try { Process.Start(new ProcessStartInfo("explorer.exe", $"\"{path}\"") { UseShellExecute = true }); } catch { }
+    }
+
+    public void OpenWebAdmin()
+    {
+        var site = SelectedSite ?? Sites.FirstOrDefault(s => s.IsLocal);
+        if (site is null) return;
+        try { Process.Start(new ProcessStartInfo(site.BaseUrl) { UseShellExecute = true }); } catch { }
+    }
+
+    public async Task SaveSettingsAsync()
+    {
+        await ConfigStore.SaveSettingsAsync(Settings);
+        SyncEngine.UpdateSettings(Settings);
+        TransferEngine.Configure(
+            Math.Max(Settings.MaxConcurrentUploads, Settings.MaxConcurrentDownloads),
+            Settings.UploadSpeedLimitKBps,
+            Settings.DownloadSpeedLimitKBps,
+            Settings.VerifyChecksumWhenSupported);
+        WindowsAutoStartManager.SetEnabled(Settings.LaunchAtLogin);
+        if (Settings.EnableExplorerContextMenu) ExplorerCommandRegistry.RegisterForCurrentUser();
+        else ExplorerCommandRegistry.UnregisterForCurrentUser();
+        RaiseStateChanged();
+    }
+
+    public async Task RefreshSnapshotsAsync()
+    {
+        FolderSyncTasks = await Database.FetchFolderSyncTasksAsync();
+        Conflicts = await Database.FetchConflictsAsync(includeResolved: false);
+        CloudSyncRoots = await Database.FetchCloudSyncRootsAsync();
+        VirtualDriveMounts = await Database.FetchVirtualDriveMountsAsync();
+        ShareHistory = await Database.FetchSharesAsync();
+        AuditLogs = await Database.FetchAuditLogsAsync(150);
+        CacheUsageBytes = SyncEngine.CacheManager.CalculateTotalCacheBytes();
+        DatabaseBackups = ProcessManager.ConfigManager.ListBackups();
+        RaiseStateChanged();
+    }
+
+    public async Task RefreshLocalIndexStatsAsync(Guid siteId)
+    {
+        var stats = await Database.GetLocalIndexStatsAsync(siteId);
+        LocalIndexDirectoryCount = stats.DirectoryCount;
+        LocalIndexItemCount = stats.ItemCount;
+    }
+
+    private void StartPeriodicSyncLoop()
+    {
+        _periodicSyncCts?.Cancel();
+        _periodicSyncCts = new CancellationTokenSource();
+        var ct = _periodicSyncCts.Token;
+        _ = Task.Run(async () =>
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(Math.Max(10, Settings.SyncIntervalSeconds)), ct);
+                if (SyncStatus is not (SyncEngineStatus.PausedByUser or SyncEngineStatus.PausedAuthExpired or SyncEngineStatus.PausedMassDeleteGuard))
+                    await TriggerManualSyncAllAsync(showEmptyHint: false);
+            }
+        }, ct);
+    }
+
+    public void PostInfo(string message)
+    {
+        BannerInfo = message;
+        BannerError = null;
+        BannerNotification?.Invoke(message, false);
+        RaiseStateChanged();
+    }
+
+    public void PostError(string message)
+    {
+        BannerError = message;
+        BannerNotification?.Invoke(message, true);
+        RaiseStateChanged();
+    }
+
+    private void RaiseStateChanged() => StateChanged?.Invoke();
+}

@@ -14,6 +14,18 @@ dist/
 
 # Bundled OpenList binary (downloaded & SHA256-verified by CI / build script; exceeds GitHub 100MB limit)
 Vendor/openlist/
+Vendor/openlist-win/
+
+# Windows .NET / Visual Studio / WinUI 3 outputs
+windows/**/bin/
+windows/**/obj/
+windows/**/publish/
+.vs/
+*.user
+*.suo
+*.exe
+*.msi
+*.msix
 
 # macOS system files
 .DS_Store

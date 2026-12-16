@@ -1,29 +1,37 @@
-# OpenList Drive for macOS
+# OpenList Drive (macOS & Windows 原生云存储客户端)
 
-**OpenList Drive** 是一款商业级完成度的 macOS 原生云存储与同步客户端，以 **OpenList** 为底层云存储聚合引擎，采用 Swift 6、SwiftUI + AppKit、Apple File Provider Framework (`NSFileProviderReplicatedExtension`)、SQLite3 WAL、Keychain、FSEvents 与 `SMAppService` 构建。
-
-> 核心目标：让用户在 macOS 访达（Finder）中像使用普通本地文件夹一样自然使用 OpenList 所挂载的所有云存储，而非网页封装、启停工具或 Rclone 挂载壳。
+**OpenList Drive** 是一款商业级完成度的跨平台原生云存储与同步客户端（支持 **macOS** 与 **Windows 10/11**），以 **OpenList** 为底层云存储聚合引擎，让用户在 Finder 和 Windows 资源管理器中像使用普通本地文件夹一样自然使用所有挂载云存储。
 
 ## 关键特性
 
-- **三种工作模式**：内置 OpenList v4.2.10 本地服务端（默认仅监听 `127.0.0.1`）、多站点远程客户端、以及本地 + 多远程混合模式（按站点严格隔离凭据、缓存与元数据）。
-- **macOS 访达原生集成 (`NSFileProviderReplicatedExtension`)**：独立 `.appex` 扩展，支持多域挂载、在线占位符按需下载、保留离线下载与释放空间、第三方应用直接编辑上传、Quick Look 与驱动能力动态映射。
-- **高可靠数据安全同步引擎**：FSEvents 独立目录双向同步、上传后二次确认、网络错误与对象不存在严格区分、冲突副本保留、大规模删除安全保护、认证失效自动暂停、跨网盘先复制确认后删源、安全缓存清理与 File Provider 重叠同步拦截。
-- **现代 macOS 原生体验**：适配 macOS 26/27 Liquid Glass 并向后兼容 macOS 14/15 材质，内置菜单栏控制中心、多站点原生文件浏览器、流式传输中心与完整 14 项系统风格设置中心。
+- **三种工作模式**：内置 OpenList v4.2.10 本地服务端（默认仅监听 `127.0.0.1`）、多站点远程客户端（NAS/VPS/Docker/WebDAV）、以及混合模式（按站点严格隔离凭据、缓存与元数据）。
+- **macOS 原生版 (`Sources/`)**：Swift 6 + SwiftUI + AppKit、Liquid Glass 材质、FSEvents 双向同步、SQLite WAL 本地目录索引、智能 `.nfo`/`-poster`/`-thumb` 媒体配对与图片画廊 `←`/`→` 翻页。
+- **Windows 原生版 (`windows/`)**：.NET 8 + WinUI 3 (Windows 11 Mica) + Win32 系统托盘，完整继承 macOS 全部能力并解锁 Windows 专属系统集成：
+  - **Windows Cloud Files API (`cldapi.dll`)**：资源管理器侧边栏云盘、在线占位符按需下载、始终保留离线、释放空间与编辑自动回传（免付费证书即可使用）。
+  - **独立虚拟磁盘盘符（`O:` / `P:` / `Q:` / `R:` / `X:`）**：动态调用官方已签名 **WinFsp**，支持 1MB 分块 Range 视频拖动读缓存与只读挂载。
+  - **Windows 安全文件分享中心**：严格区分本机/局域网/公网/网盘直链，独立 Token 隔离网关真实校验密码、有效期、次数与撤销，并生成二维码。
+  - **资源管理器右键菜单**：HKCU 级联菜单 + `<5ms` 命名管道 IPC（不阻塞 Explorer）。
+- **高可靠数据安全同步引擎**：上传确认、冲突副本保留、大规模异常删除拦截、未上传文件防误清理、跨网盘先校验复制再删源与三套机制严格互斥。
 
 ## 快速开始
 
-```bash
-# 1. 一键构建 Release .app、.appex 与 .dmg
-./scripts/build.sh
+### macOS 构建与测试
 
-# 2. 运行全部自动化测试（含对接真实 OpenList v4.2.10 的 SDK / SyncEngine / FileProvider 端到端测试）
-OPENLIST_REQUIRE_LIVE=1 swift test --disable-sandbox --enable-swift-testing --disable-xctest \
-  -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
+```bash
+./scripts/build.sh
 ```
+
+### Windows 一键构建、实测与打包（Windows 10/11 + .NET 8 SDK）
+
+```powershell
+.\scripts\build-windows.ps1
+```
+
+产出物位于 `dist\win-x64\`：`OpenListDrive-1.0.0-win-x64-Setup.exe`、`OpenListDrive-1.0.0-win-x64-Portable.zip` 与 `SHA256SUMS.txt`。
 
 ## 文档导航
 
+### macOS 文档
 - [架构说明](docs/ARCHITECTURE.md)
 - [OpenList API 实测契约与存储驱动能力矩阵](docs/API_AND_DRIVER_MATRIX.md)
 - [数据安全与一致性设计](docs/DATA_SAFETY.md)
@@ -32,3 +40,11 @@ OPENLIST_REQUIRE_LIVE=1 swift test --disable-sandbox --enable-swift-testing --di
 - [已知限制](docs/KNOWN_LIMITATIONS.md)
 - [签名、公证与发布指南](docs/SIGNING_AND_RELEASE.md)
 - [用户手册与维护指南](docs/USER_GUIDE.md)
+
+### Windows 文档
+- [跨平台代码复用与适配对照表](docs/windows/CODE_REUSE_MATRIX.md)
+- [macOS 与 Windows 功能对照表](docs/windows/FEATURE_PARITY_MATRIX.md)
+- [Windows 原生版架构说明](docs/windows/ARCHITECTURE_WINDOWS.md)
+- [签名、权限与系统限制专项说明](docs/windows/SIGNING_AND_PERMISSIONS.md)
+- [Windows 安装、使用与维护指南](docs/windows/USER_AND_MAINTENANCE_GUIDE.md)
+- [Windows 实际测试报告](docs/windows/TEST_REPORT_WINDOWS.md)

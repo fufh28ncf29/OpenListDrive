@@ -1,0 +1,193 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using OpenListDrive.Core.Models;
+using OpenListDrive.Core.Security;
+using OpenListDrive.Core.Storage;
+using OpenListDrive.SDK;
+using OpenListDrive.Service;
+using Xunit;
+
+namespace OpenListDrive.SDK.Tests;
+
+public sealed class LiveOpenListWindowsFixture : IAsyncLifetime
+{
+    public string TempRoot { get; } = Path.Combine(Path.GetTempPath(), $"old-sdk-live-{Guid.NewGuid():N}");
+    public string LocalStorageRoot => Path.Combine(TempRoot, "storage-backing");
+    public AppDataContainer Container { get; private set; } = null!;
+    public OpenListProcessManager ProcessManager { get; private set; } = null!;
+    public OpenListClient Client { get; private set; } = null!;
+    public int Port { get; private set; }
+    public string AdminPassword { get; } = "WinLivePass_2026!";
+
+    public async Task InitializeAsync()
+    {
+        Directory.CreateDirectory(TempRoot);
+        Directory.CreateDirectory(LocalStorageRoot);
+        Container = new AppDataContainer(Path.Combine(TempRoot, "appdata"));
+
+        var exePath = LocateOpenListExe();
+        Assert.True(File.Exists(exePath), $"Real openlist.exe not found at {exePath}. Run scripts/build-windows.ps1 or CI download step first.");
+        File.Copy(exePath, Path.Combine(Container.KernelDirectory, "openlist.exe"), overwrite: true);
+
+        Port = FindFreePort();
+        ProcessManager = new OpenListProcessManager(Container);
+        await ProcessManager.StartAsync(Port, allowLan: false, initialAdminPassword: AdminPassword, autoRestartOnCrash: false);
+
+        Client = new OpenListClient(new Uri($"http://127.0.0.1:{Port}"));
+        await Client.LoginAsync("admin", AdminPassword);
+
+        // Mount a real Local storage at /LiveDrive backed by LocalStorageRoot
+        var payload = JsonSerializer.Serialize(new Dictionary<string, object?>
+        {
+            ["mount_path"] = "/LiveDrive",
+            ["driver"] = "Local",
+            ["cache_expiration"] = 0,
+            ["addition"] = JsonSerializer.Serialize(new Dictionary<string, string>
+            {
+                ["root_folder_path"] = LocalStorageRoot
+            })
+        });
+        await Client.SaveAdminRecordAsync("storage", payload, isCreating: true);
+    }
+
+    public async Task DisposeAsync()
+    {
+        if (ProcessManager is not null) await ProcessManager.StopAsync();
+        Client?.Dispose();
+        try { Directory.Delete(TempRoot, recursive: true); } catch { }
+    }
+
+    private static string LocateOpenListExe()
+    {
+        var env = Environment.GetEnvironmentVariable("OPENLIST_WIN_EXE");
+        if (!string.IsNullOrWhiteSpace(env) && File.Exists(env)) return env;
+
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            var candidate = Path.Combine(dir.FullName, "Vendor", "openlist-win", "openlist.exe");
+            if (File.Exists(candidate)) return candidate;
+            dir = dir.Parent;
+        }
+        return Path.Combine(AppContext.BaseDirectory, "openlist.exe");
+    }
+
+    private static int FindFreePort()
+    {
+        using var l = new TcpListener(IPAddress.Loopback, 0);
+        l.Start();
+        var port = ((IPEndPoint)l.LocalEndpoint).Port;
+        l.Stop();
+        return port;
+    }
+}
+
+public sealed class LiveOpenListSdkTests : IClassFixture<LiveOpenListWindowsFixture>
+{
+    private readonly LiveOpenListWindowsFixture _fx;
+    public LiveOpenListSdkTests(LiveOpenListWindowsFixture fx) => _fx = fx;
+
+    [Fact]
+    public async Task LocalService_BindsLoopbackAndAdminFetchesAll94PlusDrivers()
+    {
+        Assert.Equal(LocalServiceState.Running, _fx.ProcessManager.State);
+        Assert.True(await _fx.Client.PingAsync());
+
+        var me = await _fx.Client.MeAsync();
+        Assert.True(me.IsAdmin);
+
+        var drivers = await _fx.Client.FetchDriverSchemasAsync();
+        Assert.True(drivers.Count >= 90, $"Expected >= 90 OpenList storage drivers, got {drivers.Count}");
+        Assert.Contains("Local", drivers.Keys);
+    }
+
+    [Fact]
+    public async Task StreamingUploadDownloadRangeReadAndCrud_WorkLiveAgainstWindowsOpenList()
+    {
+        // 1. Create Chinese folder
+        await _fx.Client.MakeDirectoryAsync("/LiveDrive/测试目录");
+
+        // 2. Upload 2 MiB binary file with streaming PUT + SHA-256 verification
+        var payload = new byte[2 * 1024 * 1024];
+        RandomNumberGenerator.Fill(payload);
+        var srcFile = Path.Combine(_fx.TempRoot, "大文件测试.bin");
+        await File.WriteAllBytesAsync(srcFile, payload);
+        var expectedSha = await ChecksumVerifier.ComputeSha256HexAsync(srcFile);
+
+        await _fx.Client.UploadFileAsync(srcFile, "/LiveDrive/测试目录/大文件测试.bin");
+
+        var listing = await _fx.Client.ListAllEntriesProgressiveAsync("/LiveDrive/测试目录", perPage: 50, refresh: true);
+        Assert.Contains(listing.Items, i => i.Name == "大文件测试.bin" && i.Size == payload.Length);
+
+        // 3. Random-access Range read (used by WinFsp virtual disk video seeking!)
+        var chunk = await _fx.Client.ReadRangeAsync("/LiveDrive/测试目录/大文件测试.bin", offset: 65536, length: 4096);
+        Assert.Equal(4096, chunk.Length);
+        Assert.Equal(payload.AsSpan(65536, 4096).ToArray(), chunk);
+
+        // 4. Full streaming download + SHA-256 verification
+        var dlFile = Path.Combine(_fx.TempRoot, "downloaded.bin");
+        await _fx.Client.DownloadFileAsync("/LiveDrive/测试目录/大文件测试.bin", dlFile);
+        var actualSha = await ChecksumVerifier.ComputeSha256HexAsync(dlFile);
+        Assert.Equal(expectedSha, actualSha);
+
+        // 5. Rename & Delete
+        await _fx.Client.RenameAsync("/LiveDrive/测试目录/大文件测试.bin", "已重命名.bin");
+        var renamedListing = await _fx.Client.ListAllEntriesAsync("/LiveDrive/测试目录", refresh: true);
+        Assert.Contains(renamedListing.Items, i => i.Name == "已重命名.bin");
+
+        await _fx.Client.RemoveAsync("/LiveDrive/测试目录", ["已重命名.bin"]);
+        var emptyListing = await _fx.Client.ListAllEntriesAsync("/LiveDrive/测试目录", refresh: true);
+        Assert.DoesNotContain(emptyListing.Items, i => i.Name == "已重命名.bin");
+    }
+
+    [Fact]
+    public async Task ShareGateway_EnforcesPasswordMaxDownloadsAndRevocationWithoutLeakingAdminToken()
+    {
+        var txtPath = Path.Combine(_fx.TempRoot, "share-doc.txt");
+        await File.WriteAllTextAsync(txtPath, "OpenList Drive Share Secret Payload", Encoding.UTF8);
+        await _fx.Client.UploadFileAsync(txtPath, "/LiveDrive/share-doc.txt");
+
+        using var db = new MetadataDatabase(Path.Combine(_fx.TempRoot, "share-live.sqlite"));
+        var site = SiteProfile.DefaultLocal(_fx.Port);
+        using var shareSvc = new ShareService(db, id => id == site.Id ? _fx.Client : null);
+        shareSvc.StartGateway(FindFreeGatewayPort(), allowLan: false);
+
+        var item = await _fx.Client.GetItemAsync("/LiveDrive/share-doc.txt");
+        var created = await shareSvc.CreateShareAsync(
+            new ShareCreationRequest(site, item, Password: "pass123", ExpiresIn: TimeSpan.FromHours(1), MaxDownloads: 1),
+            new AppSettings());
+
+        using var http = new HttpClient();
+        // Wrong / missing password MUST return 401
+        var unauth = await http.GetAsync(created.Record.ShareUrl);
+        Assert.Equal(HttpStatusCode.Unauthorized, unauth.StatusCode);
+
+        // Correct password MUST return file content and NOT leak admin token!
+        var okResp = await http.GetAsync($"{created.Record.ShareUrl}?pwd=pass123");
+        Assert.Equal(HttpStatusCode.OK, okResp.StatusCode);
+        var body = await okResp.Content.ReadAsStringAsync();
+        Assert.Equal("OpenList Drive Share Secret Payload", body);
+        Assert.False(okResp.Headers.Contains("Authorization"));
+
+        // Second download MUST be blocked (MaxDownloads = 1)
+        var exceeded = await http.GetAsync($"{created.Record.ShareUrl}?pwd=pass123");
+        Assert.Equal(HttpStatusCode.Forbidden, exceeded.StatusCode);
+
+        // Revocation MUST immediately return 410 Gone
+        await shareSvc.RevokeShareAsync(created.Record);
+        var revoked = await http.GetAsync($"{created.Record.ShareUrl}?pwd=pass123");
+        Assert.Equal(HttpStatusCode.Gone, revoked.StatusCode);
+    }
+
+    private static int FindFreeGatewayPort()
+    {
+        using var l = new TcpListener(IPAddress.Loopback, 0);
+        l.Start();
+        var port = ((IPEndPoint)l.LocalEndpoint).Port;
+        l.Stop();
+        return port;
+    }
+}

@@ -1,0 +1,104 @@
+<#
+.SYNOPSIS
+    One-click build, live openlist.exe verification, and installer packaging script for OpenList Drive (Windows).
+.EXAMPLE
+    .\scripts\build-windows.ps1
+    .\scripts\build-windows.ps1 -Arch arm64 -SkipTests
+#>
+param(
+    [ValidateSet("x64", "arm64")]
+    [string]$Arch = "x64",
+    [string]$Configuration = "Release",
+    [string]$Version = "1.0.0",
+    [switch]$SkipTests,
+    [switch]$SkipInstaller
+)
+
+$ErrorActionPreference = "Stop"
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$ManifestPath = Join-Path $RepoRoot "shared\openlist-core-manifest.json"
+$Manifest = Get-Content $ManifestPath -Raw | ConvertFrom-Json
+
+$PlatformKey = if ($Arch -eq "arm64") { "windows-arm64" } else { "windows-amd64" }
+$Rid = if ($Arch -eq "arm64") { "win-arm64" } else { "win-x64" }
+$MsBuildPlatform = if ($Arch -eq "arm64") { "ARM64" } else { "x64" }
+
+$ArtifactInfo = $Manifest.artifacts.$PlatformKey
+$VendorDir = Join-Path $RepoRoot "Vendor\openlist-win"
+$OpenListExe = Join-Path $VendorDir "openlist.exe"
+
+Write-Host "=== [1/5] Preparing OpenList Core $($Manifest.version) ($PlatformKey) ===" -ForegroundColor Cyan
+New-Item -ItemType Directory -Force -Path $VendorDir | Out-Null
+if (-not (Test-Path $OpenListExe)) {
+    $ZipPath = Join-Path $VendorDir $ArtifactInfo.asset
+    Write-Host "Downloading $($ArtifactInfo.url) ..."
+    Invoke-WebRequest -Uri $ArtifactInfo.url -OutFile $ZipPath -UseBasicParsing
+    $ActualHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($ActualHash -ne $ArtifactInfo.sha256.ToLowerInvariant()) {
+        Remove-Item -Force $ZipPath
+        throw "SHA-256 mismatch for $($ArtifactInfo.asset)! Expected $($ArtifactInfo.sha256), got $ActualHash"
+    }
+    Write-Host "SHA-256 verified: $ActualHash" -ForegroundColor Green
+    Expand-Archive -Path $ZipPath -DestinationPath $VendorDir -Force
+    Remove-Item -Force $ZipPath
+}
+
+$SlnPath = Join-Path $RepoRoot "windows\OpenListDrive.Windows.sln"
+Write-Host "=== [2/5] Building Windows Solution ($Configuration | $MsBuildPlatform) ===" -ForegroundColor Cyan
+dotnet restore $SlnPath -p:Platform=$MsBuildPlatform
+dotnet build $SlnPath -c $Configuration -p:Platform=$MsBuildPlatform --no-restore
+
+if (-not $SkipTests -and $Arch -eq "x64") {
+    Write-Host "=== [3/5] Running Live xUnit Tests against Real Windows openlist.exe ===" -ForegroundColor Cyan
+    $env:OPENLIST_WIN_EXE = $OpenListExe
+    dotnet test (Join-Path $RepoRoot "windows\tests\OpenListDrive.Core.Tests\OpenListDrive.Core.Tests.csproj") -c $Configuration --verbosity normal
+    dotnet test (Join-Path $RepoRoot "windows\tests\OpenListDrive.SDK.Tests\OpenListDrive.SDK.Tests.csproj") -c $Configuration --verbosity normal
+    dotnet test (Join-Path $RepoRoot "windows\tests\OpenListDrive.SyncEngine.Tests\OpenListDrive.SyncEngine.Tests.csproj") -c $Configuration --verbosity normal
+}
+
+Write-Host "=== [4/5] Publishing Self-Contained WinUI 3 App ($Rid) ===" -ForegroundColor Cyan
+$DistDir = Join-Path $RepoRoot "dist\$Rid"
+$AppOutDir = Join-Path $DistDir "app"
+if (Test-Path $DistDir) { Remove-Item -Recurse -Force $DistDir }
+New-Item -ItemType Directory -Force -Path $AppOutDir | Out-Null
+
+dotnet publish (Join-Path $RepoRoot "windows\src\OpenListDrive.App\OpenListDrive.App.csproj") `
+    -c $Configuration `
+    -r $Rid `
+    -p:Platform=$MsBuildPlatform `
+    --self-contained true `
+    -p:WindowsPackageType=None `
+    -p:WindowsAppSDKSelfContained=true `
+    -o $AppOutDir
+
+Copy-Item $OpenListExe (Join-Path $AppOutDir "openlist.exe") -Force
+Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $AppOutDir "LICENSE") -Force
+Copy-Item (Join-Path $RepoRoot "THIRD_PARTY_NOTICES.md") (Join-Path $AppOutDir "THIRD_PARTY_NOTICES.md") -Force
+
+Write-Host "=== [5/5] Packaging Portable ZIP & Setup.exe Installer ===" -ForegroundColor Cyan
+$PortableZip = Join-Path $DistDir "OpenListDrive-$Version-$Rid-Portable.zip"
+Compress-Archive -Path "$AppOutDir\*" -DestinationPath $PortableZip -Force
+Write-Host "Portable archive created: $PortableZip" -ForegroundColor Green
+
+if (-not $SkipInstaller -and $Arch -eq "x64") {
+    $Iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
+    if (-not $Iscc) {
+        $Candidate = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+        if (Test-Path $Candidate) { $Iscc = $Candidate }
+    }
+    if ($Iscc) {
+        $IssPath = Join-Path $RepoRoot "windows\installer\OpenListDrive.iss"
+        & $Iscc "/DAppVersion=$Version" "/DAppArch=$Arch" "/DPublishDir=$AppOutDir" "/DOutputDir=$DistDir" $IssPath
+        Write-Host "Setup.exe created in $DistDir" -ForegroundColor Green
+    } else {
+        Write-Warning "Inno Setup (ISCC.exe) not found; skipped Setup.exe creation (Portable ZIP is ready)."
+    }
+}
+
+$SumsFile = Join-Path $DistDir "SHA256SUMS.txt"
+Get-ChildItem $DistDir -File | Where-Object { $_.Extension -in ".exe", ".zip" } | ForEach-Object {
+    $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$h  $($_.Name)"
+} | Set-Content $SumsFile -Encoding UTF8
+
+Write-Host "Build completed successfully! Artifacts in: $DistDir" -ForegroundColor Green

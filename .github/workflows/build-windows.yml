@@ -1,0 +1,126 @@
+name: Build & Test Windows (x64 & ARM64)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'windows/**'
+      - 'shared/**'
+      - 'scripts/build-windows.ps1'
+      - '.github/workflows/build-windows.yml'
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-test-package-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Download & SHA-256 verify OpenList v4.2.10 (windows-amd64)
+        shell: pwsh
+        run: |
+          $manifest = Get-Content shared/openlist-core-manifest.json -Raw | ConvertFrom-Json
+          $art = $manifest.artifacts.'windows-amd64'
+          New-Item -ItemType Directory -Force -Path Vendor/openlist-win | Out-Null
+          $zip = "Vendor/openlist-win/$($art.asset)"
+          Invoke-WebRequest -Uri $art.url -OutFile $zip -UseBasicParsing
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $art.sha256.ToLowerInvariant()) {
+            throw "SHA256 mismatch! Expected $($art.sha256), got $actual"
+          }
+          Write-Host "Verified openlist-windows-amd64.zip SHA-256: $actual"
+          Expand-Archive -Path $zip -DestinationPath Vendor/openlist-win -Force
+          Remove-Item -Force $zip
+          & Vendor/openlist-win/openlist.exe version
+
+      - name: Build Windows Solution (Release | x64)
+        shell: pwsh
+        run: |
+          dotnet restore windows/OpenListDrive.Windows.sln -p:Platform=x64
+          dotnet build windows/OpenListDrive.Windows.sln -c Release -p:Platform=x64 --no-restore
+
+      - name: Run Core & Windows Feature Unit Tests
+        shell: pwsh
+        run: |
+          dotnet test windows/tests/OpenListDrive.Core.Tests/OpenListDrive.Core.Tests.csproj -c Release --verbosity normal
+
+      - name: Run Live SDK & Share Gateway Tests (Real openlist.exe)
+        shell: pwsh
+        env:
+          OPENLIST_WIN_EXE: ${{ github.workspace }}\Vendor\openlist-win\openlist.exe
+        run: |
+          dotnet test windows/tests/OpenListDrive.SDK.Tests/OpenListDrive.SDK.Tests.csproj -c Release --verbosity normal
+
+      - name: Run Live SyncEngine & TransferEngine Tests (Real openlist.exe)
+        shell: pwsh
+        env:
+          OPENLIST_WIN_EXE: ${{ github.workspace }}\Vendor\openlist-win\openlist.exe
+        run: |
+          dotnet test windows/tests/OpenListDrive.SyncEngine.Tests/OpenListDrive.SyncEngine.Tests.csproj -c Release --verbosity normal
+
+      - name: Publish Self-Contained App & Build Setup.exe + Portable ZIP
+        shell: pwsh
+        run: |
+          .\scripts\build-windows.ps1 -Arch x64 -Configuration Release -Version 1.0.0 -SkipTests
+
+      - name: Verify Produced Artifacts
+        shell: pwsh
+        run: |
+          Get-ChildItem dist/win-x64 -File
+          Get-Content dist/win-x64/SHA256SUMS.txt
+
+      - name: Upload Windows x64 Installer & Portable Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenListDrive-1.0.0-win-x64
+          path: |
+            dist/win-x64/OpenListDrive-*-win-x64-Setup.exe
+            dist/win-x64/OpenListDrive-*-win-x64-Portable.zip
+            dist/win-x64/SHA256SUMS.txt
+
+  build-verify-arm64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Download & SHA-256 verify OpenList v4.2.10 (windows-arm64)
+        shell: pwsh
+        run: |
+          $manifest = Get-Content shared/openlist-core-manifest.json -Raw | ConvertFrom-Json
+          $art = $manifest.artifacts.'windows-arm64'
+          New-Item -ItemType Directory -Force -Path Vendor/openlist-win | Out-Null
+          $zip = "Vendor/openlist-win/$($art.asset)"
+          Invoke-WebRequest -Uri $art.url -OutFile $zip -UseBasicParsing
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $art.sha256.ToLowerInvariant()) {
+            throw "SHA256 mismatch! Expected $($art.sha256), got $actual"
+          }
+          Expand-Archive -Path $zip -DestinationPath Vendor/openlist-win -Force
+          Remove-Item -Force $zip
+
+      - name: Cross-Compile & Package Windows ARM64 Portable
+        shell: pwsh
+        run: |
+          .\scripts\build-windows.ps1 -Arch arm64 -Configuration Release -Version 1.0.0 -SkipTests -SkipInstaller
+
+      - name: Upload Windows ARM64 Portable Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenListDrive-1.0.0-win-arm64
+          path: |
+            dist/win-arm64/OpenListDrive-*-win-arm64-Portable.zip
+            dist/win-arm64/SHA256SUMS.txt
