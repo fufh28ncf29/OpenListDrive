@@ -57,6 +57,9 @@ public sealed class OpenListProcessManager : IDisposable
         var bundled = Path.Combine(AppContext.BaseDirectory, "Binaries", "openlist.exe");
         if (File.Exists(bundled)) return bundled;
 
+        var rootBundled = Path.Combine(AppContext.BaseDirectory, "openlist.exe");
+        if (File.Exists(rootBundled)) return rootBundled;
+
         var devVendor = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "Vendor", "openlist-win", "openlist.exe"));
         return devVendor;
     }
@@ -109,9 +112,9 @@ public sealed class OpenListProcessManager : IDisposable
             _autoRestartOnCrash = autoRestartOnCrash;
             SetState(LocalServiceState.Starting);
 
-            EnsureConfigAddress(port, allowLan);
+            EnsureConfigAddress(bin, port, allowLan, initialAdminPassword);
 
-            var proc = SpawnOpenListServer(bin);
+            var proc = SpawnOpenListServer(bin, initialAdminPassword);
             _process = proc;
 
             var ready = await WaitForHealthAsync(port, TimeSpan.FromSeconds(20), ct);
@@ -120,11 +123,6 @@ public sealed class OpenListProcessManager : IDisposable
                 await KillProcessInternalAsync();
                 SetState(LocalServiceState.Failed);
                 throw new TimeoutException($"本地 OpenList 服务在端口 {port} 启动超时");
-            }
-
-            if (!string.IsNullOrWhiteSpace(initialAdminPassword))
-            {
-                await SetAdminPasswordInternalAsync(bin, initialAdminPassword, ct);
             }
 
             _crashRestartCount = 0;
@@ -174,7 +172,7 @@ public sealed class OpenListProcessManager : IDisposable
         _gate.Dispose();
     }
 
-    private Process SpawnOpenListServer(string bin)
+    private Process SpawnOpenListServer(string bin, string? initialAdminPassword = null)
     {
         var psi = new ProcessStartInfo(bin)
         {
@@ -185,6 +183,10 @@ public sealed class OpenListProcessManager : IDisposable
             UseShellExecute = false,
             CreateNoWindow = true
         };
+        if (!string.IsNullOrWhiteSpace(initialAdminPassword))
+        {
+            psi.Environment["OPENLIST_ADMIN_PASSWORD"] = initialAdminPassword;
+        }
         var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
         proc.OutputDataReceived += (_, e) => { if (e.Data is not null) LogLineReceived?.Invoke(e.Data); };
         proc.ErrorDataReceived += (_, e) => { if (e.Data is not null) LogLineReceived?.Invoke(e.Data); };
@@ -232,9 +234,45 @@ public sealed class OpenListProcessManager : IDisposable
         await p.WaitForExitAsync(ct);
     }
 
-    private void EnsureConfigAddress(int port, bool allowLan)
+    private void EnsureConfigAddress(string bin, int port, bool allowLan, string? initialAdminPassword)
     {
+        Directory.CreateDirectory(_dataDir);
         var cfgPath = Path.Combine(_dataDir, "config.json");
+
+        // Let openlist.exe bootstrap a complete config.json + data.db BEFORE patching bind address/port,
+        // and apply initialAdminPassword while no server process holds an exclusive SQLite lock on Windows!
+        if (!File.Exists(cfgPath))
+        {
+            var initArgs = !string.IsNullOrWhiteSpace(initialAdminPassword)
+                ? $"admin set \"{initialAdminPassword.Replace("\"", "\\\"")}\" --data \"{_dataDir}\""
+                : $"admin --data \"{_dataDir}\"";
+            var initPsi = new ProcessStartInfo(bin, initArgs)
+            {
+                WorkingDirectory = Path.GetDirectoryName(bin)!,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            if (!string.IsNullOrWhiteSpace(initialAdminPassword))
+                initPsi.Environment["OPENLIST_ADMIN_PASSWORD"] = initialAdminPassword;
+            using var p = Process.Start(initPsi);
+            p?.WaitForExit(15000);
+        }
+        else if (!string.IsNullOrWhiteSpace(initialAdminPassword))
+        {
+            var setPsi = new ProcessStartInfo(bin, $"admin set \"{initialAdminPassword.Replace("\"", "\\\"")}\" --data \"{_dataDir}\"")
+            {
+                WorkingDirectory = Path.GetDirectoryName(bin)!,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using var p = Process.Start(setPsi);
+            p?.WaitForExit(15000);
+        }
+
         var bindAddr = allowLan ? "0.0.0.0" : "127.0.0.1";
         JsonObject root;
         if (File.Exists(cfgPath))
@@ -252,6 +290,7 @@ public sealed class OpenListProcessManager : IDisposable
         var scheme = root["scheme"]?.AsObject() ?? new JsonObject();
         scheme["address"] = bindAddr;
         scheme["http_port"] = port;
+        if (scheme["https_port"] is null) scheme["https_port"] = -1;
         root["scheme"] = scheme;
         File.WriteAllText(cfgPath, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
     }
