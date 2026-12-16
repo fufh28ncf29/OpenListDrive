@@ -28,9 +28,9 @@ jobs:
         shell: pwsh
         run: |
           $manifest = Get-Content shared/openlist-core-manifest.json -Raw | ConvertFrom-Json
-          $art = $manifest.artifacts.'windows-amd64'
+          $art = $manifest.assets.'windows-amd64'
           New-Item -ItemType Directory -Force -Path Vendor/openlist-win | Out-Null
-          $zip = "Vendor/openlist-win/$($art.asset)"
+          $zip = "Vendor/openlist-win/$($art.fileName)"
           Invoke-WebRequest -Uri $art.url -OutFile $zip -UseBasicParsing
           $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actual -ne $art.sha256.ToLowerInvariant()) {
@@ -101,9 +101,9 @@ jobs:
         shell: pwsh
         run: |
           $manifest = Get-Content shared/openlist-core-manifest.json -Raw | ConvertFrom-Json
-          $art = $manifest.artifacts.'windows-arm64'
+          $art = $manifest.assets.'windows-arm64'
           New-Item -ItemType Directory -Force -Path Vendor/openlist-win | Out-Null
-          $zip = "Vendor/openlist-win/$($art.asset)"
+          $zip = "Vendor/openlist-win/$($art.fileName)"
           Invoke-WebRequest -Uri $art.url -OutFile $zip -UseBasicParsing
           $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actual -ne $art.sha256.ToLowerInvariant()) {

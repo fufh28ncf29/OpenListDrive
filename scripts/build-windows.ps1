@@ -23,20 +23,20 @@ $PlatformKey = if ($Arch -eq "arm64") { "windows-arm64" } else { "windows-amd64"
 $Rid = if ($Arch -eq "arm64") { "win-arm64" } else { "win-x64" }
 $MsBuildPlatform = if ($Arch -eq "arm64") { "ARM64" } else { "x64" }
 
-$ArtifactInfo = $Manifest.artifacts.$PlatformKey
+$ArtifactInfo = $Manifest.assets.$PlatformKey
 $VendorDir = Join-Path $RepoRoot "Vendor\openlist-win"
 $OpenListExe = Join-Path $VendorDir "openlist.exe"
 
 Write-Host "=== [1/5] Preparing OpenList Core $($Manifest.version) ($PlatformKey) ===" -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $VendorDir | Out-Null
 if (-not (Test-Path $OpenListExe)) {
-    $ZipPath = Join-Path $VendorDir $ArtifactInfo.asset
+    $ZipPath = Join-Path $VendorDir $ArtifactInfo.fileName
     Write-Host "Downloading $($ArtifactInfo.url) ..."
     Invoke-WebRequest -Uri $ArtifactInfo.url -OutFile $ZipPath -UseBasicParsing
     $ActualHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($ActualHash -ne $ArtifactInfo.sha256.ToLowerInvariant()) {
         Remove-Item -Force $ZipPath
-        throw "SHA-256 mismatch for $($ArtifactInfo.asset)! Expected $($ArtifactInfo.sha256), got $ActualHash"
+        throw "SHA-256 mismatch for $($ArtifactInfo.fileName)! Expected $($ArtifactInfo.sha256), got $ActualHash"
     }
     Write-Host "SHA-256 verified: $ActualHash" -ForegroundColor Green
     Expand-Archive -Path $ZipPath -DestinationPath $VendorDir -Force
