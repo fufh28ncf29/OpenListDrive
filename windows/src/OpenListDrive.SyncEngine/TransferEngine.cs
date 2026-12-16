@@ -454,7 +454,21 @@ public sealed class TransferEngine
                             throw new InvalidOperationException("无法直接上传到 OpenList 根路径 /，请拖入具体的网盘子文件夹（例如 liantong、crypt_liantong2 等）中");
                         try { await client.MkdirAsync(parent, ct); } catch { }
                         DiagnosticLogger.Shared.Info("Transfer", $"Starting upload [{task.Origin}] '{task.SourcePath}' -> '{task.DestinationPath}' ({task.TotalBytes} bytes)");
-                        confirmedUploadedItem = await client.UploadFileStreamAsync(task.SourcePath, task.DestinationPath, verifyChecksum: _verifyChecksums, throttle: _uploadThrottle, progress: OnProgress, ct: ct);
+                        confirmedUploadedItem = await client.UploadFileStreamAsync(
+                            task.SourcePath,
+                            task.DestinationPath,
+                            verifyChecksum: _verifyChecksums,
+                            throttle: _uploadThrottle,
+                            progress: OnProgress,
+                            ct: ct,
+                            onStreamSentToServer: () =>
+                            {
+                                task.State = TransferState.Verifying;
+                                task.BytesPerSecond = 0;
+                                task.UpdatedAt = DateTimeOffset.UtcNow;
+                                DiagnosticLogger.Shared.Info("Transfer", $"Stream delivered to OpenList; awaiting remote cloud commit for '{task.DestinationPath}'");
+                                NotifyUpdated();
+                            });
                     }
                     else if (_webdavClients.TryGetValue(dstSite, out var dav))
                     {

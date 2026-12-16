@@ -97,14 +97,21 @@ public sealed partial class MainWindow : Window
             var totalBytes = activeTasks.Sum(t => Math.Max(0, t.TotalBytes));
             var doneBytes = activeTasks.Sum(t => Math.Max(0, Math.Min(t.CompletedBytes, t.TotalBytes)));
             var overallPct = totalBytes > 0 ? Math.Clamp((double)doneBytes / totalBytes * 100.0, 0, 100) : 0;
-            var primary = activeTasks.FirstOrDefault(t => t.State == TransferState.Running) ?? activeTasks[0];
+            var anyVerifying = activeTasks.Any(t => t.State == TransferState.Verifying);
+            var primary = activeTasks.FirstOrDefault(t => t.State == TransferState.Running)
+                ?? activeTasks.FirstOrDefault(t => t.State == TransferState.Verifying)
+                ?? activeTasks[0];
 
-            ActiveTasksTitleText.Text = $"正在执行 {activeTasks.Count} 项任务";
-            ActiveTasksPercentText.Text = $"{overallPct:0}%";
+            ActiveTasksTitleText.Text = anyVerifying && activeTasks.All(t => t.State == TransferState.Verifying)
+                ? $"正在写入远程云盘 ({activeTasks.Count})"
+                : $"正在执行 {activeTasks.Count} 项任务";
+            ActiveTasksPercentText.Text = anyVerifying && overallPct >= 99.5 ? "云端写入中" : $"{overallPct:0}%";
             ActiveTasksDetailText.Text = $"[{primary.OriginDisplayName}] {primary.FileName}";
-            ActiveTasksProgressBar.IsIndeterminate = totalBytes == 0;
+            ActiveTasksProgressBar.IsIndeterminate = totalBytes == 0 || (anyVerifying && overallPct >= 99.5);
             ActiveTasksProgressBar.Value = overallPct;
-            ActiveTasksSpeedText.Text = $"↑ {up}  •  ↓ {dn}";
+            ActiveTasksSpeedText.Text = anyVerifying && _coordinator.UploadSpeedBps <= 1 && _coordinator.DownloadSpeedBps <= 1
+                ? "已送达 OpenList，正上传至远程云盘…"
+                : $"↑ {up}  •  ↓ {dn}";
             ActiveTasksFooterCard.Visibility = Visibility.Visible;
         }
         else

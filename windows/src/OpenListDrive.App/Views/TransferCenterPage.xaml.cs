@@ -16,6 +16,7 @@ public sealed record TransferRowVm(
     string Title,
     string StatusBadge,
     double Percent,
+    bool IsCloudCommitting,
     string RouteInfo,
     string SpeedAndEta);
 
@@ -116,17 +117,21 @@ public sealed partial class TransferCenterPage : Page
                 _ => "传输"
             };
             var pct = Math.Clamp(t.Progress * 100.0, 0, 100);
+            var isCloudCommitting = t.State == TransferState.Verifying;
             var stateText = t.State switch
             {
                 TransferState.Queued => "排队中",
                 TransferState.Running => $"传输中 · {pct:0}%",
-                TransferState.Verifying => "校验并确认云端…",
+                TransferState.Verifying => "已送达 OpenList，正在上传至目标云盘…",
                 TransferState.Paused => "已暂停",
                 TransferState.Completed => "已完成 ✓",
                 TransferState.Failed => $"失败：{t.ErrorMessage}",
                 TransferState.Cancelled => "已取消",
                 _ => t.State.ToString()
             };
+            var speedAndEta = isCloudCommitting
+                ? $"{UiHelpers.FormatBytes(t.TotalBytes)}  •  OpenList 正在加密/写入目标云盘（大文件可能需数分钟，请勿关闭）"
+                : $"{UiHelpers.FormatBytes(t.CompletedBytes)} / {UiHelpers.FormatBytes(t.TotalBytes)}  •  {UiHelpers.FormatSpeed(t.BytesPerSecond)}  •  剩余 {UiHelpers.FormatEta(t.EstimatedSecondsRemaining)}";
             var originBadge = !string.IsNullOrWhiteSpace(t.OriginDetail) ? t.OriginDetail! : t.OriginDisplayName;
             return new TransferRowVm(
                 t,
@@ -135,8 +140,9 @@ public sealed partial class TransferCenterPage : Page
                 $"[{kindText}] {t.FileName}",
                 stateText,
                 pct,
+                isCloudCommitting,
                 $"{t.SourcePath}  →  {t.DestinationPath}",
-                $"{UiHelpers.FormatBytes(t.CompletedBytes)} / {UiHelpers.FormatBytes(t.TotalBytes)}  •  {UiHelpers.FormatSpeed(t.BytesPerSecond)}  •  剩余 {UiHelpers.FormatEta(t.EstimatedSecondsRemaining)}");
+                speedAndEta);
         }).ToList();
 
         TransfersListView.ItemsSource = rows;

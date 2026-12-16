@@ -319,14 +319,15 @@ public sealed class OpenListClient : IDisposable
         bool verifyChecksum = true,
         BandwidthThrottle? throttle = null,
         TransferProgressCallback? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Action? onStreamSentToServer = null)
     {
         var normPath = OpenListPath.Normalize(remotePath);
         var fileInfo = new FileInfo(localFilePath);
         var fileSize = fileInfo.Length;
 
         using var uploadStream = new FileStream(localFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 256 * 1024, useAsync: true);
-        using var content = new ThrottledStreamContent(uploadStream, fileSize, throttle, progress);
+        using var content = new ThrottledStreamContent(uploadStream, fileSize, throttle, progress, onStreamSentToServer);
         content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
         content.Headers.ContentLength = fileSize;
 
@@ -782,13 +783,15 @@ public sealed class OpenListClient : IDisposable
         private readonly long _totalBytes;
         private readonly BandwidthThrottle? _throttle;
         private readonly TransferProgressCallback? _progress;
+        private readonly Action? _onStreamSent;
 
-        public ThrottledStreamContent(Stream source, long totalBytes, BandwidthThrottle? throttle, TransferProgressCallback? progress)
+        public ThrottledStreamContent(Stream source, long totalBytes, BandwidthThrottle? throttle, TransferProgressCallback? progress, Action? onStreamSent = null)
         {
             _source = source;
             _totalBytes = totalBytes;
             _throttle = throttle;
             _progress = progress;
+            _onStreamSent = onStreamSent;
         }
 
         protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
@@ -816,6 +819,7 @@ public sealed class OpenListClient : IDisposable
                 }
             }
             _progress?.Invoke(sent, _totalBytes, 0);
+            _onStreamSent?.Invoke();
         }
 
         protected override bool TryComputeLength(out long length)
