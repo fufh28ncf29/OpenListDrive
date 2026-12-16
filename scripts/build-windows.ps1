@@ -68,6 +68,7 @@ dotnet publish (Join-Path $RepoRoot "windows\src\OpenListDrive.App\OpenListDrive
     -p:Platform=$MsBuildPlatform `
     --self-contained true `
     -p:WindowsPackageType=None `
+    -p:EnableMsixTooling=true `
     -p:WindowsAppSDKSelfContained=true `
     -o $AppOutDir
 
