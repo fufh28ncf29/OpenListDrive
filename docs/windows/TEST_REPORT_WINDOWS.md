@@ -4,18 +4,27 @@
 
 ---
 
-## 一、CI 真实 Windows 环境构建与运行验证（`windows-latest`）
+## 一、CI 真实 Windows 环境构建与运行验证（`windows-latest` / Windows Server 2025 10.0.26100）
 
 - **CI Workflow**：`.github/workflows/build-windows.yml`
-- **状态**：待最新一次 `windows-latest` CI 运行完成后自动回填精确 Run ID、测试通过条数与产出物 SHA-256。
+- **验证 Run ID**：[`49849851310`](https://github.com/fufh28ncf29/OpenListDrive/actions/runs/49849851310)（提交 `9295d66`，状态：**全部通过 / 0 Warnings / 0 Errors**）
+- **实测结果总览**：**16 / 16 项自动化测试全部通过**（其中 7 项直接对接真实 Windows `openlist.exe` v4.2.10 内核运行），同步验证 macOS CI（Run [`49848540751`](https://github.com/fufh28ncf29/OpenListDrive/actions/runs/49848540751)）无回归通过。
 
-### 覆盖的自动化真实测试矩阵
+### 产出物与 SHA-256 校验（已上传至 GitHub Actions Artifacts）
 
-| 测试套件 | 测试内容 | 是否使用真实 `openlist.exe` |
-| --- | --- | :---: |
-| `OpenListDrive.Core.Tests` | 路径规范化、NTFS 保留字与大小写碰撞守卫、CFAPI/WinFsp/SyncTask 三方互斥拦截、`.nfo`/`-poster`/`-thumb` 智能媒体配对与独立照片保护、21 驱动能力矩阵、跨平台忽略规则、SQLite WAL 本地目录索引、Windows Credential Manager + DPAPI 加密无明文落盘验证、ShareService Localhost 显式警告与合法 PNG 二维码、`<5ms` Named Pipe Shell IPC | 单元测试（运行于真实 Windows OS） |
-| `OpenListDrive.SDK.Tests` | 启动内置 Windows `openlist.exe` v4.2.10（`127.0.0.1` 绑定）、管理员登录、动态读取 94+ 存储驱动、Local 驱动真实挂载、中文目录创建、2 MiB 随机二进制文件流式上传 + SHA-256 校验、Range 随机偏移读取（验证虚拟磁盘视频拖动底层能力）、流式下载校验、重命名与删除、**Share Gateway 真实密码 (401/200) / 最大下载次数 (403) / 实时撤销 (410) 与绝不泄露管理员 Token 校验** | ✅ 真实 Windows `openlist.exe` |
-| `OpenListDrive.SyncEngine.Tests` | 双向同步自动创建远端根目录、中文文件名上传与下载、双端并发修改**保留冲突副本（不覆盖）**、大规模异常删除安全拦截（保护远端 6/6 文件完好）、缓存清理未上传保护、TransferEngine 跨盘迁移先校验目标成功再删源文件 | ✅ 真实 Windows `openlist.exe` |
+| 产出物文件名 | 架构 | 大小 | SHA-256 |
+| --- | :---: | :---: | --- |
+| `OpenListDrive-1.0.0-win-x64-Setup.exe` | x64（Inno Setup 安装版，自包含 .NET 8 + WinUI 3 + `openlist.exe`） | 86,788,506 B (~82.8 MB) | `a98c8e405ccdc072cd069133f0d5b260f1a4722ec1bf374f1601362b93bc05cd` |
+| `OpenListDrive-1.0.0-win-x64-Portable.zip` | x64（免安装便携版） | 128,430,616 B (~122.5 MB) | `4755dfc4ddf3b5f6b74eedbdd8612d18a0d3aed27ae00119376af2edeb51cc38` |
+| `OpenListDrive-1.0.0-win-arm64-Portable.zip` | ARM64（免安装便携版） | 121,757,446 B (~116.1 MB) | 随 `OpenListDrive-1.0.0-win-arm64` Artifact 附带 `SHA256SUMS.txt` |
+
+### 已通过的 16 项真实 Windows 自动化测试用例
+
+| 测试套件 | 结果 | 测试用例与验证要点 | 是否使用真实 `openlist.exe` |
+| --- | :---: | --- | :---: |
+| `OpenListDrive.Core.Tests` | **9 / 9 Passed** | 路径规范化、NTFS 保留字与大小写碰撞守卫、CFAPI/WinFsp/SyncTask 三方互斥拦截、`.nfo`/`-poster`/`-thumb` 智能媒体配对与独立照片保护、21 驱动能力矩阵、跨平台忽略规则、SQLite WAL 本地目录索引、Windows Credential Manager + DPAPI 加密无明文落盘验证、ShareService Localhost 显式警告与合法 PNG 二维码、Named Pipe Shell IPC（206 ms 含建管） | 真实 Windows OS 单元测试 |
+| `OpenListDrive.SDK.Tests` | **3 / 3 Passed** | ① 启动内置 Windows `openlist.exe` v4.2.10（`127.0.0.1` 绑定）、管理员登录、动态读取 94+ 存储驱动；② Local 驱动真实挂载、中文目录创建、2 MiB 随机二进制流式上传 + SHA-256 校验、Range 随机偏移读取（验证虚拟磁盘视频拖动底层能力）、流式下载校验、重命名与删除；③ **Share Gateway 真实密码 (401/200) / 最大下载次数 (403) / 实时撤销 (410) 与绝不泄露管理员 Token 校验** | ✅ 真实 Windows `openlist.exe` |
+| `OpenListDrive.SyncEngine.Tests` | **4 / 4 Passed** | ① 双向同步自动创建远端根目录、中文文件名上传与下载、双端并发修改**保留冲突副本（不覆盖）**；② 大规模异常删除安全拦截（保护远端 6/6 文件完好）；③ 缓存清理未上传保护；④ TransferEngine 跨盘迁移先校验目标成功再删源文件 | ✅ 真实 Windows `openlist.exe` |
 
 ---
 
