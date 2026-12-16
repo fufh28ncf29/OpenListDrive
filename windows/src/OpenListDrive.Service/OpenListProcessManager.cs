@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using OpenListDrive.Core.Logging;
@@ -13,7 +14,8 @@ public enum LocalServiceState { Stopped, Starting, Running, Stopping, Failed }
 /// <summary>
 /// Manages the bundled Windows `openlist.exe` child process independently of the UI window:
 /// - Defaults strictly to 127.0.0.1 unless user explicitly enables LAN sharing
-/// - Port-in-use preflight check before launching
+/// - Binds child `openlist.exe` to a Win32 Job Object (`KILL_ON_JOB_CLOSE`) so ZERO orphan processes can hold port 5244
+/// - Cleans up stale managed `openlist.exe` PIDs from prior unclean shutdowns before port preflight
 /// - Crash watchdog auto-recovery with exponential backoff
 /// - Live stdout/stderr streaming & admin password init/reset
 /// </summary>
@@ -22,9 +24,11 @@ public sealed class OpenListProcessManager : IDisposable
     private readonly AppDataContainer _container;
     private readonly string? _customBinaryPath;
     private readonly string _dataDir;
+    private readonly string _pidFilePath;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     private Process? _process;
+    private IntPtr _jobHandle = IntPtr.Zero;
     private volatile LocalServiceState _state = LocalServiceState.Stopped;
     private bool _intentionalStop;
     private int _crashRestartCount;
@@ -42,6 +46,7 @@ public sealed class OpenListProcessManager : IDisposable
         _container = container;
         _customBinaryPath = customBinaryPath;
         _dataDir = customDataDir ?? container.LocalOpenListDataDirectory;
+        _pidFilePath = Path.Combine(container.LocalOpenListDirectory, "openlist.pid");
         Directory.CreateDirectory(_dataDir);
         ConfigManager = new OpenListConfigManager(_dataDir, container.BackupsDirectory);
     }
@@ -102,6 +107,9 @@ public sealed class OpenListProcessManager : IDisposable
             var bin = ResolveBinaryPath();
             if (!File.Exists(bin))
                 throw new FileNotFoundException($"找不到内置 OpenList 内核：{bin}");
+
+            // Clean up any stale openlist.exe left over from an earlier unclean shutdown before checking port
+            CleanupStaleManagedOpenListProcess();
 
             if (IsPortInUse(port))
                 throw new InvalidOperationException($"端口 {port} 已被其他进程占用，请在设置中更换端口或停止占用进程");
@@ -169,6 +177,12 @@ public sealed class OpenListProcessManager : IDisposable
         _intentionalStop = true;
         try { if (_process is { HasExited: false }) _process.Kill(entireProcessTree: true); } catch { }
         _process?.Dispose();
+        if (_jobHandle != IntPtr.Zero)
+        {
+            CloseHandle(_jobHandle);
+            _jobHandle = IntPtr.Zero;
+        }
+        try { if (File.Exists(_pidFilePath)) File.Delete(_pidFilePath); } catch { }
         _gate.Dispose();
     }
 
@@ -192,10 +206,109 @@ public sealed class OpenListProcessManager : IDisposable
         proc.ErrorDataReceived += (_, e) => { if (e.Data is not null) LogLineReceived?.Invoke(e.Data); };
         proc.Exited += (_, _) => OnProcessExited(proc);
         proc.Start();
+        AssignToKillOnCloseJob(proc);
+        try { File.WriteAllText(_pidFilePath, proc.Id.ToString()); } catch { }
         proc.BeginOutputReadLine();
         proc.BeginErrorReadLine();
         return proc;
     }
+
+    private void CleanupStaleManagedOpenListProcess()
+    {
+        if (!File.Exists(_pidFilePath)) return;
+        try
+        {
+            var text = File.ReadAllText(_pidFilePath).Trim();
+            if (int.TryParse(text, out var pid) && pid > 0)
+            {
+                try
+                {
+                    using var existing = Process.GetProcessById(pid);
+                    if (!existing.HasExited && existing.ProcessName.Equals("openlist", StringComparison.OrdinalIgnoreCase))
+                    {
+                        DiagnosticLogger.Shared.Warn("OpenListService", $"Cleaning up stale openlist.exe PID={pid}");
+                        existing.Kill(entireProcessTree: true);
+                        existing.WaitForExit(3000);
+                    }
+                }
+                catch { }
+            }
+            File.Delete(_pidFilePath);
+        }
+        catch { }
+    }
+
+    private void AssignToKillOnCloseJob(Process proc)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try
+        {
+            if (_jobHandle == IntPtr.Zero)
+            {
+                _jobHandle = CreateJobObjectW(IntPtr.Zero, null);
+                if (_jobHandle != IntPtr.Zero)
+                {
+                    var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+                    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                    var len = Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>();
+                    var ptr = Marshal.AllocHGlobal(len);
+                    try
+                    {
+                        Marshal.StructureToPtr(info, ptr, false);
+                        SetInformationJobObject(_jobHandle, JobObjectExtendedLimitInformation, ptr, (uint)len);
+                    }
+                    finally { Marshal.FreeHGlobal(ptr); }
+                }
+            }
+            if (_jobHandle != IntPtr.Zero)
+                AssignProcessToJobObject(_jobHandle, proc.Handle);
+        }
+        catch { }
+    }
+
+    private const int JobObjectExtendedLimitInformation = 9;
+    private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IO_COUNTERS
+    {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string? lpName);
+    [DllImport("kernel32.dll")] private static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, IntPtr lpJobObjectInfo, uint cbJobObjectInfoLength);
+    [DllImport("kernel32.dll")] private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+    [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr hObject);
 
     private void OnProcessExited(Process exitedProc)
     {

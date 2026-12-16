@@ -16,6 +16,7 @@ namespace OpenListDrive.App;
 public static class Program
 {
     public static bool StartMinimizedToTray { get; private set; }
+    private static Mutex? _singleInstanceMutex;
 
     [STAThread]
     public static void Main(string[] args)
@@ -41,6 +42,18 @@ public static class Program
             return;
         }
 
+        // 3. Single-instance enforcement: if OpenList Drive is already running in tray/background,
+        //    wake & bring the existing window to front instead of spawning a second process (which would hit port 5244 conflict)!
+        var mutexName = $"Local\\OpenListDrive.SingleInstance.{Environment.UserName}";
+        _singleInstanceMutex = new Mutex(initiallyOwned: true, name: mutexName, out var createdNew);
+        if (!createdNew)
+        {
+            _ = ShellIpcBridge.SendCommandAsync(
+                new ShellCommandMessage(ShellVerbAction.ActivateMainWindow, "", DateTimeOffset.UtcNow),
+                timeoutMs: 1500).GetAwaiter().GetResult();
+            return;
+        }
+
         StartMinimizedToTray = args.Any(a => a.Equals("--background", StringComparison.OrdinalIgnoreCase));
 
         WinRT.ComWrappersSupport.InitializeComWrappers();
@@ -51,6 +64,9 @@ public static class Program
             SynchronizationContext.SetSynchronizationContext(ctx);
             _ = new App();
         });
+
+        try { _singleInstanceMutex?.ReleaseMutex(); } catch { }
+        _singleInstanceMutex?.Dispose();
     }
 
     private static void RunUninstallCleanup()

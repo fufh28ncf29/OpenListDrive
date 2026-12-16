@@ -40,7 +40,7 @@ This repository contains **zero third-party Swift package dependencies** and
 - **System.Security.Cryptography.ProtectedData** (Windows DPAPI): MIT — https://github.com/dotnet/runtime
 - **QRCoder** (QR code PNG generation): MIT — https://github.com/codebude/QRCoder
 - **xUnit.net** (test runner, test projects only): Apache-2.0 — https://github.com/xunit/xunit
-- **WinFsp** (Optional external runtime dynamically loaded only if installed by user via official Microsoft-signed installer): GPLv3 with FLOSS Exception / Commercial — https://winfsp.dev/ . OpenList Drive does **not** bundle or modify WinFsp binaries in this repository.
+- **WinFsp & `winfsp.net`** (Managed `.NET` host binding + optional external WinFsp runtime dynamically loaded when installed via official Microsoft-signed installer): GPLv3 with FLOSS Exception / Commercial — https://winfsp.dev/ . OpenList Drive does **not** bundle or modify WinFsp kernel driver binaries in this repository.
 
 ---
 

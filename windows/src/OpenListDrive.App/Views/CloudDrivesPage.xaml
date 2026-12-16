@@ -69,7 +69,8 @@
                             <TextBlock x:Name="WinFspStatusText" FontSize="12" Opacity="0.78" />
                         </StackPanel>
                         <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" VerticalAlignment="Center">
-                            <Button x:Name="InstallWinFspBtn" Content="获取官方已签名 WinFsp" Click="InstallWinFsp_Click" />
+                            <Button x:Name="InstallWinFspBtn" Content="一键安装官方 WinFsp (winget)" Click="InstallWinFsp_Click" />
+                            <Button Content="刷新驱动状态" Click="RefreshWinFsp_Click" />
                             <Button Content="新建虚拟盘符挂载" Style="{ThemeResource AccentButtonStyle}" Click="AddVirtualDrive_Click" />
                         </StackPanel>
                     </Grid>

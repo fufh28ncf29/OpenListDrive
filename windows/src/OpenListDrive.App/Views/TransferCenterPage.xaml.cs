@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using OpenListDrive.App.State;
 using OpenListDrive.Core.Models;
 
@@ -32,10 +34,11 @@ public sealed partial class TransferCenterPage : Page
 
     private void RefreshUi()
     {
+        var prevSelectedId = (TransfersListView.SelectedItem as TransferRowVm)?.Task.Id;
         var activeCount = _coordinator.Transfers.Count(t => t.State is TransferState.Running or TransferState.Queued or TransferState.Verifying);
-        SpeedSummaryText.Text = $"活跃任务：{activeCount}  •  上传：{UiHelpers.FormatSpeed(_coordinator.UploadSpeedBps)}  •  下载：{UiHelpers.FormatSpeed(_coordinator.DownloadSpeedBps)}  •  流式大文件传输 + 断点续传";
+        SpeedSummaryText.Text = $"活跃任务：{activeCount}  •  上传：{UiHelpers.FormatSpeed(_coordinator.UploadSpeedBps)}  •  下载：{UiHelpers.FormatSpeed(_coordinator.DownloadSpeedBps)}  •  默认下载目录：{_coordinator.Settings.DefaultDownloadDirectory}";
 
-        TransfersListView.ItemsSource = _coordinator.Transfers.Select(t =>
+        var rows = _coordinator.Transfers.Select(t =>
         {
             var kindText = t.Kind switch
             {
@@ -64,6 +67,98 @@ public sealed partial class TransferCenterPage : Page
                 $"{t.SourcePath}  →  {t.DestinationPath}",
                 $"{UiHelpers.FormatBytes(t.CompletedBytes)} / {UiHelpers.FormatBytes(t.TotalBytes)}  •  {UiHelpers.FormatSpeed(t.BytesPerSecond)}  •  剩余 {UiHelpers.FormatEta(t.EstimatedSecondsRemaining)}");
         }).ToList();
+
+        TransfersListView.ItemsSource = rows;
+        if (prevSelectedId.HasValue)
+        {
+            var match = rows.FirstOrDefault(r => r.Task.Id == prevSelectedId.Value);
+            if (match is not null) TransfersListView.SelectedItem = match;
+        }
+    }
+
+    private string? ResolveLocalFilePath(TransferTaskRecord task) => task.Kind switch
+    {
+        TransferKind.Download => task.DestinationPath,
+        TransferKind.Upload => task.SourcePath,
+        _ => null
+    };
+
+    private void TransfersListView_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+        => OpenSelectedFile();
+
+    private void TransfersListView_RightTapped(object sender, RightTappedRoutedEventArgs e)
+    {
+        if ((e.OriginalSource as FrameworkElement)?.DataContext is TransferRowVm row)
+            TransfersListView.SelectedItem = row;
+    }
+
+    private void OpenSelectedFile_Click(object sender, RoutedEventArgs e) => OpenSelectedFile();
+
+    private void OpenSelectedFile()
+    {
+        if (TransfersListView.SelectedItem is not TransferRowVm row) return;
+        var localPath = ResolveLocalFilePath(row.Task);
+        if (string.IsNullOrEmpty(localPath) || !File.Exists(localPath))
+        {
+            _coordinator.PostError("本地文件尚未下载完成或已被移动");
+            return;
+        }
+        try
+        {
+            Process.Start(new ProcessStartInfo(localPath) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            _coordinator.PostError($"无法打开文件：{ex.Message}");
+        }
+    }
+
+    private void ShowSelectedInExplorer_Click(object sender, RoutedEventArgs e)
+    {
+        if (TransfersListView.SelectedItem is not TransferRowVm row) return;
+        var localPath = ResolveLocalFilePath(row.Task);
+        if (string.IsNullOrEmpty(localPath))
+        {
+            _coordinator.PostInfo("跨网盘传输任务没有本地文件路径");
+            return;
+        }
+        try
+        {
+            if (File.Exists(localPath))
+            {
+                Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{localPath}\"") { UseShellExecute = true });
+            }
+            else
+            {
+                var dir = Path.GetDirectoryName(localPath);
+                if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                    Process.Start(new ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = true });
+                else
+                    _coordinator.PostError("目标下载目录不存在");
+            }
+        }
+        catch (Exception ex)
+        {
+            _coordinator.PostError($"打开资源管理器失败：{ex.Message}");
+        }
+    }
+
+    private void PauseSelected_Click(object sender, RoutedEventArgs e)
+    {
+        if (TransfersListView.SelectedItem is TransferRowVm row)
+            _ = _coordinator.TransferEngine.PauseTaskAsync(row.Task.Id);
+    }
+
+    private void ResumeSelected_Click(object sender, RoutedEventArgs e)
+    {
+        if (TransfersListView.SelectedItem is TransferRowVm row)
+            _ = _coordinator.TransferEngine.ResumeTaskAsync(row.Task.Id);
+    }
+
+    private void CancelSelected_Click(object sender, RoutedEventArgs e)
+    {
+        if (TransfersListView.SelectedItem is TransferRowVm row)
+            _ = _coordinator.TransferEngine.CancelTaskAsync(row.Task.Id);
     }
 
     private void PauseAll_Click(object sender, RoutedEventArgs e) => _ = _coordinator.TransferEngine.PauseAllAsync();

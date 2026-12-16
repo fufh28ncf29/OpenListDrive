@@ -5,6 +5,7 @@ namespace OpenListDrive.Shell;
 
 public enum ShellVerbAction
 {
+    ActivateMainWindow,
     SyncNow,
     OpenCloudLocation,
     OpenInOpenListWeb,

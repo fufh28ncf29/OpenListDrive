@@ -6,6 +6,7 @@
     <Grid RowSpacing="12" Padding="24,18">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
@@ -15,6 +16,8 @@
                 <TextBlock x:Name="SpeedSummaryText" Opacity="0.72" FontSize="13" />
             </StackPanel>
             <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" VerticalAlignment="Center">
+                <Button Content="打开文件" Style="{ThemeResource AccentButtonStyle}" Click="OpenSelectedFile_Click" />
+                <Button Content="打开所在目录" Click="ShowSelectedInExplorer_Click" />
                 <Button Content="全部暂停" Click="PauseAll_Click" />
                 <Button Content="全部继续" Click="ResumeAll_Click" />
                 <Button Content="重试全部失败" Click="RetryAllFailed_Click" />
@@ -22,13 +25,36 @@
             </StackPanel>
         </Grid>
 
-        <Border Grid.Row="1"
+        <TextBlock Grid.Row="1"
+                   FontSize="12"
+                   Opacity="0.68"
+                   Text="提示：双击已下载完成的文件（含 .exe 安装包、视频、文档）可直接打开/运行；右键任意任务可打开所在目录、重试或取消。" />
+
+        <Border Grid.Row="2"
                 Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                 BorderThickness="1"
                 CornerRadius="8"
                 Padding="12">
-            <ListView x:Name="TransfersListView" SelectionMode="Single">
+            <ListView x:Name="TransfersListView"
+                      SelectionMode="Single"
+                      IsDoubleTapEnabled="True"
+                      DoubleTapped="TransfersListView_DoubleTapped"
+                      RightTapped="TransfersListView_RightTapped">
+                <ListView.ContextFlyout>
+                    <MenuFlyout x:Name="TransferContextMenu">
+                        <MenuFlyoutItem Text="直接打开文件 / 运行" Click="OpenSelectedFile_Click">
+                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8E5;" /></MenuFlyoutItem.Icon>
+                        </MenuFlyoutItem>
+                        <MenuFlyoutItem Text="在资源管理器中显示所在目录" Click="ShowSelectedInExplorer_Click">
+                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xED25;" /></MenuFlyoutItem.Icon>
+                        </MenuFlyoutItem>
+                        <MenuFlyoutSeparator />
+                        <MenuFlyoutItem Text="暂停任务" Click="PauseSelected_Click" />
+                        <MenuFlyoutItem Text="继续 / 重试任务" Click="ResumeSelected_Click" />
+                        <MenuFlyoutItem Text="取消任务" Click="CancelSelected_Click" />
+                    </MenuFlyout>
+                </ListView.ContextFlyout>
                 <ListView.ItemTemplate>
                     <DataTemplate>
                         <Grid Padding="6,8" RowSpacing="4" ColumnSpacing="12">

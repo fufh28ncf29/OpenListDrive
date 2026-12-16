@@ -67,6 +67,47 @@ public sealed class OpenListVirtualFileSystem : IDisposable
         return new VirtualVolumeInfo(total, free, Config.VolumeLabel);
     }
 
+    public async Task<RemoteFileItem?> TryGetItemAsync(string windowsRelPath, CancellationToken ct = default)
+    {
+        var clean = (windowsRelPath ?? "").Replace('\\', '/').Trim('/');
+        if (string.IsNullOrEmpty(clean))
+        {
+            return new RemoteFileItem("", Config.RemoteRootPath, OpenListPath.Parent(Config.RemoteRootPath), 0, true, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
+        }
+
+        // Check parent directory listing cache first so Windows Explorer metadata bursts hit RAM/SQLite in <1ms!
+        var remotePath = MapWindowsPathToRemote(clean);
+        var parentRemote = OpenListPath.Parent(remotePath);
+        var name = OpenListPath.Basename(remotePath);
+        var cachedParent = await _db.FetchCachedDirectoryListingAsync(Config.SiteId, parentRemote, ct);
+        if (cachedParent is not null && (DateTimeOffset.UtcNow - cachedParent.Value.IndexedAt).TotalSeconds < 60)
+        {
+            var found = cachedParent.Value.Listing.Items.FirstOrDefault(i => i.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+            if (found is not null) return found;
+            // If parent cache is fresh and item isn't there, check dirty write stages before returning null
+            if (_dirtyWriteStages.TryGetValue(windowsRelPath, out var staged) && File.Exists(staged))
+            {
+                var fi = new FileInfo(staged);
+                return new RemoteFileItem(name, remotePath, parentRemote, fi.Length, false, fi.LastWriteTimeUtc, fi.CreationTimeUtc);
+            }
+            return null;
+        }
+
+        try
+        {
+            return await _client.GetItemAsync(remotePath, ct: ct);
+        }
+        catch
+        {
+            if (_dirtyWriteStages.TryGetValue(windowsRelPath, out var staged) && File.Exists(staged))
+            {
+                var fi = new FileInfo(staged);
+                return new RemoteFileItem(name, remotePath, parentRemote, fi.Length, false, fi.LastWriteTimeUtc, fi.CreationTimeUtc);
+            }
+            return null;
+        }
+    }
+
     public async Task<IReadOnlyList<RemoteFileItem>> ReadDirectoryAsync(string windowsRelDir, CancellationToken ct = default)
     {
         var remoteDir = MapWindowsPathToRemote(windowsRelDir);

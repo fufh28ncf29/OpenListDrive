@@ -183,6 +183,26 @@ public sealed class LiveOpenListSdkTests : IClassFixture<LiveOpenListWindowsFixt
         Assert.Equal(HttpStatusCode.Gone, revoked.StatusCode);
     }
 
+    [Fact]
+    public async Task LocalMediaStreamProxy_StreamsRangePartialContentLiveAgainstWindowsOpenList()
+    {
+        var samplePath = Path.Combine(_fx.TempRoot, "sample-video.mp4");
+        var bytes = Encoding.UTF8.GetBytes("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
+        await File.WriteAllBytesAsync(samplePath, bytes);
+        var uploaded = await _fx.Client.UploadFileStreamAsync(samplePath, "/LiveDrive/sample-video.mp4");
+
+        using var proxy = new LocalMediaStreamProxy();
+        var streamUri = proxy.RegisterPlaybackUri(_fx.Client, uploaded);
+
+        using var http = new HttpClient();
+        using var req = new HttpRequestMessage(HttpMethod.Get, streamUri);
+        req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(10, 19);
+        using var resp = await http.SendAsync(req);
+        Assert.Equal(HttpStatusCode.PartialContent, resp.StatusCode);
+        var slice = await resp.Content.ReadAsStringAsync();
+        Assert.Equal("ABCDEFGHIJ", slice);
+    }
+
     private static int FindFreeGatewayPort()
     {
         using var l = new TcpListener(IPAddress.Loopback, 0);

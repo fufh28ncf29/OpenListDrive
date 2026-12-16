@@ -34,6 +34,7 @@ public sealed class AppCoordinator
     public CloudFilesProvider CloudFilesProvider { get; }
     public VirtualDriveManager VirtualDriveManager { get; }
     public ShareService ShareService { get; }
+    public LocalMediaStreamProxy MediaStreamProxy { get; }
     public ShellIpcBridge ShellIpcBridge { get; }
 
     // Observable state
@@ -110,6 +111,7 @@ public sealed class AppCoordinator
         CloudFilesProvider = new CloudFilesProvider(Database, GetClient);
         VirtualDriveManager = new VirtualDriveManager(Database, Container, GetClient, id => Sites.FirstOrDefault(s => s.Id == id));
         ShareService = new ShareService(Database, GetClient);
+        MediaStreamProxy = new LocalMediaStreamProxy();
         ShellIpcBridge = new ShellIpcBridge();
 
         // Wire mutual-exclusion providers so FolderSync NEVER overlaps CFAPI Sync Roots or WinFsp Virtual Drives!
@@ -130,6 +132,61 @@ public sealed class AppCoordinator
     };
 
     public OpenListClient? GetClient(Guid siteId) => _clients.TryGetValue(siteId, out var c) ? c : null;
+
+    /// <summary>
+    /// Returns all configured cloud drive mount paths for a site (from OpenList admin storages + live root directories)
+    /// so users can pick a configured cloud drive directly instead of typing remote paths by hand!
+    /// </summary>
+    public async Task<List<(string DisplayName, string MountPath)>> GetConfiguredCloudDrivesAsync(Guid siteId, CancellationToken ct = default)
+    {
+        var results = new List<(string DisplayName, string MountPath)>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (StoragesBySite.TryGetValue(siteId, out var cachedStorages))
+        {
+            foreach (var st in cachedStorages.Where(s => !s.Disabled))
+            {
+                var mp = OpenListPath.Normalize(st.MountPath);
+                if (seen.Add(mp))
+                    results.Add(($"{mp}  [{st.Driver}]", mp));
+            }
+        }
+
+        if (_clients.TryGetValue(siteId, out var client))
+        {
+            try
+            {
+                if (results.Count == 0)
+                {
+                    var storages = await client.ListStoragesAsync(ct);
+                    StoragesBySite[siteId] = storages;
+                    foreach (var st in storages.Where(s => !s.Disabled))
+                    {
+                        var mp = OpenListPath.Normalize(st.MountPath);
+                        if (seen.Add(mp))
+                            results.Add(($"{mp}  [{st.Driver}]", mp));
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                var rootListing = await client.ListAllEntriesAsync("/", refresh: false, ct: ct);
+                foreach (var dir in rootListing.Items.Where(i => i.IsDir))
+                {
+                    var mp = OpenListPath.Normalize(dir.Path);
+                    if (seen.Add(mp))
+                        results.Add(($"{mp}  (云盘目录)", mp));
+                }
+            }
+            catch { }
+        }
+
+        if (seen.Add("/"))
+            results.Insert(0, ("/  (全部云盘根目录)", "/"));
+        return results;
+    }
 
     public bool CanModifyCurrentDirectory
         => CurrentDirectoryCanWrite && !(SelectedSite?.IsPathProtectedReadOnly(CurrentPath) ?? false);
@@ -246,6 +303,7 @@ public sealed class AppCoordinator
         CloudFilesProvider.Dispose();
         VirtualDriveManager.Dispose();
         ShareService.Dispose();
+        MediaStreamProxy.Dispose();
         ShellIpcBridge.Dispose();
         await ProcessManager.StopAsync();
         Database.Dispose();
@@ -779,6 +837,9 @@ public sealed class AppCoordinator
         DiagnosticLogger.Shared.Info("ShellIPC", $"Received {cmd.Action} for '{cmd.TargetPath}'");
         switch (cmd.Action)
         {
+            case ShellVerbAction.ActivateMainWindow:
+                App.MainAppWindow?.DispatcherQueue.TryEnqueue(() => App.MainAppWindow.ShowAndFocus());
+                break;
             case ShellVerbAction.SyncNow:
                 await TriggerManualSyncAllAsync();
                 break;

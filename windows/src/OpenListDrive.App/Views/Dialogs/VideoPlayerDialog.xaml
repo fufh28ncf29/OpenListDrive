@@ -1,0 +1,58 @@
+<ContentDialog
+    x:Class="OpenListDrive.App.Views.Dialogs.VideoPlayerDialog"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="在线流式预览"
+    CloseButtonText="关闭"
+    DefaultButton="Close"
+    Closing="Dialog_Closing">
+
+    <Grid Width="900" Height="580" RowSpacing="10">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <Grid Grid.Row="0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock x:Name="TitleText" Style="{ThemeResource BodyStrongTextBlockStyle}" TextTrimming="CharacterEllipsis" />
+                <TextBlock x:Name="MetaText" FontSize="12" Opacity="0.7" TextTrimming="CharacterEllipsis" />
+            </StackPanel>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <Button Content="外部播放器打开" Click="OpenExternalPlayer_Click" ToolTipService.ToolTip="如遇到 MKV/HEVC/DTS 编码无法内嵌解码，可用本地系统播放器/VLC/PotPlayer 直接流式播放" />
+                <Button Content="下载到本地" Click="DownloadVideo_Click" />
+            </StackPanel>
+        </Grid>
+
+        <Border Grid.Row="1"
+                Background="Black"
+                CornerRadius="8"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                BorderThickness="1">
+            <Grid>
+                <MediaPlayerElement x:Name="PlayerElement"
+                                    AreTransportControlsEnabled="True"
+                                    AutoPlay="True"
+                                    Stretch="Uniform" />
+                <ProgressRing x:Name="BufferingRing" IsActive="True" Width="44" Height="44" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                <TextBlock x:Name="StatusText"
+                           Visibility="Collapsed"
+                           Foreground="White"
+                           HorizontalAlignment="Center"
+                           VerticalAlignment="Center"
+                           TextWrapping="Wrap"
+                           Margin="24" />
+            </Grid>
+        </Border>
+
+        <TextBlock Grid.Row="2"
+                   FontSize="12"
+                   Opacity="0.68"
+                   Text="通过本机 127.0.0.1 HTTP Range 流式代理实时播放，支持拖动进度条，无需等待完整下载。" />
+    </Grid>
+</ContentDialog>

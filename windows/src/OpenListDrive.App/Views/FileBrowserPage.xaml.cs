@@ -1,29 +1,127 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
 using OpenListDrive.App.State;
 using OpenListDrive.App.Views.Dialogs;
 using OpenListDrive.Core.Media;
 using OpenListDrive.Core.Models;
 using OpenListDrive.Core.Paths;
+using OpenListDrive.SDK;
 using OpenListDrive.Service;
 using Windows.ApplicationModel.DataTransfer;
+using Windows.UI;
 
 namespace OpenListDrive.App.Views;
 
-public sealed record FileRowViewModel(
-    RemoteFileItem Item,
-    string Name,
-    string Subtitle,
-    string IconGlyph,
-    string SizeDisplay,
-    string ModifiedDisplay,
-    string ProviderDisplay);
+public sealed class FileTileViewModel : INotifyPropertyChanged
+{
+    public RemoteFileItem Item { get; }
+    public RemoteFileItem? MatchedPosterItem { get; }
+    public string Name { get; }
+    public string Subtitle { get; }
+    public string CompactMeta { get; }
+    public string IconGlyph { get; }
+    public string TypePill { get; }
+    public string SizeDisplay { get; }
+    public string ModifiedDisplay { get; }
+    public string ProviderDisplay { get; }
+    public SolidColorBrush BadgeBrush { get; }
+    public SolidColorBrush CardBackgroundBrush { get; }
+    public bool IsVideo { get; }
+    public bool IsAudio { get; }
+    public bool IsImage { get; }
+
+    private BitmapImage? _thumbnailSource;
+    public BitmapImage? ThumbnailSource
+    {
+        get => _thumbnailSource;
+        set
+        {
+            _thumbnailSource = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(ThumbnailVisibility));
+            OnPropertyChanged(nameof(FolderPlaceholderVisibility));
+            OnPropertyChanged(nameof(FilePlaceholderVisibility));
+            OnPropertyChanged(nameof(FolderCoverBadgeVisibility));
+            OnPropertyChanged(nameof(ListFallbackIconVisibility));
+        }
+    }
+
+    public Visibility ThumbnailVisibility => _thumbnailSource is not null ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility FolderPlaceholderVisibility => (Item.IsDir && _thumbnailSource is null) ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility FilePlaceholderVisibility => (!Item.IsDir && _thumbnailSource is null) ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility FolderCoverBadgeVisibility => (Item.IsDir && _thumbnailSource is not null) ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility VideoBadgeVisibility => IsVideo ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility ListFallbackIconVisibility => _thumbnailSource is null ? Visibility.Visible : Visibility.Collapsed;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+    private void OnPropertyChanged([CallerMemberName] string? name = null)
+        => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+
+    private static readonly HashSet<string> AudioExts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "mp3", "flac", "wav", "m4a", "aac", "ogg", "wma", "opus"
+    };
+
+    public FileTileViewModel(RemoteFileItem item, MediaSidecarPairing? pairing, string fallbackProvider)
+    {
+        Item = item;
+        MatchedPosterItem = pairing?.PosterItem;
+        Name = item.Name;
+        var ext = OpenListPath.Extension(item.Name);
+        IsVideo = !item.IsDir && MediaSidecarMatcher.IsVideoFileName(item.Name);
+        IsImage = !item.IsDir && MediaSidecarMatcher.IsPosterImageFileName(item.Name);
+        IsAudio = !item.IsDir && AudioExts.Contains(ext);
+
+        SizeDisplay = item.IsDir ? "—" : UiHelpers.FormatBytes(item.Size);
+        ModifiedDisplay = item.Modified?.ToLocalTime().ToString("yyyy-MM-dd HH:mm") ?? "—";
+        ProviderDisplay = item.Provider ?? fallbackProvider;
+
+        TypePill = item.IsDir ? "FOLDER" : (string.IsNullOrEmpty(ext) ? "FILE" : ext.ToUpperInvariant());
+        Subtitle = pairing is not null
+            ? $"智能海报封面 ({pairing.PosterItem.Name})"
+            : (item.IsDir ? "云端文件夹" : $"{TypePill} • {SizeDisplay}");
+        CompactMeta = item.IsDir
+            ? (item.Modified.HasValue ? $"文件夹 • {item.Modified.Value.ToLocalTime():MM-dd}" : "云端文件夹")
+            : $"{SizeDisplay}  •  {(item.Modified?.ToLocalTime().ToString("MM-dd") ?? TypePill)}";
+
+        IconGlyph = item.IsDir ? "\uE8B7"
+            : IsImage ? "\uE91B"
+            : IsVideo ? "\uE714"
+            : IsAudio ? "\uE8D6"
+            : ext is "zip" or "rar" or "7z" or "tar" or "gz" ? "\uF012"
+            : ext is "pdf" ? "\uEA90"
+            : ext is "exe" or "msi" ? "\uE756"
+            : "\uE8A5";
+
+        var accentColor = item.IsDir ? Color.FromArgb(255, 59, 130, 246)
+            : IsVideo ? Color.FromArgb(255, 99, 102, 241)
+            : IsImage ? Color.FromArgb(255, 16, 185, 129)
+            : IsAudio ? Color.FromArgb(255, 168, 85, 247)
+            : ext is "pdf" ? Color.FromArgb(255, 239, 68, 68)
+            : ext is "zip" or "rar" or "7z" ? Color.FromArgb(255, 245, 158, 11)
+            : ext is "doc" or "docx" ? Color.FromArgb(255, 37, 99, 235)
+            : ext is "xls" or "xlsx" ? Color.FromArgb(255, 22, 163, 74)
+            : Color.FromArgb(255, 100, 116, 139);
+
+        BadgeBrush = new SolidColorBrush(accentColor);
+        CardBackgroundBrush = new SolidColorBrush(Color.FromArgb(22, accentColor.R, accentColor.G, accentColor.B));
+    }
+}
 
 public sealed partial class FileBrowserPage : Page
 {
     private readonly AppCoordinator _coordinator = App.Coordinator;
     private List<RemoteFileItem> _visibleItems = [];
+    private List<FileTileViewModel> _tiles = [];
+    private bool _isGridMode = true; // Default to macOS-inspired large-card GridView!
+    private CancellationTokenSource? _thumbCts;
 
     public FileBrowserPage()
     {
@@ -33,7 +131,11 @@ public sealed partial class FileBrowserPage : Page
             _coordinator.StateChanged += OnCoordinatorStateChanged;
             RefreshUi();
         };
-        Unloaded += (_, _) => _coordinator.StateChanged -= OnCoordinatorStateChanged;
+        Unloaded += (_, _) =>
+        {
+            _coordinator.StateChanged -= OnCoordinatorStateChanged;
+            _thumbCts?.Cancel();
+        };
     }
 
     private void OnCoordinatorStateChanged() => DispatcherQueue.TryEnqueue(RefreshUi);
@@ -48,38 +150,143 @@ public sealed partial class FileBrowserPage : Page
         ProgressStatusText.Text = _coordinator.DirectoryLoadProgressText ?? _coordinator.LocalIndexProgressText;
         BuildIndexBtn.Content = _coordinator.IsBuildingLocalIndex ? "停止索引" : "本地索引";
 
+        FilesGridView.Visibility = _isGridMode ? Visibility.Visible : Visibility.Collapsed;
+        FilesListView.Visibility = _isGridMode ? Visibility.Collapsed : Visibility.Visible;
+
         var analysis = _coordinator.AnalyzeCurrentDirectoryMedia(revealHiddenSidecars: ShowSidecarsCheck.IsChecked == true);
         _visibleItems = analysis.VisibleItems.ToList();
 
-        var rows = _visibleItems.Select(item =>
+        // Preserve existing loaded thumbnails when StateChanged fires for unrelated updates (e.g. transfer progress)
+        var existingThumbs = _tiles
+            .Where(t => t.ThumbnailSource is not null)
+            .GroupBy(t => t.Item.Path)
+            .ToDictionary(g => g.Key, g => g.First().ThumbnailSource!);
+
+        var newTiles = _visibleItems.Select(item =>
         {
-            var hasSidecar = analysis.PairingsByVideoPath.TryGetValue(item.Path, out var sc);
-            var subtitle = hasSidecar && sc is not null
-                ? $"已匹配智能封面 ({sc.PosterItem.Name})"
-                : (item.IsDir ? "云端文件夹" : OpenListPath.Extension(item.Name).ToUpperInvariant());
-            var glyph = item.IsDir ? "\uE8B7"
-                : MediaSidecarMatcher.IsPosterImageFileName(item.Name) ? "\uE91B"
-                : MediaSidecarMatcher.IsVideoFileName(item.Name) ? "\uE714"
-                : "\uE8A5";
-            return new FileRowViewModel(
-                item,
-                item.Name,
-                subtitle,
-                glyph,
-                item.IsDir ? "—" : UiHelpers.FormatBytes(item.Size),
-                item.Modified?.ToLocalTime().ToString("yyyy-MM-dd HH:mm") ?? "—",
-                item.Provider ?? _coordinator.CurrentProvider);
+            analysis.PairingsByVideoPath.TryGetValue(item.Path, out var pairing);
+            var vm = new FileTileViewModel(item, pairing, _coordinator.CurrentProvider);
+            if (existingThumbs.TryGetValue(item.Path, out var prevBmp))
+                vm.ThumbnailSource = prevBmp;
+            return vm;
         }).ToList();
 
-        FilesListView.ItemsSource = rows;
-        EmptyStatePanel.Visibility = !_coordinator.IsLoadingDirectory && rows.Count == 0
+        _tiles = newTiles;
+        FilesGridView.ItemsSource = _tiles;
+        FilesListView.ItemsSource = _tiles;
+
+        EmptyStatePanel.Visibility = !_coordinator.IsLoadingDirectory && _tiles.Count == 0
             ? Visibility.Visible : Visibility.Collapsed;
 
         var hiddenNote = analysis.HiddenSidecarPaths.Count > 0
-            ? $"  •  已智能隐藏 {analysis.HiddenSidecarPaths.Count} 个 .nfo / -poster / -thumb 附属文件"
+            ? $"  •  已智能隐藏 {analysis.HiddenSidecarPaths.Count} 个 .nfo / -poster / -thumb 附属文件并加载海报大图"
             : "";
-        StatusMetaText.Text = $"{rows.Count} 项{hiddenNote}";
-        FooterIndexText.Text = $"本地目录索引：{_coordinator.LocalIndexDirectoryCount} 目录 / {_coordinator.LocalIndexItemCount} 项  •  提示：直接拖入本地文件或文件夹即可上传，双击图片支持 ← / → 翻页";
+        StatusMetaText.Text = $"{_tiles.Count} 项{hiddenNote}";
+        FooterIndexText.Text = $"本地目录索引：{_coordinator.LocalIndexDirectoryCount} 目录 / {_coordinator.LocalIndexItemCount} 项  •  双击视频在线流式预览，双击图片 ←/→ 翻页，拖入文件直接上传";
+
+        StartAsyncThumbnailLoading(_tiles);
+    }
+
+    private void StartAsyncThumbnailLoading(List<FileTileViewModel> tiles)
+    {
+        if (_coordinator.SelectedSite is not { } site || _coordinator.GetClient(site.Id) is not { } client)
+            return;
+
+        _thumbCts?.Cancel();
+        _thumbCts = new CancellationTokenSource();
+        var ct = _thumbCts.Token;
+        var siteId = site.Id;
+
+        foreach (var tile in tiles)
+        {
+            if (tile.ThumbnailSource is not null) continue;
+
+            // 1. Video with paired `.nfo` + `.jpg` / `-poster` / `-thumb` -> load high-res poster cover directly!
+            if (tile.MatchedPosterItem is { } poster)
+            {
+                _ = LoadTileImageAsync(tile, siteId, client, poster, preferFull: true, ct);
+                continue;
+            }
+
+            // 2. Standalone image or video with server-provided thumbnail
+            if (tile.IsImage || (tile.IsVideo && !string.IsNullOrWhiteSpace(tile.Item.Thumb)))
+            {
+                _ = LoadTileImageAsync(tile, siteId, client, tile.Item, preferFull: false, ct);
+                continue;
+            }
+
+            // 3. Folder media cover: check local SQLite index (or cached listing) for poster/folder image inside folder!
+            if (tile.Item.IsDir)
+            {
+                _ = LoadFolderCoverAsync(tile, siteId, client, ct);
+            }
+        }
+    }
+
+    private async Task LoadTileImageAsync(FileTileViewModel tile, Guid siteId, OpenListClient client, RemoteFileItem sourceItem, bool preferFull, CancellationToken ct)
+    {
+        try
+        {
+            var bytes = await ThumbnailLoaderService.Shared.LoadImageBytesAsync(siteId, client, sourceItem, preferFull, ct);
+            if (ct.IsCancellationRequested || bytes is null || bytes.Length == 0) return;
+
+            DispatcherQueue.TryEnqueue(async () =>
+            {
+                if (ct.IsCancellationRequested) return;
+                try
+                {
+                    var bmp = await UiHelpers.CreateBitmapFromBytesAsync(bytes);
+                    if (bmp is not null && !ct.IsCancellationRequested)
+                        tile.ThumbnailSource = bmp;
+                }
+                catch { }
+            });
+        }
+        catch { }
+    }
+
+    private async Task LoadFolderCoverAsync(FileTileViewModel folderTile, Guid siteId, OpenListClient client, CancellationToken ct)
+    {
+        try
+        {
+            var cached = await _coordinator.Database.FetchCachedDirectoryListingAsync(siteId, folderTile.Item.Path, ct);
+            if (ct.IsCancellationRequested || cached is null || cached.Value.Listing.Items.Count == 0) return;
+
+            var childItems = cached.Value.Listing.Items;
+            // Priority: explicit folder poster (`poster.jpg` / `folder.jpg` / `cover.jpg`) -> first paired video poster -> first image!
+            var coverItem =
+                childItems.FirstOrDefault(i => !i.IsDir && MediaSidecarMatcher.IsPosterImageFileName(i.Name)
+                    && Path.GetFileNameWithoutExtension(i.Name).ToLowerInvariant() is "poster" or "folder" or "cover")
+                ?? MediaSidecarMatcher.Analyze(childItems, true, false).PairingsByVideoPath.Values.FirstOrDefault()?.PosterItem
+                ?? childItems.FirstOrDefault(i => !i.IsDir && MediaSidecarMatcher.IsPosterImageFileName(i.Name));
+
+            if (coverItem is not null)
+                await LoadTileImageAsync(folderTile, siteId, client, coverItem, preferFull: false, ct);
+        }
+        catch { }
+    }
+
+    private List<RemoteFileItem> GetSelectedItems()
+    {
+        var active = _isGridMode ? FilesGridView.SelectedItems : FilesListView.SelectedItems;
+        return active.OfType<FileTileViewModel>().Select(t => t.Item).ToList();
+    }
+
+    private FileTileViewModel? GetPrimarySelectedTile()
+        => (_isGridMode ? FilesGridView.SelectedItem : FilesListView.SelectedItem) as FileTileViewModel;
+
+    private void SwitchToGridView_Click(object sender, RoutedEventArgs e)
+    {
+        _isGridMode = true;
+        FilesGridView.Visibility = Visibility.Visible;
+        FilesListView.Visibility = Visibility.Collapsed;
+    }
+
+    private void SwitchToListView_Click(object sender, RoutedEventArgs e)
+    {
+        _isGridMode = false;
+        FilesGridView.Visibility = Visibility.Collapsed;
+        FilesListView.Visibility = Visibility.Visible;
     }
 
     private void Back_Click(object sender, RoutedEventArgs e)
@@ -115,27 +322,72 @@ public sealed partial class FileBrowserPage : Page
         else _coordinator.StartLocalDirectoryIndexing(_coordinator.CurrentPath);
     }
 
-    private async void FilesListView_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+    private void FilesContainer_RightTapped(object sender, RightTappedRoutedEventArgs e)
     {
-        if (FilesListView.SelectedItem is not FileRowViewModel row) return;
-        if (row.Item.IsDir)
+        if ((e.OriginalSource as FrameworkElement)?.DataContext is FileTileViewModel tile)
         {
-            await _coordinator.LoadDirectoryAsync(row.Item.Path, recordHistory: true, refresh: false);
+            if (_isGridMode) FilesGridView.SelectedItem = tile;
+            else FilesListView.SelectedItem = tile;
+        }
+    }
+
+    private async void FilesContainer_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+        => await OpenSelectedTileAsync();
+
+    private async void OpenSelectedContext_Click(object sender, RoutedEventArgs e)
+        => await OpenSelectedTileAsync();
+
+    private async Task OpenSelectedTileAsync()
+    {
+        var tile = GetPrimarySelectedTile();
+        if (tile is null) return;
+
+        // 1. Folder -> open directory
+        if (tile.Item.IsDir)
+        {
+            await _coordinator.LoadDirectoryAsync(tile.Item.Path, recordHistory: true, refresh: false);
             return;
         }
-        if (MediaSidecarMatcher.IsPosterImageFileName(row.Item.Name) && _coordinator.SelectedSite is { } site && _coordinator.GetClient(site.Id) is { } client)
+
+        if (_coordinator.SelectedSite is { } site && _coordinator.GetClient(site.Id) is { } client)
         {
-            var images = _visibleItems.Where(i => !i.IsDir && MediaSidecarMatcher.IsPosterImageFileName(i.Name)).ToList();
-            var idx = images.FindIndex(i => i.Path == row.Item.Path);
-            if (idx >= 0)
+            // 2. Image -> Gallery with Left/Right prev/next navigation!
+            if (tile.IsImage)
             {
-                var dlg = new MediaGalleryDialog(client, images, idx) { XamlRoot = XamlRoot };
+                var images = _visibleItems.Where(i => !i.IsDir && MediaSidecarMatcher.IsPosterImageFileName(i.Name)).ToList();
+                var idx = images.FindIndex(i => i.Path == tile.Item.Path);
+                if (idx >= 0)
+                {
+                    var dlg = new MediaGalleryDialog(client, images, idx) { XamlRoot = XamlRoot };
+                    await dlg.ShowAsync();
+                    return;
+                }
+            }
+
+            // 3. Video or Audio -> Streaming Preview (NEVER downloads by default!)
+            if (tile.IsVideo || tile.IsAudio)
+            {
+                var dlg = new VideoPlayerDialog(client, tile.Item, item => _ = DownloadItemsAsync([item]))
+                {
+                    XamlRoot = XamlRoot
+                };
                 await dlg.ShowAsync();
                 return;
             }
         }
-        // Other files: download to default download folder
-        await DownloadItemsAsync([row.Item]);
+
+        // 4. Other files: if already downloaded in DefaultDownloadDirectory with matching size, open directly; else download!
+        var localCandidate = Path.Combine(_coordinator.Settings.DefaultDownloadDirectory, tile.Item.Name);
+        if (File.Exists(localCandidate) && new FileInfo(localCandidate).Length == tile.Item.Size)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo(localCandidate) { UseShellExecute = true });
+                return;
+            }
+            catch { }
+        }
+        await DownloadItemsAsync([tile.Item]);
     }
 
     private async void UploadFiles_Click(object sender, RoutedEventArgs e)
@@ -181,10 +433,7 @@ public sealed partial class FileBrowserPage : Page
     }
 
     private async void DownloadSelected_Click(object sender, RoutedEventArgs e)
-    {
-        var items = FilesListView.SelectedItems.OfType<FileRowViewModel>().Select(r => r.Item).ToList();
-        await DownloadItemsAsync(items);
-    }
+        => await DownloadItemsAsync(GetSelectedItems());
 
     private async Task DownloadItemsAsync(IReadOnlyList<RemoteFileItem> items)
     {
@@ -197,21 +446,21 @@ public sealed partial class FileBrowserPage : Page
             await _coordinator.TransferEngine.EnqueueDownloadAsync(site.Id, item.Path, dest, item.Size);
             count++;
         }
-        if (count > 0) _coordinator.PostInfo($"已将 {count} 个文件加入下载队列 → {_coordinator.Settings.DefaultDownloadDirectory}");
+        if (count > 0) _coordinator.PostInfo($"已将 {count} 个文件加入下载队列 → {_coordinator.Settings.DefaultDownloadDirectory}（完成后可在传输中心双击打开或右键定位目录）");
     }
 
     private async void ShareSelected_Click(object sender, RoutedEventArgs e)
     {
-        if (_coordinator.SelectedSite is not { } site || FilesListView.SelectedItem is not FileRowViewModel row) return;
+        if (_coordinator.SelectedSite is not { } site || GetPrimarySelectedTile() is not { } row) return;
         var pwdBox = new PasswordBox { PlaceholderText = "可选：设置分享提取密码" };
-        var daysBox = new NumberBox { Header = "有效期（小时，0 为永久）", Minimum = 0, Maximum = 8760, Value = 24 };
+        var hoursBox = new NumberBox { Header = "有效期（小时，0 为永久）", Minimum = 0, Maximum = 8760, Value = 24 };
         var maxDlBox = new NumberBox { Header = "最大下载次数（0 为不限）", Minimum = 0, Maximum = 10000, Value = 0 };
         var directCheck = new CheckBox { Content = "优先使用网盘直链（无密码/过期限制时）" };
 
         var panel = new StackPanel { Spacing = 10 };
         panel.Children.Add(new TextBlock { Text = $"分享对象：{row.Item.Path}", TextWrapping = TextWrapping.Wrap });
         panel.Children.Add(pwdBox);
-        panel.Children.Add(daysBox);
+        panel.Children.Add(hoursBox);
         panel.Children.Add(maxDlBox);
         panel.Children.Add(directCheck);
 
@@ -228,7 +477,7 @@ public sealed partial class FileBrowserPage : Page
 
         try
         {
-            var expires = daysBox.Value > 0 ? TimeSpan.FromHours(daysBox.Value) : (TimeSpan?)null;
+            var expires = hoursBox.Value > 0 ? TimeSpan.FromHours(hoursBox.Value) : (TimeSpan?)null;
             var result = await _coordinator.ShareService.CreateShareAsync(
                 new ShareCreationRequest(site, row.Item, pwdBox.Password, expires, (int)maxDlBox.Value, true, directCheck.IsChecked == true),
                 _coordinator.Settings);
@@ -246,7 +495,7 @@ public sealed partial class FileBrowserPage : Page
     private async void RenameSelected_Click(object sender, RoutedEventArgs e)
     {
         if (_coordinator.SelectedSite is not { } site || _coordinator.GetClient(site.Id) is not { } client) return;
-        if (FilesListView.SelectedItem is not FileRowViewModel row) return;
+        if (GetPrimarySelectedTile() is not { } row) return;
         var box = new TextBox { Text = row.Item.Name };
         var dlg = new ContentDialog
         {
@@ -270,7 +519,7 @@ public sealed partial class FileBrowserPage : Page
     private async void DeleteSelected_Click(object sender, RoutedEventArgs e)
     {
         if (_coordinator.SelectedSite is not { } site || _coordinator.GetClient(site.Id) is not { } client) return;
-        var items = FilesListView.SelectedItems.OfType<FileRowViewModel>().Select(r => r.Item).ToList();
+        var items = GetSelectedItems();
         if (items.Count == 0) return;
 
         var dlg = new ContentDialog

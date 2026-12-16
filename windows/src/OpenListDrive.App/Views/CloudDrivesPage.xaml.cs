@@ -29,9 +29,10 @@ public sealed partial class CloudDrivesPage : Page
 
     private void RefreshUi()
     {
+        _coordinator.VirtualDriveManager.RefreshWinFspDetection();
         WinFspStatusText.Text = _coordinator.VirtualDriveManager.IsWinFspAvailable
-            ? $"已检测到官方已签名 WinFsp 驱动 ({_coordinator.VirtualDriveManager.WinFspVersion}) — 支持高性能随机读取、视频进度拖动与只读/缓存挂载"
-            : "尚未安装官方 WinFsp 驱动（当前可使用系统 WebDAV 兼容盘符映射；推荐安装官方签名 WinFsp 获得最佳体验）";
+            ? $"已检测到官方已签名 WinFsp 驱动 ({_coordinator.VirtualDriveManager.WinFspVersion ?? "已安装"}) — 支持在「此电脑」挂载真实独立盘符、随机读取与视频拖动"
+            : "尚未检测到官方已签名 WinFsp 驱动 — 请先点击右侧「一键安装官方 WinFsp (winget)」安装后即可挂载独立虚拟盘符";
         InstallWinFspBtn.Visibility = _coordinator.VirtualDriveManager.IsWinFspAvailable ? Visibility.Collapsed : Visibility.Visible;
 
         CloudRootsList.ItemsSource = _coordinator.CloudSyncRoots.Select(r =>
@@ -64,10 +65,17 @@ public sealed partial class CloudDrivesPage : Page
             _coordinator.PostError("请先连接一个 OpenList 站点");
             return;
         }
+        var drives = await _coordinator.GetConfiguredCloudDrivesAsync(site.Id);
         var defaultPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "OpenList Drive");
         var nameBox = new TextBox { Header = "显示名称", Text = $"OpenList Drive ({site.Name})" };
         var localBox = new TextBox { Header = "本地云盘根目录路径", Text = defaultPath };
-        var remoteBox = new TextBox { Header = "云端挂载路径", Text = "/" };
+        var driveCombo = new ComboBox
+        {
+            Header = "选择要挂载的云盘路径",
+            ItemsSource = drives.Select(d => d.DisplayName).ToList(),
+            SelectedIndex = 0,
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
 
         var pickBtn = new Button { Content = "浏览本地目录…" };
         pickBtn.Click += async (_, _) =>
@@ -76,11 +84,11 @@ public sealed partial class CloudDrivesPage : Page
             if (!string.IsNullOrEmpty(picked)) localBox.Text = picked;
         };
 
-        var panel = new StackPanel { Spacing = 10 };
+        var panel = new StackPanel { Spacing = 10, Width = 440 };
         panel.Children.Add(nameBox);
         panel.Children.Add(localBox);
         panel.Children.Add(pickBtn);
-        panel.Children.Add(remoteBox);
+        panel.Children.Add(driveCombo);
 
         var dlg = new ContentDialog
         {
@@ -93,12 +101,14 @@ public sealed partial class CloudDrivesPage : Page
         };
         if (await dlg.ShowAsync() != ContentDialogResult.Primary) return;
 
+        var remotePath = (driveCombo.SelectedIndex >= 0 && driveCombo.SelectedIndex < drives.Count)
+            ? drives[driveCombo.SelectedIndex].MountPath : "/";
         var cfg = new CloudSyncRootConfig
         {
             SiteId = site.Id,
             DisplayName = string.IsNullOrWhiteSpace(nameBox.Text) ? "OpenList Drive" : nameBox.Text.Trim(),
             LocalRootPath = localBox.Text.Trim(),
-            RemoteRootPath = string.IsNullOrWhiteSpace(remoteBox.Text) ? "/" : remoteBox.Text.Trim(),
+            RemoteRootPath = remotePath,
             Enabled = true,
             AutoConnectOnLaunch = true
         };
@@ -108,7 +118,12 @@ public sealed partial class CloudDrivesPage : Page
     private void OpenSelectedCloudRoot_Click(object sender, RoutedEventArgs e)
     {
         if (CloudRootsList.SelectedItem is CloudRootRowVm row)
-            AppCoordinator.OpenPathInExplorer(row.Config.LocalRootPath);
+        {
+            if (Directory.Exists(row.Config.LocalRootPath))
+                AppCoordinator.OpenPathInExplorer(row.Config.LocalRootPath);
+            else
+                _coordinator.PostError($"云盘根目录不存在：{row.Config.LocalRootPath}");
+        }
     }
 
     private async void RemoveSelectedCloudRoot_Click(object sender, RoutedEventArgs e)
@@ -124,28 +139,36 @@ public sealed partial class CloudDrivesPage : Page
             _coordinator.PostError("请先连接一个 OpenList 站点");
             return;
         }
+        var drives = await _coordinator.GetConfiguredCloudDrivesAsync(site.Id);
         var letters = VirtualDriveManager.GetAvailableDriveLetters();
         var letterCombo = new ComboBox
         {
             Header = "选择盘符",
             ItemsSource = letters.Select(c => $"{c}:").ToList(),
-            SelectedIndex = 0
+            SelectedIndex = 0,
+            HorizontalAlignment = HorizontalAlignment.Stretch
         };
         var labelBox = new TextBox { Header = "卷标名称", Text = $"OpenList ({site.Name})" };
-        var remoteBox = new TextBox { Header = "云端挂载路径", Text = "/" };
+        var driveCombo = new ComboBox
+        {
+            Header = "选择已配置的云盘路径",
+            ItemsSource = drives.Select(d => d.DisplayName).ToList(),
+            SelectedIndex = drives.Count > 1 ? 1 : 0,
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
         var readOnlyCheck = new CheckBox { Content = "只读挂载（保护云端重要资料）" };
         var autoMountCheck = new CheckBox { Content = "登录后自动挂载", IsChecked = true };
 
-        var panel = new StackPanel { Spacing = 10 };
+        var panel = new StackPanel { Spacing = 10, Width = 440 };
         panel.Children.Add(letterCombo);
         panel.Children.Add(labelBox);
-        panel.Children.Add(remoteBox);
+        panel.Children.Add(driveCombo);
         panel.Children.Add(readOnlyCheck);
         panel.Children.Add(autoMountCheck);
 
         var dlg = new ContentDialog
         {
-            Title = "挂载独立虚拟磁盘",
+            Title = "挂载独立虚拟磁盘 (WinFsp)",
             Content = panel,
             PrimaryButtonText = "立即挂载",
             CloseButtonText = "取消",
@@ -155,12 +178,14 @@ public sealed partial class CloudDrivesPage : Page
         if (await dlg.ShowAsync() != ContentDialogResult.Primary) return;
 
         var chosenLetter = (letterCombo.SelectedItem as string)?[0] ?? 'O';
+        var chosenRemote = (driveCombo.SelectedIndex >= 0 && driveCombo.SelectedIndex < drives.Count)
+            ? drives[driveCombo.SelectedIndex].MountPath : "/";
         var cfg = new VirtualDriveMountConfig
         {
             SiteId = site.Id,
             DriveLetter = chosenLetter,
             VolumeLabel = string.IsNullOrWhiteSpace(labelBox.Text) ? "OpenList Drive" : labelBox.Text.Trim(),
-            RemoteRootPath = string.IsNullOrWhiteSpace(remoteBox.Text) ? "/" : remoteBox.Text.Trim(),
+            RemoteRootPath = chosenRemote,
             ReadOnly = readOnlyCheck.IsChecked == true,
             AutoMountOnLaunch = autoMountCheck.IsChecked == true
         };
@@ -169,8 +194,14 @@ public sealed partial class CloudDrivesPage : Page
 
     private void OpenSelectedVirtualDrive_Click(object sender, RoutedEventArgs e)
     {
-        if (VirtualDrivesList.SelectedItem is VirtualDriveRowVm row)
-            AppCoordinator.OpenPathInExplorer($"{row.Config.DriveLetter}:\\");
+        if (VirtualDrivesList.SelectedItem is not VirtualDriveRowVm row) return;
+        var rootPath = $"{row.Config.DriveLetter}:\\";
+        if (!_coordinator.VirtualDriveManager.IsMounted(row.Config.Id) || !Directory.Exists(rootPath))
+        {
+            _coordinator.PostError($"虚拟磁盘 {rootPath} 尚未成功挂载（请先确认已安装官方 WinFsp 并点击「挂载所选」）。");
+            return;
+        }
+        AppCoordinator.OpenPathInExplorer(rootPath);
     }
 
     private async void MountSelectedVirtualDrive_Click(object sender, RoutedEventArgs e)
@@ -185,12 +216,28 @@ public sealed partial class CloudDrivesPage : Page
             await _coordinator.UnmountVirtualDriveAsync(row.Config.Id);
     }
 
+    private void RefreshWinFsp_Click(object sender, RoutedEventArgs e)
+    {
+        _coordinator.VirtualDriveManager.RefreshWinFspDetection();
+        RefreshUi();
+        _coordinator.PostInfo(_coordinator.VirtualDriveManager.IsWinFspAvailable
+            ? $"已检测到 WinFsp 驱动 ({_coordinator.VirtualDriveManager.WinFspVersion ?? "可用"})"
+            : "尚未检测到 WinFsp 驱动，安装完成后请再次点击刷新");
+    }
+
     private void InstallWinFsp_Click(object sender, RoutedEventArgs e)
     {
         try
         {
-            Process.Start(new ProcessStartInfo("https://winfsp.dev/rel/") { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo("cmd.exe", "/c winget install --id WinFsp.WinFsp -e --accept-source-agreements --accept-package-agreements & pause")
+            {
+                UseShellExecute = true
+            });
+            _coordinator.PostInfo("已启动官方 WinFsp 安装窗口，安装完成后点击「刷新驱动状态」即可挂载虚拟磁盘");
         }
-        catch { }
+        catch
+        {
+            try { Process.Start(new ProcessStartInfo("https://winfsp.dev/rel/") { UseShellExecute = true }); } catch { }
+        }
     }
 }
