@@ -21,12 +21,15 @@ public sealed class TransferEngine
     private readonly ConcurrentDictionary<Guid, WebDavClient> _webdavClients = new();
     private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _activeCts = new();
     private readonly ConcurrentDictionary<Guid, TransferTaskRecord> _tasks = new();
+    private readonly ConcurrentDictionary<Guid, Func<RemoteFileItem?, Task>> _completionCallbacks = new();
+    private readonly ConcurrentDictionary<Guid, string> _cleanupFilesOnComplete = new();
     private readonly SemaphoreSlim _schedulerGate = new(1, 1);
 
     private readonly BandwidthThrottle _uploadThrottle = new(0);
     private readonly BandwidthThrottle _downloadThrottle = new(0);
     private int _maxConcurrent = 4;
     private bool _verifyChecksums = true;
+    private long _lastProgressNotifyTicks;
 
     public event Action<IReadOnlyList<TransferTaskRecord>>? TransfersUpdated;
     public event Action<TransferTaskRecord>? TransferCompleted;
@@ -75,24 +78,107 @@ public sealed class TransferEngine
         return (up, down);
     }
 
-    public async Task<TransferTaskRecord> EnqueueUploadAsync(string localPath, Guid destinationSiteId, string remotePath, int priority = 0)
+    public async Task<TransferTaskRecord> EnqueueUploadAsync(
+        string localPath,
+        Guid destinationSiteId,
+        string remotePath,
+        int priority = 0,
+        TransferOrigin origin = TransferOrigin.FileBrowser,
+        string? originDetail = null,
+        bool deleteLocalSourceOnComplete = false,
+        Func<RemoteFileItem?, Task>? onCompleted = null)
     {
+        var normRemote = OpenListPath.Normalize(remotePath);
+        // Deduplicate active/queued uploads to the exact same remote destination (prevents double-upload on FileSystemWatcher bursts)
+        var existing = _tasks.Values.FirstOrDefault(t =>
+            t.Kind == TransferKind.Upload
+            && t.DestinationSiteId == destinationSiteId
+            && t.DestinationPath.Equals(normRemote, StringComparison.Ordinal)
+            && t.State is TransferState.Queued or TransferState.Running or TransferState.Verifying);
+        if (existing is not null) return existing;
+
         var size = File.Exists(localPath) ? new FileInfo(localPath).Length : 0;
         var task = new TransferTaskRecord
         {
             Kind = TransferKind.Upload,
-            FileName = Path.GetFileName(localPath),
+            Origin = origin,
+            OriginDetail = originDetail,
+            FileName = OpenListPath.Basename(normRemote),
             SourcePath = localPath,
             DestinationSiteId = destinationSiteId,
-            DestinationPath = OpenListPath.Normalize(remotePath),
+            DestinationPath = normRemote,
             TotalBytes = size,
             Priority = priority
         };
+        if (deleteLocalSourceOnComplete) _cleanupFilesOnComplete[task.Id] = localPath;
+        if (onCompleted is not null) _completionCallbacks[task.Id] = onCompleted;
         await AddAndPumpAsync(task);
         return task;
     }
 
-    public async Task<int> EnqueueFolderUploadAsync(string localFolder, Guid destinationSiteId, string remoteParentDir, IEnumerable<string> ignorePatterns)
+    /// <summary>
+    /// Registers an externally-driven transfer (e.g. CFAPI on-demand hydration download) so it is 100% visible
+    /// in the unified Task Center, title bar status pill, and system tray speed meter!
+    /// </summary>
+    public TransferTaskRecord BeginExternalTrackedTask(
+        TransferKind kind,
+        TransferOrigin origin,
+        string? originDetail,
+        string fileName,
+        Guid? sourceSiteId,
+        string sourcePath,
+        Guid? destinationSiteId,
+        string destinationPath,
+        long totalBytes)
+    {
+        var task = new TransferTaskRecord
+        {
+            Kind = kind,
+            Origin = origin,
+            OriginDetail = originDetail,
+            FileName = fileName,
+            SourceSiteId = sourceSiteId,
+            SourcePath = sourcePath,
+            DestinationSiteId = destinationSiteId,
+            DestinationPath = destinationPath,
+            TotalBytes = totalBytes,
+            State = TransferState.Running
+        };
+        _tasks[task.Id] = task;
+        NotifyUpdated();
+        return task;
+    }
+
+    public void UpdateExternalTrackedTask(Guid taskId, long completedBytes, long totalBytes, double bps)
+    {
+        if (!_tasks.TryGetValue(taskId, out var task)) return;
+        task.CompletedBytes = completedBytes;
+        if (totalBytes > 0) task.TotalBytes = totalBytes;
+        task.BytesPerSecond = bps;
+        task.UpdatedAt = DateTimeOffset.UtcNow;
+        NotifyUpdatedThrottled();
+    }
+
+    public async Task CompleteExternalTrackedTaskAsync(Guid taskId, bool succeeded, string? errorMessage = null)
+    {
+        if (!_tasks.TryGetValue(taskId, out var task)) return;
+        task.BytesPerSecond = 0;
+        task.State = succeeded ? TransferState.Completed : TransferState.Failed;
+        if (succeeded) task.CompletedBytes = task.TotalBytes;
+        task.ErrorMessage = errorMessage;
+        task.UpdatedAt = DateTimeOffset.UtcNow;
+        await _db.UpsertTransferAsync(task);
+        NotifyUpdated();
+        if (succeeded) TransferCompleted?.Invoke(task);
+    }
+
+    public async Task<int> EnqueueFolderUploadAsync(
+        string localFolder,
+        Guid destinationSiteId,
+        string remoteParentDir,
+        IEnumerable<string> ignorePatterns,
+        TransferOrigin origin = TransferOrigin.FileBrowser,
+        string? originDetail = null)
     {
         var folderName = Path.GetFileName(localFolder.TrimEnd('\\', '/'));
         var remoteRoot = OpenListPath.Join(remoteParentDir, folderName);
@@ -102,7 +188,7 @@ public sealed class TransferEngine
         {
             var rel = Path.GetFullPath(file)[rootFull.Length..].TrimStart('\\', '/').Replace('\\', '/');
             if (IgnoreRuleMatcher.ShouldIgnore(rel, ignorePatterns)) continue;
-            await EnqueueUploadAsync(file, destinationSiteId, OpenListPath.Join(remoteRoot, rel));
+            await EnqueueUploadAsync(file, destinationSiteId, OpenListPath.Join(remoteRoot, rel), origin: origin, originDetail: originDetail);
             count++;
         }
         return count;
@@ -153,11 +239,20 @@ public sealed class TransferEngine
     }
 
     public async Task<TransferTaskRecord> EnqueueCrossDriveAsync(
-        Guid sourceSiteId, string sourcePath, Guid destinationSiteId, string destinationPath, bool deleteSourceAfterVerifiedCopy, long totalBytes)
+        Guid sourceSiteId,
+        string sourcePath,
+        Guid destinationSiteId,
+        string destinationPath,
+        bool deleteSourceAfterVerifiedCopy,
+        long totalBytes,
+        TransferOrigin origin = TransferOrigin.FileBrowser,
+        string? originDetail = null)
     {
         var task = new TransferTaskRecord
         {
             Kind = deleteSourceAfterVerifiedCopy ? TransferKind.CrossDriveMove : TransferKind.CrossDriveCopy,
+            Origin = origin,
+            OriginDetail = originDetail,
             FileName = OpenListPath.Basename(sourcePath),
             SourceSiteId = sourceSiteId,
             SourcePath = OpenListPath.Normalize(sourcePath),
@@ -167,6 +262,54 @@ public sealed class TransferEngine
         };
         await AddAndPumpAsync(task);
         return task;
+    }
+
+    /// <summary>
+    /// Recursively enqueues all files inside a cloud directory for cross-drive copy/move,
+    /// creating matching folders on the destination drive and displaying every file live in the Task Center.
+    /// </summary>
+    public async Task<int> EnqueueCrossDriveFolderAsync(
+        Guid sourceSiteId,
+        string sourceRemoteDir,
+        Guid destinationSiteId,
+        string destinationParentDir,
+        bool deleteSourceAfterVerifiedCopy,
+        TransferOrigin origin = TransferOrigin.FileBrowser,
+        string? originDetail = null,
+        CancellationToken ct = default)
+    {
+        if (!_clients.TryGetValue(sourceSiteId, out var srcClient) || !_clients.TryGetValue(destinationSiteId, out var dstClient))
+            throw new InvalidOperationException("跨网盘复制/迁移需要源站点和目标站点均已连接");
+
+        var normSrcRoot = OpenListPath.Normalize(sourceRemoteDir);
+        var folderName = OpenListPath.Basename(normSrcRoot);
+        var dstRoot = OpenListPath.Join(OpenListPath.Normalize(destinationParentDir), folderName);
+        try { await dstClient.MkdirAsync(dstRoot, ct); } catch { }
+
+        var count = 0;
+        var queue = new Queue<string>();
+        queue.Enqueue(normSrcRoot);
+        while (queue.Count > 0 && !ct.IsCancellationRequested)
+        {
+            var dir = queue.Dequeue();
+            var listing = await srcClient.ListAllEntriesAsync(dir, ct: ct);
+            foreach (var item in listing.Items)
+            {
+                var rel = OpenListPath.RelativePath(item.Path, normSrcRoot) ?? item.Name;
+                var dstPath = OpenListPath.Join(dstRoot, rel);
+                if (item.IsDir)
+                {
+                    try { await dstClient.MkdirAsync(dstPath, ct); } catch { }
+                    queue.Enqueue(item.Path);
+                }
+                else
+                {
+                    await EnqueueCrossDriveAsync(sourceSiteId, item.Path, destinationSiteId, dstPath, deleteSourceAfterVerifiedCopy, item.Size, origin, originDetail);
+                    count++;
+                }
+            }
+        }
+        return count;
     }
 
     public async Task PauseTaskAsync(Guid id)
@@ -282,9 +425,10 @@ public sealed class TransferEngine
                 if (total > 0) task.TotalBytes = total;
                 task.BytesPerSecond = bps;
                 task.UpdatedAt = DateTimeOffset.UtcNow;
-                NotifyUpdated();
+                NotifyUpdatedThrottled();
             }
 
+            RemoteFileItem? confirmedUploadedItem = null;
             switch (task.Kind)
             {
                 case TransferKind.Upload:
@@ -294,7 +438,7 @@ public sealed class TransferEngine
                     {
                         var parent = OpenListPath.Parent(task.DestinationPath);
                         if (parent != "/") { try { await client.MkdirAsync(parent, ct); } catch { } }
-                        await client.UploadFileStreamAsync(task.SourcePath, task.DestinationPath, verifyChecksum: _verifyChecksums, throttle: _uploadThrottle, progress: OnProgress, ct: ct);
+                        confirmedUploadedItem = await client.UploadFileStreamAsync(task.SourcePath, task.DestinationPath, verifyChecksum: _verifyChecksums, throttle: _uploadThrottle, progress: OnProgress, ct: ct);
                     }
                     else if (_webdavClients.TryGetValue(dstSite, out var dav))
                     {
@@ -334,6 +478,8 @@ public sealed class TransferEngine
                         await srcClient.DownloadFileStreamAsync(task.SourcePath, stageFile, verifyChecksum: _verifyChecksums, throttle: _downloadThrottle, progress: OnProgress, ct: ct);
                         task.State = TransferState.Verifying;
                         NotifyUpdated();
+                        var dstParent = OpenListPath.Parent(task.DestinationPath);
+                        if (dstParent != "/") { try { await dstClient.MkdirAsync(dstParent, ct); } catch { } }
                         await dstClient.UploadFileStreamAsync(stageFile, task.DestinationPath, verifyChecksum: _verifyChecksums, throttle: _uploadThrottle, progress: OnProgress, ct: ct);
 
                         // Data-safety invariant: ONLY delete source AFTER destination copy is confirmed!
@@ -356,6 +502,16 @@ public sealed class TransferEngine
             task.ErrorMessage = null;
             task.UpdatedAt = DateTimeOffset.UtcNow;
             await _db.UpsertTransferAsync(task);
+
+            if (_cleanupFilesOnComplete.TryRemove(task.Id, out var tempSrc))
+            {
+                try { if (File.Exists(tempSrc)) File.Delete(tempSrc); } catch { }
+            }
+            if (_completionCallbacks.TryRemove(task.Id, out var cb))
+            {
+                try { await cb(confirmedUploadedItem); } catch { }
+            }
+
             NotifyUpdated();
             TransferCompleted?.Invoke(task);
         }
@@ -386,6 +542,15 @@ public sealed class TransferEngine
             _activeCts.TryRemove(task.Id, out _);
             _ = PumpQueueAsync();
         }
+    }
+
+    private void NotifyUpdatedThrottled()
+    {
+        var now = Environment.TickCount64;
+        var prev = Interlocked.Read(ref _lastProgressNotifyTicks);
+        if (now - prev < 250) return;
+        if (Interlocked.CompareExchange(ref _lastProgressNotifyTicks, now, prev) == prev)
+            NotifyUpdated();
     }
 
     private void NotifyUpdated()

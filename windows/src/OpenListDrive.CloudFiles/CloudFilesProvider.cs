@@ -35,6 +35,15 @@ public sealed class CloudFilesProvider : IDisposable
     private readonly CfApiNative.CF_CALLBACK _notifyRenameDelegate;
 
     public event Action<string>? ActivityOccurred;
+    public event Action<CloudActivityEvent>? ActivityRecorded;
+
+    /// <summary>
+    /// Hooks wired by AppCoordinator to route ALL CFAPI uploads & on-demand hydrations into the unified TransferEngine Task Center!
+    /// </summary>
+    public Func<string, Guid, string, TransferOrigin, string?, Func<RemoteFileItem?, Task>?, Task>? EnqueueUploadTaskAsync { get; set; }
+    public Func<TransferKind, TransferOrigin, string?, string, Guid?, string, Guid?, string, long, Guid>? BeginTrackedTransfer { get; set; }
+    public Action<Guid, long, long, double>? UpdateTrackedTransfer { get; set; }
+    public Func<Guid, bool, string?, Task>? CompleteTrackedTransferAsync { get; set; }
 
     private sealed class ActiveConnection
     {
@@ -335,13 +344,31 @@ public sealed class CloudFilesProvider : IDisposable
                 return;
             }
 
+            Guid trackedTaskId = Guid.Empty;
             try
             {
-                ActivityOccurred?.Invoke($"按需水合下载：{OpenListPath.Basename(remotePath)}");
+                var fileName = OpenListPath.Basename(remotePath);
+                ActivityOccurred?.Invoke($"按需水合下载：{fileName}");
+                ActivityRecorded?.Invoke(new CloudActivityEvent(DateTimeOffset.Now, TransferOrigin.CloudFilesApi, "按需下载", remotePath));
                 var item = await client.GetItemAsync(remotePath);
+                if (BeginTrackedTransfer is not null)
+                {
+                    trackedTaskId = BeginTrackedTransfer(
+                        TransferKind.Download,
+                        TransferOrigin.CloudFilesApi,
+                        $"CFAPI · {config.DisplayName}",
+                        fileName,
+                        config.SiteId,
+                        remotePath,
+                        null,
+                        config.LocalRootPath,
+                        reqLength);
+                }
+
                 const int chunkSize = 256 * 1024; // 4096-byte aligned!
                 var buffer = new byte[chunkSize];
                 long transferred = 0;
+                var startAt = DateTimeOffset.UtcNow;
 
                 while (transferred < reqLength)
                 {
@@ -373,18 +400,28 @@ public sealed class CloudFilesProvider : IDisposable
                         if (hr != CfApiNative.S_OK)
                         {
                             DiagnosticLogger.Shared.Error("CloudFiles", $"CfExecute(TRANSFER_DATA) HR=0x{hr:X8} for '{remotePath}'");
-                            break;
+                            if (trackedTaskId != Guid.Empty && CompleteTrackedTransferAsync is not null)
+                                await CompleteTrackedTransferAsync(trackedTaskId, false, $"下载中断 (0x{hr:X8})");
+                            return;
                         }
                     }
                     finally { Marshal.FreeHGlobal(nativeBuf); }
 
                     transferred += read;
+                    var elapsed = Math.Max(0.05, (DateTimeOffset.UtcNow - startAt).TotalSeconds);
+                    if (trackedTaskId != Guid.Empty)
+                        UpdateTrackedTransfer?.Invoke(trackedTaskId, transferred, reqLength, transferred / elapsed);
                     _ = CfApiNative.CfReportProviderProgress(connKey, txKey, reqLength, transferred);
                 }
+
+                if (trackedTaskId != Guid.Empty && CompleteTrackedTransferAsync is not null)
+                    await CompleteTrackedTransferAsync(trackedTaskId, true, null);
             }
             catch (Exception ex)
             {
                 DiagnosticLogger.Shared.Error("CloudFiles", $"FETCH_DATA failed for {remotePath}: {ex.Message}");
+                if (trackedTaskId != Guid.Empty && CompleteTrackedTransferAsync is not null)
+                    await CompleteTrackedTransferAsync(trackedTaskId, false, ex.Message);
                 CompleteTransferDataWithError(connKey, txKey, reqKey, reqOffset, reqLength, unchecked((int)0x80070005));
             }
         });
@@ -426,27 +463,42 @@ public sealed class CloudFilesProvider : IDisposable
 
                     var client = _clientResolver(config.SiteId);
                     if (client is null) return;
-                    try { await client.MkdirAsync(remotePath); } catch { }
+                    try
+                    {
+                        await client.MkdirAsync(remotePath);
+                        ActivityRecorded?.Invoke(new CloudActivityEvent(DateTimeOffset.Now, TransferOrigin.CloudFilesApi, "新建云端目录", remotePath));
+                    }
+                    catch { }
+
+                    // Also enqueue any files already copied inside the dragged folder!
+                    try
+                    {
+                        foreach (var childFile in Directory.EnumerateFiles(fullLocalPath, "*", SearchOption.AllDirectories))
+                            ScheduleNewLocalItemUpload(config, childFile);
+                    }
+                    catch { }
                     return;
                 }
 
                 if (!File.Exists(fullLocalPath)) return;
                 var fileAttr = (uint)File.GetAttributes(fullLocalPath);
-                // Ignore pure cloud-only unhydrated placeholders (ReparsePoint + Offline/RecallOnDataAccess)
+                // Ignore pure cloud-only unhydrated placeholders (RecallOnDataAccess = 0x00400000)
                 if ((fileAttr & 0x00400000) != 0) return;
 
-                // Wait until Explorer finishes writing the copied file (retry up to 12 times)
-                for (var attempt = 0; attempt < 12; attempt++)
+                // Wait until Windows Explorer finishes copying all bytes (checks BOTH unlock AND file-size stability!)
+                long lastLen = -1;
+                for (var attempt = 0; attempt < 30; attempt++)
                 {
+                    if (!File.Exists(fullLocalPath)) return;
                     try
                     {
-                        await using var probe = new FileStream(fullLocalPath, FileMode.Open, FileAccess.Read, FileShare.Read);
-                        break;
+                        var len = new FileInfo(fullLocalPath).Length;
+                        await using (var probe = new FileStream(fullLocalPath, FileMode.Open, FileAccess.Read, FileShare.Read)) { }
+                        if (len == lastLen) break;
+                        lastLen = len;
                     }
-                    catch (IOException)
-                    {
-                        await Task.Delay(500);
-                    }
+                    catch (IOException) { }
+                    await Task.Delay(500);
                 }
 
                 await UploadLocalFileAndMarkInSyncAsync(config, fullLocalPath, remotePath);
@@ -474,47 +526,68 @@ public sealed class CloudFilesProvider : IDisposable
                 && Math.Abs((fi.LastWriteTimeUtc - existing.LocalModified.Value.UtcDateTime).TotalSeconds) < 1.5)
                 return;
 
-            DiagnosticLogger.Shared.Info("CloudFiles", $"Uploading local CFAPI file '{fullLocalPath}' -> '{remotePath}' ({fi.Length} bytes)");
-            ActivityOccurred?.Invoke($"正在上传云盘文件：{fi.Name}");
-            var confirmed = await client.UploadFileStreamAsync(fullLocalPath, remotePath);
+            DiagnosticLogger.Shared.Info("CloudFiles", $"Enqueuing CFAPI upload '{fullLocalPath}' -> '{remotePath}' ({fi.Length} bytes)");
+            ActivityOccurred?.Invoke($"已加入上传任务：{fi.Name}");
+            ActivityRecorded?.Invoke(new CloudActivityEvent(DateTimeOffset.Now, TransferOrigin.CloudFilesApi, "加入上传队列", $"{fi.Name} → {remotePath}"));
 
-            try
+            async Task OnUploadConfirmedAsync(RemoteFileItem? confirmed)
             {
-                using var h = OpenPlaceholderHandle(fullLocalPath);
-                var idBytes = Encoding.UTF8.GetBytes(confirmed.Path);
-                var idPtr = Marshal.AllocHGlobal(idBytes.Length);
+                if (confirmed is null) return;
                 try
                 {
-                    Marshal.Copy(idBytes, 0, idPtr, idBytes.Length);
-                    _ = CfApiNative.CfConvertToPlaceholder(h.DangerousGetHandle(), idPtr, (uint)idBytes.Length, CfApiNative.CF_CONVERT_FLAGS.MARK_IN_SYNC, out _, IntPtr.Zero);
+                    using var h = OpenPlaceholderHandle(fullLocalPath);
+                    var idBytes = Encoding.UTF8.GetBytes(confirmed.Path);
+                    var idPtr = Marshal.AllocHGlobal(idBytes.Length);
+                    try
+                    {
+                        Marshal.Copy(idBytes, 0, idPtr, idBytes.Length);
+                        _ = CfApiNative.CfConvertToPlaceholder(h.DangerousGetHandle(), idPtr, (uint)idBytes.Length, CfApiNative.CF_CONVERT_FLAGS.MARK_IN_SYNC, out _, IntPtr.Zero);
+                    }
+                    finally { Marshal.FreeHGlobal(idPtr); }
+                    _ = CfApiNative.CfSetInSyncState(h.DangerousGetHandle(), CfApiNative.CF_IN_SYNC_STATE.IN_SYNC, CfApiNative.CF_SET_IN_SYNC_FLAGS.NONE, IntPtr.Zero);
                 }
-                finally { Marshal.FreeHGlobal(idPtr); }
-                _ = CfApiNative.CfSetInSyncState(h.DangerousGetHandle(), CfApiNative.CF_IN_SYNC_STATE.IN_SYNC, CfApiNative.CF_SET_IN_SYNC_FLAGS.NONE, IntPtr.Zero);
-            }
-            catch { }
+                catch { }
 
-            await _db.UpsertItemAsync(new IndexedFileRecord
+                await _db.UpsertItemAsync(new IndexedFileRecord
+                {
+                    Id = existing?.Id ?? Guid.NewGuid().ToString(),
+                    SiteId = config.SiteId,
+                    RemotePath = confirmed.Path,
+                    ParentId = "cfapi",
+                    Name = confirmed.Name,
+                    IsDir = false,
+                    Size = confirmed.Size,
+                    RemoteModified = confirmed.Modified,
+                    LocalModified = new DateTimeOffset(fi.LastWriteTimeUtc, TimeSpan.Zero),
+                    ContentVersion = confirmed.ContentVersionFingerprint,
+                    SyncState = SyncItemState.Synced,
+                    LocalCachePath = fullLocalPath,
+                    LastSyncedAt = DateTimeOffset.UtcNow
+                });
+                ActivityRecorded?.Invoke(new CloudActivityEvent(DateTimeOffset.Now, TransferOrigin.CloudFilesApi, "上传并同步完成", confirmed.Path));
+                DiagnosticLogger.Shared.Info("CloudFiles", $"Upload & IN_SYNC complete: '{confirmed.Path}'");
+            }
+
+            if (EnqueueUploadTaskAsync is not null)
             {
-                Id = existing?.Id ?? Guid.NewGuid().ToString(),
-                SiteId = config.SiteId,
-                RemotePath = confirmed.Path,
-                ParentId = "cfapi",
-                Name = confirmed.Name,
-                IsDir = false,
-                Size = confirmed.Size,
-                RemoteModified = confirmed.Modified,
-                LocalModified = new DateTimeOffset(fi.LastWriteTimeUtc, TimeSpan.Zero),
-                ContentVersion = confirmed.ContentVersionFingerprint,
-                SyncState = SyncItemState.Synced,
-                LocalCachePath = fullLocalPath,
-                LastSyncedAt = DateTimeOffset.UtcNow
-            });
-            await _db.ClearLocalIndexAsync(config.SiteId);
-            DiagnosticLogger.Shared.Info("CloudFiles", $"Upload & IN_SYNC complete: '{confirmed.Path}'");
+                // Route through unified TransferEngine so user sees live progress %, MB/s speed, ETA, Pause/Retry!
+                await EnqueueUploadTaskAsync(
+                    fullLocalPath,
+                    config.SiteId,
+                    remotePath,
+                    TransferOrigin.CloudFilesApi,
+                    $"CFAPI · {config.DisplayName}",
+                    OnUploadConfirmedAsync);
+            }
+            else
+            {
+                var confirmed = await client.UploadFileStreamAsync(fullLocalPath, remotePath);
+                await OnUploadConfirmedAsync(confirmed);
+            }
         }
         catch (Exception ex)
         {
-            DiagnosticLogger.Shared.Error("CloudFiles", $"Upload failed for {remotePath}: {ex.Message}");
+            DiagnosticLogger.Shared.Error("CloudFiles", $"Upload enqueue failed for {remotePath}: {ex.Message}");
         }
     }
 
@@ -535,6 +608,7 @@ public sealed class CloudFilesProvider : IDisposable
                 {
                     await client.RemoveAsync(OpenListPath.Parent(remotePath), [OpenListPath.Basename(remotePath)]);
                     ActivityOccurred?.Invoke($"已同步删除云端：{OpenListPath.Basename(remotePath)}");
+                    ActivityRecorded?.Invoke(new CloudActivityEvent(DateTimeOffset.Now, TransferOrigin.CloudFilesApi, "删除云端项目", remotePath));
                 }
                 catch (Exception ex)
                 {
@@ -580,6 +654,7 @@ public sealed class CloudFilesProvider : IDisposable
                     var newName = Path.GetFileName(targetLocal);
                     await client.RenameAsync(remotePath, newName);
                     ActivityOccurred?.Invoke($"已同步重命名：{OpenListPath.Basename(remotePath)} → {newName}");
+                    ActivityRecorded?.Invoke(new CloudActivityEvent(DateTimeOffset.Now, TransferOrigin.CloudFilesApi, "重命名云端项目", $"{OpenListPath.Basename(remotePath)} → {newName}"));
                 }
                 catch (Exception ex)
                 {

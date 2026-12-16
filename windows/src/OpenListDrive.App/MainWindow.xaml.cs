@@ -55,6 +55,14 @@ public sealed partial class MainWindow : Window
             OpenListDrive.Core.Logging.DiagnosticLogger.Shared.Info("Navigation", $"Navigate -> {tag} ({pageType.Name})");
             ContentFrame.Navigate(pageType);
         }
+
+        // Keep sidebar selection highlight in sync when navigated programmatically
+        if (tag != "settings")
+        {
+            var match = NavView.MenuItems.OfType<NavigationViewItem>().FirstOrDefault(i => i.Tag as string == tag);
+            if (match is not null && !ReferenceEquals(NavView.SelectedItem, match))
+                NavView.SelectedItem = match;
+        }
     }
 
     public void HideToTray()
@@ -73,7 +81,39 @@ public sealed partial class MainWindow : Window
 
     private void RefreshChromeState()
     {
-        TitleSyncStatusText.Text = _coordinator.SyncStatusDisplay;
+        var activeTasks = _coordinator.Transfers
+            .Where(t => t.State is TransferState.Running or TransferState.Queued or TransferState.Verifying)
+            .ToList();
+
+        if (activeTasks.Count > 0)
+        {
+            var up = UiHelpers.FormatSpeed(_coordinator.UploadSpeedBps);
+            var dn = UiHelpers.FormatSpeed(_coordinator.DownloadSpeedBps);
+            TitleSyncStatusText.Text = $"执行中 {activeTasks.Count} 项任务 · ↑ {up} ↓ {dn}";
+
+            ActiveTasksBadge.Value = activeTasks.Count;
+            ActiveTasksBadge.Visibility = Visibility.Visible;
+
+            var totalBytes = activeTasks.Sum(t => Math.Max(0, t.TotalBytes));
+            var doneBytes = activeTasks.Sum(t => Math.Max(0, Math.Min(t.CompletedBytes, t.TotalBytes)));
+            var overallPct = totalBytes > 0 ? Math.Clamp((double)doneBytes / totalBytes * 100.0, 0, 100) : 0;
+            var primary = activeTasks.FirstOrDefault(t => t.State == TransferState.Running) ?? activeTasks[0];
+
+            ActiveTasksTitleText.Text = $"正在执行 {activeTasks.Count} 项任务";
+            ActiveTasksPercentText.Text = $"{overallPct:0}%";
+            ActiveTasksDetailText.Text = $"[{primary.OriginDisplayName}] {primary.FileName}";
+            ActiveTasksProgressBar.IsIndeterminate = totalBytes == 0;
+            ActiveTasksProgressBar.Value = overallPct;
+            ActiveTasksSpeedText.Text = $"↑ {up}  •  ↓ {dn}";
+            ActiveTasksFooterCard.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            TitleSyncStatusText.Text = _coordinator.SyncStatusDisplay;
+            ActiveTasksBadge.Visibility = Visibility.Collapsed;
+            ActiveTasksFooterCard.Visibility = Visibility.Collapsed;
+        }
+
         ApplyTheme(_coordinator.Settings.Theme);
 
         _updatingSites = true;
@@ -126,6 +166,9 @@ public sealed partial class MainWindow : Window
 
     private void OpenInExplorer_Click(object sender, RoutedEventArgs e)
         => _coordinator.OpenPrimaryDriveInExplorer();
+
+    private void OpenTaskCenter_Click(object sender, RoutedEventArgs e)
+        => NavigateToTag("transfers");
 
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);

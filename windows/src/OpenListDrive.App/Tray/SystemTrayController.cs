@@ -36,11 +36,13 @@ public sealed class SystemTrayController : IDisposable
     private const uint CMD_SETTINGS = 1007;
     private const uint CMD_EXIT = 1008;
     private const uint CMD_EXPORT_LOGS = 1009;
+    private const uint CMD_OPEN_TASKS = 1010;
 
     private readonly AppCoordinator _coordinator;
     private readonly Action _onShowWindow;
     private readonly Action _onOpenSettings;
     private readonly Action _onExitCompletely;
+    private readonly Action? _onOpenTaskCenter;
 
     private IntPtr _hwnd;
     private WndProcDelegate? _wndProc;
@@ -53,12 +55,14 @@ public sealed class SystemTrayController : IDisposable
         AppCoordinator coordinator,
         Action onShowWindow,
         Action onOpenSettings,
-        Action onExitCompletely)
+        Action onExitCompletely,
+        Action? onOpenTaskCenter = null)
     {
         _coordinator = coordinator;
         _onShowWindow = onShowWindow;
         _onOpenSettings = onOpenSettings;
         _onExitCompletely = onExitCompletely;
+        _onOpenTaskCenter = onOpenTaskCenter;
     }
 
     public void Initialize()
@@ -83,7 +87,10 @@ public sealed class SystemTrayController : IDisposable
     public void UpdateTooltip()
     {
         if (!_iconAdded || _hwnd == IntPtr.Zero) return;
-        var tip = $"OpenList Drive · {_coordinator.SyncStatusDisplay} · 挂载 {_coordinator.VirtualDriveManager.ActiveMounts.Count} 盘";
+        var active = _coordinator.ActiveTransferCount;
+        var tip = active > 0
+            ? $"OpenList Drive · 执行中 {active} 项任务 · ↑ {FormatBytes((long)_coordinator.UploadSpeedBps)}/s"
+            : $"OpenList Drive · {_coordinator.SyncStatusDisplay} · 挂载 {_coordinator.VirtualDriveManager.ActiveMounts.Count} 盘";
         var nid = BuildNotifyIconData(tip);
         Shell_NotifyIconW(NIM_MODIFY, ref nid);
     }
@@ -130,10 +137,12 @@ public sealed class SystemTrayController : IDisposable
         {
             var svcText = _coordinator.LocalServiceState == LocalServiceState.Running ? "本地 OpenList：运行中" : "本地 OpenList：已停止";
             AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, $"状态：{_coordinator.SyncStatusDisplay} | {svcText}");
+            var active = _coordinator.ActiveTransferCount;
             AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0,
-                $"速率：↑ {FormatBytes((long)_coordinator.UploadSpeedBps)}/s  ↓ {FormatBytes((long)_coordinator.DownloadSpeedBps)}/s");
+                $"任务：{active} 项进行中 | ↑ {FormatBytes((long)_coordinator.UploadSpeedBps)}/s  ↓ {FormatBytes((long)_coordinator.DownloadSpeedBps)}/s");
             AppendMenuW(menu, MF_SEPARATOR, 0, "");
             AppendMenuW(menu, MF_STRING, CMD_OPEN, "打开 OpenList Drive 主窗口");
+            AppendMenuW(menu, MF_STRING, CMD_OPEN_TASKS, active > 0 ? $"查看统一任务中心 ({active} 项进行中)" : "查看统一任务中心");
             AppendMenuW(menu, MF_STRING, CMD_OPEN_CLOUD, "在资源管理器中打开云盘 / 同步目录");
             AppendMenuW(menu, MF_SEPARATOR, 0, "");
             AppendMenuW(menu, MF_STRING, CMD_TOGGLE_SYNC, _coordinator.SyncStatus == SyncEngineStatus.PausedByUser ? "恢复同步引擎" : "暂停同步引擎");
@@ -151,6 +160,7 @@ public sealed class SystemTrayController : IDisposable
             switch (cmd)
             {
                 case CMD_OPEN: _onShowWindow(); break;
+                case CMD_OPEN_TASKS: (_onOpenTaskCenter ?? _onShowWindow)(); break;
                 case CMD_OPEN_CLOUD: _coordinator.OpenPrimaryDriveInExplorer(); break;
                 case CMD_TOGGLE_SYNC: _coordinator.TogglePauseSync(); break;
                 case CMD_SYNC_NOW: _ = Task.Run(() => _coordinator.TriggerManualSyncAllAsync()); break;

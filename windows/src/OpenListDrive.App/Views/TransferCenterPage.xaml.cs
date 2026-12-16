@@ -2,22 +2,39 @@ using System.Diagnostics;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using OpenListDrive.App.State;
 using OpenListDrive.Core.Models;
+using Windows.UI;
 
 namespace OpenListDrive.App.Views;
 
 public sealed record TransferRowVm(
     TransferTaskRecord Task,
+    string OriginLabel,
+    SolidColorBrush OriginBrush,
     string Title,
     string StatusBadge,
     double Percent,
     string RouteInfo,
     string SpeedAndEta);
 
+public sealed record CloudActivityRowVm(
+    string OriginShort,
+    SolidColorBrush OriginBrush,
+    string Action,
+    string Detail,
+    string TimeText);
+
 public sealed partial class TransferCenterPage : Page
 {
     private readonly AppCoordinator _coordinator = App.Coordinator;
+
+    private static readonly SolidColorBrush CfApiBrush = new(Color.FromArgb(255, 0, 120, 212));      // Fluent Blue
+    private static readonly SolidColorBrush WinFspBrush = new(Color.FromArgb(255, 116, 77, 169));    // Fluent Purple
+    private static readonly SolidColorBrush BrowserBrush = new(Color.FromArgb(255, 45, 125, 154));   // Teal
+    private static readonly SolidColorBrush SyncBrush = new(Color.FromArgb(255, 16, 124, 16));       // Green
+    private static readonly SolidColorBrush ShellBrush = new(Color.FromArgb(255, 196, 108, 22));     // Amber
 
     public TransferCenterPage()
     {
@@ -32,13 +49,63 @@ public sealed partial class TransferCenterPage : Page
 
     private void OnStateChanged() => DispatcherQueue.TryEnqueue(RefreshUi);
 
+    private void Filter_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (IsLoaded) RefreshUi();
+    }
+
+    private static SolidColorBrush GetOriginBrush(TransferOrigin origin) => origin switch
+    {
+        TransferOrigin.CloudFilesApi => CfApiBrush,
+        TransferOrigin.WinFspVirtualDisk => WinFspBrush,
+        TransferOrigin.FolderSync => SyncBrush,
+        TransferOrigin.ShellMenu => ShellBrush,
+        _ => BrowserBrush
+    };
+
+    private static string GetOriginShort(TransferOrigin origin) => origin switch
+    {
+        TransferOrigin.CloudFilesApi => "CFAPI",
+        TransferOrigin.WinFspVirtualDisk => "WinFsp",
+        TransferOrigin.FolderSync => "目录同步",
+        TransferOrigin.ShellMenu => "右键",
+        _ => "浏览器"
+    };
+
     private void RefreshUi()
     {
         var prevSelectedId = (TransfersListView.SelectedItem as TransferRowVm)?.Task.Id;
-        var activeCount = _coordinator.Transfers.Count(t => t.State is TransferState.Running or TransferState.Queued or TransferState.Verifying);
-        SpeedSummaryText.Text = $"活跃任务：{activeCount}  •  上传：{UiHelpers.FormatSpeed(_coordinator.UploadSpeedBps)}  •  下载：{UiHelpers.FormatSpeed(_coordinator.DownloadSpeedBps)}  •  默认下载目录：{_coordinator.Settings.DefaultDownloadDirectory}";
+        var all = _coordinator.Transfers;
+        var activeCount = all.Count(t => t.State is TransferState.Running or TransferState.Queued or TransferState.Verifying);
+        var cfapiCount = all.Count(t => t.Origin == TransferOrigin.CloudFilesApi && t.State is TransferState.Running or TransferState.Queued or TransferState.Verifying);
+        var winfspCount = all.Count(t => t.Origin == TransferOrigin.WinFspVirtualDisk && t.State is TransferState.Running or TransferState.Queued or TransferState.Verifying);
 
-        var rows = _coordinator.Transfers.Select(t =>
+        SpeedSummaryText.Text = $"活跃任务：{activeCount}（CFAPI：{cfapiCount} · 虚拟磁盘：{winfspCount}）  •  上传：{UiHelpers.FormatSpeed(_coordinator.UploadSpeedBps)}  •  下载：{UiHelpers.FormatSpeed(_coordinator.DownloadSpeedBps)}";
+
+        var statusFilter = (StatusFilterBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "all";
+        var originFilter = (OriginFilterBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "all";
+
+        var filtered = all.Where(t =>
+        {
+            var statusOk = statusFilter switch
+            {
+                "active" => t.State is TransferState.Queued or TransferState.Running or TransferState.Verifying,
+                "completed" => t.State == TransferState.Completed,
+                "issues" => t.State is TransferState.Failed or TransferState.Paused or TransferState.Cancelled,
+                _ => true
+            };
+            var originOk = originFilter switch
+            {
+                "cfapi" => t.Origin == TransferOrigin.CloudFilesApi,
+                "winfsp" => t.Origin == TransferOrigin.WinFspVirtualDisk,
+                "browser" => t.Origin == TransferOrigin.FileBrowser,
+                "sync" => t.Origin is TransferOrigin.FolderSync or TransferOrigin.ShellMenu,
+                _ => true
+            };
+            return statusOk && originOk;
+        }).ToList();
+
+        var rows = filtered.Select(t =>
         {
             var kindText = t.Kind switch
             {
@@ -48,32 +115,51 @@ public sealed partial class TransferCenterPage : Page
                 TransferKind.CrossDriveMove => "跨盘迁移",
                 _ => "传输"
             };
+            var pct = Math.Clamp(t.Progress * 100.0, 0, 100);
             var stateText = t.State switch
             {
                 TransferState.Queued => "排队中",
-                TransferState.Running => "传输中",
-                TransferState.Verifying => "校验中",
+                TransferState.Running => $"传输中 · {pct:0}%",
+                TransferState.Verifying => "校验并确认云端…",
                 TransferState.Paused => "已暂停",
-                TransferState.Completed => "已完成",
+                TransferState.Completed => "已完成 ✓",
                 TransferState.Failed => $"失败：{t.ErrorMessage}",
                 TransferState.Cancelled => "已取消",
                 _ => t.State.ToString()
             };
+            var originBadge = !string.IsNullOrWhiteSpace(t.OriginDetail) ? t.OriginDetail! : t.OriginDisplayName;
             return new TransferRowVm(
                 t,
+                originBadge,
+                GetOriginBrush(t.Origin),
                 $"[{kindText}] {t.FileName}",
                 stateText,
-                t.Progress * 100.0,
+                pct,
                 $"{t.SourcePath}  →  {t.DestinationPath}",
                 $"{UiHelpers.FormatBytes(t.CompletedBytes)} / {UiHelpers.FormatBytes(t.TotalBytes)}  •  {UiHelpers.FormatSpeed(t.BytesPerSecond)}  •  剩余 {UiHelpers.FormatEta(t.EstimatedSecondsRemaining)}");
         }).ToList();
 
         TransfersListView.ItemsSource = rows;
+        EmptyTasksPanel.Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+
         if (prevSelectedId.HasValue)
         {
             var match = rows.FirstOrDefault(r => r.Task.Id == prevSelectedId.Value);
             if (match is not null) TransfersListView.SelectedItem = match;
         }
+
+        // Live cloud activity stream (CFAPI / WinFsp / FileBrowser / Sync mutations)
+        var activities = _coordinator.GetRecentCloudActivitiesSnapshot();
+        var actRows = activities.Take(80).Select(a => new CloudActivityRowVm(
+            GetOriginShort(a.Origin),
+            GetOriginBrush(a.Origin),
+            a.Action,
+            a.Detail,
+            a.Timestamp.ToLocalTime().ToString("HH:mm:ss"))).ToList();
+
+        ActivitiesListView.ItemsSource = actRows;
+        ActivityCountText.Text = $"{activities.Count} 条记录";
+        EmptyActivitiesText.Visibility = actRows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private string? ResolveLocalFilePath(TransferTaskRecord task) => task.Kind switch
@@ -100,7 +186,7 @@ public sealed partial class TransferCenterPage : Page
         var localPath = ResolveLocalFilePath(row.Task);
         if (string.IsNullOrEmpty(localPath) || !File.Exists(localPath))
         {
-            _coordinator.PostError("本地文件尚未下载完成或已被移动");
+            _coordinator.PostError("本地文件尚未下载完成、已为暂存清理文件或已被移动");
             return;
         }
         try
@@ -134,7 +220,7 @@ public sealed partial class TransferCenterPage : Page
                 if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
                     Process.Start(new ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = true });
                 else
-                    _coordinator.PostError("目标下载目录不存在");
+                    _coordinator.PostError("目标本地目录不存在");
             }
         }
         catch (Exception ex)

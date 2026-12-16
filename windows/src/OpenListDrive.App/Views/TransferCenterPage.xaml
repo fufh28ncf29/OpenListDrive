@@ -10,9 +10,10 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
+        <!-- Header & Global Controls -->
         <Grid Grid.Row="0">
-            <StackPanel>
-                <TextBlock Text="传输任务中心" Style="{ThemeResource TitleTextBlockStyle}" />
+            <StackPanel Spacing="2">
+                <TextBlock Text="统一任务中心" Style="{ThemeResource TitleTextBlockStyle}" />
                 <TextBlock x:Name="SpeedSummaryText" Opacity="0.72" FontSize="13" />
             </StackPanel>
             <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" VerticalAlignment="Center">
@@ -25,60 +26,177 @@
             </StackPanel>
         </Grid>
 
-        <TextBlock Grid.Row="1"
-                   FontSize="12"
-                   Opacity="0.68"
-                   Text="提示：双击已下载完成的文件（含 .exe 安装包、视频、文档）可直接打开/运行；右键任意任务可打开所在目录、重试或取消。" />
+        <!-- Unified Filters & Scope Hint -->
+        <Grid Grid.Row="1" ColumnSpacing="10">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
 
-        <Border Grid.Row="2"
-                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                BorderThickness="1"
-                CornerRadius="8"
-                Padding="12">
-            <ListView x:Name="TransfersListView"
-                      SelectionMode="Single"
-                      IsDoubleTapEnabled="True"
-                      DoubleTapped="TransfersListView_DoubleTapped"
-                      RightTapped="TransfersListView_RightTapped">
-                <ListView.ContextFlyout>
-                    <MenuFlyout x:Name="TransferContextMenu">
-                        <MenuFlyoutItem Text="直接打开文件 / 运行" Click="OpenSelectedFile_Click">
-                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8E5;" /></MenuFlyoutItem.Icon>
-                        </MenuFlyoutItem>
-                        <MenuFlyoutItem Text="在资源管理器中显示所在目录" Click="ShowSelectedInExplorer_Click">
-                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xED25;" /></MenuFlyoutItem.Icon>
-                        </MenuFlyoutItem>
-                        <MenuFlyoutSeparator />
-                        <MenuFlyoutItem Text="暂停任务" Click="PauseSelected_Click" />
-                        <MenuFlyoutItem Text="继续 / 重试任务" Click="ResumeSelected_Click" />
-                        <MenuFlyoutItem Text="取消任务" Click="CancelSelected_Click" />
-                    </MenuFlyout>
-                </ListView.ContextFlyout>
-                <ListView.ItemTemplate>
-                    <DataTemplate>
-                        <Grid Padding="6,8" RowSpacing="4" ColumnSpacing="12">
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                            </Grid.RowDefinitions>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
+            <ComboBox x:Name="StatusFilterBox" SelectedIndex="0" MinWidth="136" SelectionChanged="Filter_SelectionChanged">
+                <ComboBoxItem Content="全部状态" Tag="all" />
+                <ComboBoxItem Content="进行中 / 排队" Tag="active" />
+                <ComboBoxItem Content="已完成" Tag="completed" />
+                <ComboBoxItem Content="失败 / 暂停" Tag="issues" />
+            </ComboBox>
 
-                            <TextBlock Text="{Binding Title}" Style="{ThemeResource BodyStrongTextBlockStyle}" TextTrimming="CharacterEllipsis" />
-                            <TextBlock Grid.Column="1" Text="{Binding StatusBadge}" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+            <ComboBox Grid.Column="1" x:Name="OriginFilterBox" SelectedIndex="0" MinWidth="200" SelectionChanged="Filter_SelectionChanged">
+                <ComboBoxItem Content="全部任务来源" Tag="all" />
+                <ComboBoxItem Content="资源管理器云盘 (CFAPI)" Tag="cfapi" />
+                <ComboBoxItem Content="虚拟磁盘 (WinFsp)" Tag="winfsp" />
+                <ComboBoxItem Content="文件浏览器 / 跨盘" Tag="browser" />
+                <ComboBoxItem Content="本地目录同步 / 右键" Tag="sync" />
+            </ComboBox>
 
-                            <ProgressBar Grid.Row="1" Grid.ColumnSpan="2" Minimum="0" Maximum="100" Value="{Binding Percent}" />
+            <TextBlock Grid.Column="2"
+                       VerticalAlignment="Center"
+                       FontSize="12"
+                       Opacity="0.68"
+                       TextWrapping="Wrap"
+                       Text="所有 CFAPI 拖入上传/按需下载、WinFsp 虚拟磁盘写入与云盘内复制粘贴、文件浏览器及同步任务均统一在此显示并同步至 OpenList。" />
+        </Grid>
 
-                            <TextBlock Grid.Row="2" Text="{Binding RouteInfo}" FontSize="11" Opacity="0.68" TextTrimming="CharacterEllipsis" />
-                            <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding SpeedAndEta}" FontSize="11" Opacity="0.78" />
-                        </Grid>
-                    </DataTemplate>
-                </ListView.ItemTemplate>
-            </ListView>
-        </Border>
+        <!-- Main Split: Task Queue (Left) + Live Cloud Activity Stream (Right) -->
+        <Grid Grid.Row="2" ColumnSpacing="14">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="330" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Left: Transfer & Sync Task Queue -->
+            <Border Grid.Column="0"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="12">
+                <Grid>
+                    <ListView x:Name="TransfersListView"
+                              SelectionMode="Single"
+                              IsDoubleTapEnabled="True"
+                              DoubleTapped="TransfersListView_DoubleTapped"
+                              RightTapped="TransfersListView_RightTapped">
+                        <ListView.ContextFlyout>
+                            <MenuFlyout x:Name="TransferContextMenu">
+                                <MenuFlyoutItem Text="直接打开文件 / 运行" Click="OpenSelectedFile_Click">
+                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8E5;" /></MenuFlyoutItem.Icon>
+                                </MenuFlyoutItem>
+                                <MenuFlyoutItem Text="在资源管理器中显示所在目录" Click="ShowSelectedInExplorer_Click">
+                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xED25;" /></MenuFlyoutItem.Icon>
+                                </MenuFlyoutItem>
+                                <MenuFlyoutSeparator />
+                                <MenuFlyoutItem Text="暂停任务" Click="PauseSelected_Click" />
+                                <MenuFlyoutItem Text="继续 / 重试任务" Click="ResumeSelected_Click" />
+                                <MenuFlyoutItem Text="取消任务" Click="CancelSelected_Click" />
+                            </MenuFlyout>
+                        </ListView.ContextFlyout>
+                        <ListView.ItemTemplate>
+                            <DataTemplate>
+                                <Grid Padding="6,8" RowSpacing="5" ColumnSpacing="12">
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                        <Border Background="{Binding OriginBrush}" CornerRadius="4" Padding="7,2" VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding OriginLabel}" FontSize="11" FontWeight="SemiBold" Foreground="White" />
+                                        </Border>
+                                        <TextBlock Text="{Binding Title}"
+                                                   Style="{ThemeResource BodyStrongTextBlockStyle}"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   VerticalAlignment="Center" />
+                                    </StackPanel>
+
+                                    <TextBlock Grid.Column="1"
+                                               Text="{Binding StatusBadge}"
+                                               Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                                               FontWeight="SemiBold"
+                                               VerticalAlignment="Center" />
+
+                                    <ProgressBar Grid.Row="1" Grid.ColumnSpan="2" Minimum="0" Maximum="100" Value="{Binding Percent}" />
+
+                                    <TextBlock Grid.Row="2" Text="{Binding RouteInfo}" FontSize="11" Opacity="0.68" TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding SpeedAndEta}" FontSize="11" Opacity="0.8" />
+                                </Grid>
+                            </DataTemplate>
+                        </ListView.ItemTemplate>
+                    </ListView>
+
+                    <StackPanel x:Name="EmptyTasksPanel"
+                                Visibility="Collapsed"
+                                HorizontalAlignment="Center"
+                                VerticalAlignment="Center"
+                                Spacing="6">
+                        <FontIcon Glyph="&#xE8CB;" FontSize="40" Opacity="0.4" />
+                        <TextBlock Text="当前没有匹配的任务" Style="{ThemeResource SubtitleTextBlockStyle}" HorizontalAlignment="Center" />
+                        <TextBlock Text="向资源管理器云盘 (CFAPI) 或虚拟磁盘 (WinFsp) 拖入、复制文件时，任务会自动出现在此处"
+                                   FontSize="12"
+                                   Opacity="0.65"
+                                   TextAlignment="Center"
+                                   TextWrapping="Wrap"
+                                   MaxWidth="380" />
+                    </StackPanel>
+                </Grid>
+            </Border>
+
+            <!-- Right: Live Cloud Mutation & Sync Activity Stream -->
+            <Border Grid.Column="1"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="12">
+                <Grid RowSpacing="8">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <Grid>
+                        <TextBlock Text="实时云端变更动态" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                        <TextBlock x:Name="ActivityCountText" HorizontalAlignment="Right" FontSize="11" Opacity="0.68" VerticalAlignment="Center" />
+                    </Grid>
+
+                    <ListView Grid.Row="1" x:Name="ActivitiesListView" SelectionMode="None">
+                        <ListView.ItemTemplate>
+                            <DataTemplate>
+                                <StackPanel Padding="2,6" Spacing="3">
+                                    <Grid ColumnSpacing="6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <Border Background="{Binding OriginBrush}" CornerRadius="3" Padding="5,1">
+                                            <TextBlock Text="{Binding OriginShort}" FontSize="10" Foreground="White" FontWeight="SemiBold" />
+                                        </Border>
+                                        <TextBlock Grid.Column="1" Text="{Binding Action}" FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Grid.Column="2" Text="{Binding TimeText}" FontSize="10" Opacity="0.6" VerticalAlignment="Center" />
+                                    </Grid>
+                                    <TextBlock Text="{Binding Detail}" FontSize="11" Opacity="0.72" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                            </DataTemplate>
+                        </ListView.ItemTemplate>
+                    </ListView>
+
+                    <TextBlock x:Name="EmptyActivitiesText"
+                               Grid.Row="1"
+                               Visibility="Collapsed"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center"
+                               TextAlignment="Center"
+                               FontSize="12"
+                               Opacity="0.6"
+                               Text="暂无云端变更记录&#x0a;CFAPI / WinFsp 的新建、上传、复制、重命名与删除均会实时记录" />
+                </Grid>
+            </Border>
+        </Grid>
     </Grid>
 </Page>

@@ -527,6 +527,87 @@ public sealed partial class FileBrowserPage : Page
         catch (Exception ex) { _coordinator.PostError($"创建分享失败：{ex.Message}"); }
     }
 
+    private async void CopyToCloudDrive_Click(object sender, RoutedEventArgs e)
+        => await TransferSelectedToCloudDriveAsync(move: false);
+
+    private async void MoveToCloudDrive_Click(object sender, RoutedEventArgs e)
+        => await TransferSelectedToCloudDriveAsync(move: true);
+
+    private async Task TransferSelectedToCloudDriveAsync(bool move)
+    {
+        if (_coordinator.SelectedSite is not { } srcSite) return;
+        var items = GetSelectedItems();
+        if (items.Count == 0) return;
+
+        var drives = await _coordinator.GetConfiguredCloudDrivesAsync(srcSite.Id);
+        var driveCombo = new ComboBox
+        {
+            Header = "选择目标云盘（已自动读取配置好的存储挂载点）",
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            ItemsSource = drives.Select(d => d.DisplayName).ToList(),
+            SelectedIndex = drives.Count > 1 ? 1 : 0
+        };
+        var subFolderBox = new TextBox
+        {
+            Header = "可选子目录（留空则直接放入所选云盘根目录）",
+            PlaceholderText = "例如：备份/2026"
+        };
+
+        var panel = new StackPanel { Spacing = 10 };
+        panel.Children.Add(new TextBlock
+        {
+            Text = $"已选择 {items.Count} 个项目（支持文件与整个文件夹递归{(move ? "迁移" : "复制")}，任务进度将在「任务中心」实时展示）。",
+            TextWrapping = TextWrapping.Wrap,
+            Opacity = 0.8
+        });
+        panel.Children.Add(driveCombo);
+        panel.Children.Add(subFolderBox);
+
+        var dlg = new ContentDialog
+        {
+            Title = move ? "移动到其他云盘" : "复制到其他云盘",
+            Content = panel,
+            PrimaryButtonText = move ? "开始迁移" : "开始复制",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = XamlRoot
+        };
+        if (await dlg.ShowAsync() != ContentDialogResult.Primary || driveCombo.SelectedIndex < 0) return;
+
+        var baseMount = drives[driveCombo.SelectedIndex].MountPath;
+        var sub = subFolderBox.Text.Trim().Trim('/');
+        var targetParent = string.IsNullOrEmpty(sub) ? baseMount : OpenListPath.Join(baseMount, sub);
+
+        try
+        {
+            var queued = 0;
+            foreach (var item in items)
+            {
+                if (item.IsDir)
+                {
+                    queued += await _coordinator.TransferEngine.EnqueueCrossDriveFolderAsync(
+                        srcSite.Id, item.Path, srcSite.Id, targetParent, deleteSourceAfterVerifiedCopy: move,
+                        origin: TransferOrigin.FileBrowser,
+                        originDetail: move ? $"跨盘迁移 → {baseMount}" : $"跨盘复制 → {baseMount}");
+                }
+                else
+                {
+                    await _coordinator.TransferEngine.EnqueueCrossDriveAsync(
+                        srcSite.Id, item.Path, srcSite.Id, OpenListPath.Join(targetParent, item.Name),
+                        deleteSourceAfterVerifiedCopy: move, totalBytes: item.Size,
+                        origin: TransferOrigin.FileBrowser,
+                        originDetail: move ? $"跨盘迁移 → {baseMount}" : $"跨盘复制 → {baseMount}");
+                    queued++;
+                }
+            }
+            _coordinator.PostInfo($"已将 {queued} 个文件加入「任务中心」{(move ? "跨盘迁移" : "跨盘复制")}队列 → {targetParent}");
+        }
+        catch (Exception ex)
+        {
+            _coordinator.PostError($"创建跨盘任务失败：{ex.Message}");
+        }
+    }
+
     private async void RenameSelected_Click(object sender, RoutedEventArgs e)
     {
         if (_coordinator.SelectedSite is not { } site || _coordinator.GetClient(site.Id) is not { } client) return;

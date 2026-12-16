@@ -81,6 +81,9 @@ public sealed class AppCoordinator
     public List<VirtualDriveMountConfig> VirtualDriveMounts { get; private set; } = [];
     public List<ShareRecord> ShareHistory { get; private set; } = [];
     public List<AuditLogEntry> AuditLogs { get; private set; } = [];
+    public List<CloudActivityEvent> RecentCloudActivities { get; } = [];
+
+    public int ActiveTransferCount => Transfers.Count(t => t.State is TransferState.Queued or TransferState.Running or TransferState.Verifying);
 
     public string? BannerInfo { get; set; }
     public string? BannerError { get; set; }
@@ -122,6 +125,102 @@ public sealed class AppCoordinator
         // Wire mutual-exclusion providers so FolderSync NEVER overlaps CFAPI Sync Roots or WinFsp Virtual Drives!
         SyncEngine.CloudSyncRootPathsProvider = () => CloudSyncRoots.Where(r => r.Enabled).Select(r => r.LocalRootPath);
         SyncEngine.MountedVirtualDriveLettersProvider = () => VirtualDriveManager.MountedDriveLetters;
+
+        // Wire ALL Cloud Files API (CFAPI) & WinFsp Virtual Disk mutations directly into the Unified TransferEngine Task Center!
+        CloudFilesProvider.EnqueueUploadTaskAsync = async (localPath, siteId, remotePath, origin, detail, onDone) =>
+        {
+            await TransferEngine.EnqueueUploadAsync(
+                localPath,
+                siteId,
+                remotePath,
+                priority: 1,
+                origin: origin,
+                originDetail: detail,
+                deleteLocalSourceOnComplete: false,
+                onCompleted: onDone);
+        };
+        CloudFilesProvider.BeginTrackedTransfer = (kind, origin, detail, fileName, srcSite, srcPath, dstSite, dstPath, totalBytes)
+            => TransferEngine.BeginExternalTrackedTask(kind, origin, detail, fileName, srcSite, srcPath, dstSite, dstPath, totalBytes).Id;
+        CloudFilesProvider.UpdateTrackedTransfer = (taskId, done, total, bps)
+            => TransferEngine.UpdateExternalTrackedTask(taskId, done, total, bps);
+        CloudFilesProvider.CompleteTrackedTransferAsync = (taskId, ok, err)
+            => TransferEngine.CompleteExternalTrackedTaskAsync(taskId, ok, err);
+        CloudFilesProvider.ActivityRecorded += RecordCloudActivity;
+
+        VirtualDriveManager.EnqueueUploadTaskAsync = async (localPath, siteId, remotePath, origin, detail, deleteSrcAfter, onDone) =>
+        {
+            await TransferEngine.EnqueueUploadAsync(
+                localPath,
+                siteId,
+                remotePath,
+                priority: 1,
+                origin: origin,
+                originDetail: detail,
+                deleteLocalSourceOnComplete: deleteSrcAfter,
+                onCompleted: onDone);
+        };
+        VirtualDriveManager.ActivityRecorded += RecordCloudActivity;
+    }
+
+    public void RecordCloudActivity(CloudActivityEvent ev)
+    {
+        lock (RecentCloudActivities)
+        {
+            RecentCloudActivities.Insert(0, ev);
+            if (RecentCloudActivities.Count > 150)
+                RecentCloudActivities.RemoveRange(150, RecentCloudActivities.Count - 150);
+        }
+        RaiseStateChanged();
+    }
+
+    public IReadOnlyList<CloudActivityEvent> GetRecentCloudActivitiesSnapshot()
+    {
+        lock (RecentCloudActivities) return RecentCloudActivities.ToList();
+    }
+
+    private void OnTransferCompleted(TransferTaskRecord task)
+    {
+        try
+        {
+            if (task.DestinationSiteId is { } dstSiteId && !string.IsNullOrEmpty(task.DestinationPath))
+            {
+                var dstParent = OpenListPath.Parent(task.DestinationPath);
+                _memDirCache.TryRemove($"{dstSiteId:D}::{dstParent}", out _);
+                foreach (var mount in VirtualDriveManager.ActiveMounts.Where(m => m.Config.SiteId == dstSiteId))
+                    mount.FileSystem.InvalidateRemoteParent(task.DestinationPath);
+
+                if (SelectedSiteId == dstSiteId && OpenListPath.Normalize(CurrentPath) == dstParent)
+                    _ = LoadDirectoryAsync(CurrentPath, recordHistory: false, refresh: true);
+            }
+
+            if (task.Kind == TransferKind.CrossDriveMove && task.SourceSiteId is { } srcSiteId && !string.IsNullOrEmpty(task.SourcePath))
+            {
+                var srcParent = OpenListPath.Parent(task.SourcePath);
+                _memDirCache.TryRemove($"{srcSiteId:D}::{srcParent}", out _);
+                foreach (var mount in VirtualDriveManager.ActiveMounts.Where(m => m.Config.SiteId == srcSiteId))
+                    mount.FileSystem.InvalidateRemoteParent(task.SourcePath);
+
+                if (SelectedSiteId == srcSiteId && OpenListPath.Normalize(CurrentPath) == srcParent)
+                    _ = LoadDirectoryAsync(CurrentPath, recordHistory: false, refresh: true);
+            }
+
+            if (task.Origin is TransferOrigin.FileBrowser or TransferOrigin.ShellMenu or TransferOrigin.FolderSync)
+            {
+                var actionText = task.Kind switch
+                {
+                    TransferKind.Upload => "上传完成",
+                    TransferKind.Download => "下载完成",
+                    TransferKind.CrossDriveCopy => "跨盘复制完成",
+                    TransferKind.CrossDriveMove => "跨盘迁移完成",
+                    _ => "任务完成"
+                };
+                RecordCloudActivity(new CloudActivityEvent(DateTimeOffset.Now, task.Origin, actionText, $"{task.FileName} → {task.DestinationPath}"));
+            }
+        }
+        catch (Exception ex)
+        {
+            DiagnosticLogger.Shared.Warn("Transfer", $"Post-completion refresh warning: {ex.Message}");
+        }
     }
 
     public string SyncStatusDisplay => SyncStatus switch
@@ -228,6 +327,7 @@ public sealed class AppCoordinator
             DownloadSpeedBps = speeds.DownloadBps;
             RaiseStateChanged();
         };
+        TransferEngine.TransferCompleted += OnTransferCompleted;
         TransferEngine.Configure(
             Math.Max(Settings.MaxConcurrentUploads, Settings.MaxConcurrentDownloads),
             Settings.UploadSpeedLimitKBps,
@@ -869,12 +969,12 @@ public sealed class AppCoordinator
             case ShellVerbAction.UploadToOpenList when SelectedSite is { } sUp && !string.IsNullOrEmpty(cmd.TargetPath):
                 if (Directory.Exists(cmd.TargetPath))
                 {
-                    var cnt = await TransferEngine.EnqueueFolderUploadAsync(cmd.TargetPath, sUp.Id, CurrentPath, Settings.DefaultIgnorePatterns);
+                    var cnt = await TransferEngine.EnqueueFolderUploadAsync(cmd.TargetPath, sUp.Id, CurrentPath, Settings.DefaultIgnorePatterns, TransferOrigin.ShellMenu, "资源管理器右键菜单");
                     PostInfo($"已将文件夹内 {cnt} 个文件加入上传队列");
                 }
                 else if (File.Exists(cmd.TargetPath))
                 {
-                    await TransferEngine.EnqueueUploadAsync(cmd.TargetPath, sUp.Id, OpenListPath.Join(CurrentPath, Path.GetFileName(cmd.TargetPath)));
+                    await TransferEngine.EnqueueUploadAsync(cmd.TargetPath, sUp.Id, OpenListPath.Join(CurrentPath, Path.GetFileName(cmd.TargetPath)), origin: TransferOrigin.ShellMenu, originDetail: "资源管理器右键菜单");
                     PostInfo($"已加入上传队列：{Path.GetFileName(cmd.TargetPath)}");
                 }
                 break;

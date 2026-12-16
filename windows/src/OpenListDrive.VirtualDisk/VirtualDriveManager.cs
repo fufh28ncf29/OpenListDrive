@@ -35,6 +35,8 @@ public sealed class VirtualDriveManager : IDisposable
     public bool IsWinFspAvailable => _winFsp is not null || WinFspLocator.IsWinFspInstalled();
     public string? WinFspVersion { get; private set; }
     public event Action? MountsChanged;
+    public event Action<CloudActivityEvent>? ActivityRecorded;
+    public Func<string, Guid, string, TransferOrigin, string?, bool, Func<RemoteFileItem?, Task>?, Task>? EnqueueUploadTaskAsync { get; set; }
 
     public VirtualDriveManager(
         MetadataDatabase db,
@@ -89,7 +91,11 @@ public sealed class VirtualDriveManager : IDisposable
         var client = _clientResolver(config.SiteId)
             ?? throw new InvalidOperationException("目标 OpenList 站点尚未连接");
 
-        var vfs = new OpenListVirtualFileSystem(config, client, _db, _container);
+        var vfs = new OpenListVirtualFileSystem(config, client, _db, _container)
+        {
+            EnqueueUploadTaskAsync = EnqueueUploadTaskAsync
+        };
+        vfs.ActivityRecorded += ev => ActivityRecorded?.Invoke(ev);
         var adapter = new OpenListWinFspAdapter(vfs);
         var host = new FileSystemHost(adapter);
 

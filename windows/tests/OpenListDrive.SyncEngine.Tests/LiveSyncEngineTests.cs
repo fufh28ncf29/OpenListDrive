@@ -187,6 +187,67 @@ public sealed class LiveSyncEngineTests : IAsyncLifetime
         Assert.DoesNotContain(srcItems.Items, i => i.Name == "move-me.txt");
     }
 
+    [Fact]
+    public async Task TransferEngine_UnifiedOriginUploadsExternalHydrationAndRecursiveFolderCopy_ReflectInOpenList()
+    {
+        // 1. Simulated WinFsp staged upload with Origin=WinFspVirtualDisk + deleteLocalSourceOnComplete + completion callback
+        var stagedFile = Path.Combine(_tempRoot, "winfsp-staged-copy.txt");
+        await File.WriteAllTextAsync(stagedFile, "winfsp pasted cloud content 2026");
+
+        var callbackFired = new TaskCompletionSource<RemoteFileItem?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var uploadedTask = await _transfer.EnqueueUploadAsync(
+            stagedFile,
+            _siteId,
+            "/SyncDrive/UnifiedSrc/Sub/copied.txt",
+            origin: TransferOrigin.WinFspVirtualDisk,
+            originDetail: "虚拟磁盘 O: 复制粘贴",
+            deleteLocalSourceOnComplete: true,
+            onCompleted: item => { callbackFired.TrySetResult(item); return Task.CompletedTask; });
+
+        Assert.Equal(TransferOrigin.WinFspVirtualDisk, uploadedTask.Origin);
+        var confirmed = await callbackFired.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.NotNull(confirmed);
+        Assert.Equal("/SyncDrive/UnifiedSrc/Sub/copied.txt", confirmed!.Path);
+        Assert.False(File.Exists(stagedFile)); // Staged file safely cleaned up ONLY after confirmed OpenList upload!
+
+        // 2. External tracked task (e.g. CFAPI on-demand hydration)
+        var tracked = _transfer.BeginExternalTrackedTask(
+            TransferKind.Download,
+            TransferOrigin.CloudFilesApi,
+            "CFAPI · 按需下载",
+            "copied.txt",
+            _siteId,
+            "/SyncDrive/UnifiedSrc/Sub/copied.txt",
+            null,
+            Path.Combine(_tempRoot, "hydrated.txt"),
+            32);
+        _transfer.UpdateExternalTrackedTask(tracked.Id, 16, 32, 1024);
+        await _transfer.CompleteExternalTrackedTaskAsync(tracked.Id, succeeded: true);
+        Assert.Equal(TransferState.Completed, tracked.State);
+
+        // 3. Recursive cloud-to-cloud folder copy
+        var copyDone = new TaskCompletionSource<TransferTaskRecord>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _transfer.TransferCompleted += t =>
+        {
+            if (t.Kind == TransferKind.CrossDriveCopy && t.DestinationPath.EndsWith("/copied.txt", StringComparison.Ordinal))
+                copyDone.TrySetResult(t);
+        };
+        var count = await _transfer.EnqueueCrossDriveFolderAsync(
+            _siteId,
+            "/SyncDrive/UnifiedSrc",
+            _siteId,
+            "/SyncDrive/UnifiedDst",
+            deleteSourceAfterVerifiedCopy: false,
+            origin: TransferOrigin.FileBrowser,
+            originDetail: "跨盘复制");
+        Assert.Equal(1, count);
+        var doneCopy = await copyDone.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.Equal(TransferState.Completed, doneCopy.State);
+
+        var copiedSub = await _client.ListAllEntriesAsync("/SyncDrive/UnifiedDst/UnifiedSrc/Sub", refresh: true);
+        Assert.Contains(copiedSub.Items, i => i.Name == "copied.txt");
+    }
+
     private static string LocateOpenListExe()
     {
         var env = Environment.GetEnvironmentVariable("OPENLIST_WIN_EXE");

@@ -285,11 +285,14 @@ public sealed class SyncConflictRecord
 
 public enum TransferKind { Upload, Download, CrossDriveCopy, CrossDriveMove }
 public enum TransferState { Queued, Running, Verifying, Paused, Completed, Failed, Cancelled }
+public enum TransferOrigin { FileBrowser, CloudFilesApi, WinFspVirtualDisk, FolderSync, ShellMenu }
 
 public sealed class TransferTaskRecord
 {
     public Guid Id { get; set; } = Guid.NewGuid();
     public TransferKind Kind { get; set; }
+    public TransferOrigin Origin { get; set; } = TransferOrigin.FileBrowser;
+    public string? OriginDetail { get; set; }
     public string FileName { get; set; } = "";
     public Guid? SourceSiteId { get; set; }
     public string SourcePath { get; set; } = "";
@@ -308,11 +311,27 @@ public sealed class TransferTaskRecord
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
 
+    [JsonIgnore]
+    public string OriginDisplayName => Origin switch
+    {
+        TransferOrigin.CloudFilesApi => "资源管理器云盘 (CFAPI)",
+        TransferOrigin.WinFspVirtualDisk => string.IsNullOrEmpty(OriginDetail) ? "虚拟磁盘 (WinFsp)" : OriginDetail,
+        TransferOrigin.FolderSync => "本地目录同步",
+        TransferOrigin.ShellMenu => "右键菜单",
+        _ => "文件浏览器"
+    };
+
     public double Progress => TotalBytes > 0 ? Math.Clamp((double)CompletedBytes / TotalBytes, 0.0, 1.0) : (State == TransferState.Completed ? 1.0 : 0.0);
     public double? EstimatedSecondsRemaining => (State == TransferState.Running && BytesPerSecond > 1 && TotalBytes > CompletedBytes)
         ? (TotalBytes - CompletedBytes) / BytesPerSecond
         : null;
 }
+
+public sealed record CloudActivityEvent(
+    DateTimeOffset Timestamp,
+    TransferOrigin Origin,
+    string Action,
+    string Detail);
 
 public sealed record AuditLogEntry(
     long Id,

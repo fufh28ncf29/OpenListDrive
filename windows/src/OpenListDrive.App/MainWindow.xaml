@@ -52,8 +52,11 @@
                 <NavigationViewItem Content="本地目录同步" Tag="sync">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE895;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
-                <NavigationViewItem Content="传输中心" Tag="transfers">
+                <NavigationViewItem x:Name="TransfersNavItem" Content="任务中心" Tag="transfers">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE8CB;" /></NavigationViewItem.Icon>
+                    <NavigationViewItem.InfoBadge>
+                        <InfoBadge x:Name="ActiveTasksBadge" Visibility="Collapsed" />
+                    </NavigationViewItem.InfoBadge>
                 </NavigationViewItem>
                 <NavigationViewItem Content="分享管理" Tag="shares">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE72D;" /></NavigationViewItem.Icon>
@@ -69,6 +72,37 @@
 
             <NavigationView.PaneFooter>
                 <StackPanel Padding="12,6,12,12" Spacing="8">
+                    <!-- Prominent Global Active Tasks Indicator (visible whenever CFAPI / WinFsp / FileBrowser has running tasks!) -->
+                    <Button x:Name="ActiveTasksFooterCard"
+                            Visibility="Collapsed"
+                            HorizontalAlignment="Stretch"
+                            HorizontalContentAlignment="Stretch"
+                            Padding="10,8"
+                            CornerRadius="8"
+                            Click="OpenTaskCenter_Click">
+                        <StackPanel Spacing="4">
+                            <Grid>
+                                <TextBlock x:Name="ActiveTasksTitleText"
+                                           Style="{ThemeResource BodyStrongTextBlockStyle}"
+                                           FontSize="12"
+                                           Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                                <TextBlock x:Name="ActiveTasksPercentText"
+                                           HorizontalAlignment="Right"
+                                           FontSize="11"
+                                           Opacity="0.82" />
+                            </Grid>
+                            <TextBlock x:Name="ActiveTasksDetailText"
+                                       FontSize="11"
+                                       Opacity="0.78"
+                                       TextTrimming="CharacterEllipsis" />
+                            <ProgressBar x:Name="ActiveTasksProgressBar" Minimum="0" Maximum="100" Value="0" />
+                            <TextBlock x:Name="ActiveTasksSpeedText"
+                                       FontSize="11"
+                                       Opacity="0.7"
+                                       TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                    </Button>
+
                     <Button Content="在资源管理器中打开云盘" HorizontalAlignment="Stretch" Click="OpenInExplorer_Click" />
                 </StackPanel>
             </NavigationView.PaneFooter>

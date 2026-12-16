@@ -38,6 +38,14 @@ public sealed class OpenListVirtualFileSystem : IDisposable
     private readonly ConcurrentDictionary<string, byte> _bgRefreshingDirs = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, (byte[] Data, DateTimeOffset At)> _readChunkCache = new();
     private readonly ConcurrentDictionary<string, string> _dirtyWriteStages = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, (string RemoteSourcePath, long Size, DateTimeOffset ReadAt)> _recentReadsByFileName = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Hooks wired by VirtualDriveManager / AppCoordinator so every WinFsp write, paste, cloud-to-cloud copy,
+    /// mkdir, rename, and delete is recorded and tracked in the unified Task Center!
+    /// </summary>
+    public Func<string, Guid, string, TransferOrigin, string?, bool, Func<RemoteFileItem?, Task>?, Task>? EnqueueUploadTaskAsync { get; set; }
+    public event Action<CloudActivityEvent>? ActivityRecorded;
 
     private VirtualVolumeInfo? _cachedVolumeInfo;
     private DateTimeOffset _cachedVolumeInfoAt = DateTimeOffset.MinValue;
@@ -233,6 +241,8 @@ public sealed class OpenListVirtualFileSystem : IDisposable
         // Use fast cached item metadata (avoids extra /api/fs/get per 64KB WinFsp read!)
         var item = await TryGetItemAsync(clean, ct) ?? await _client.GetItemAsync(remotePath, ct: ct);
         if (item.Size > 0 && offset >= item.Size) return 0;
+        if (offset == 0)
+            _recentReadsByFileName[item.Name] = (remotePath, item.Size, DateTimeOffset.UtcNow);
 
         // 1MB aligned chunk cache makes video playback & sequential Explorer reads buttery smooth!
         const int chunkSize = 1024 * 1024;
@@ -283,6 +293,49 @@ public sealed class OpenListVirtualFileSystem : IDisposable
 
         EnsureWritable();
         var remotePath = MapWindowsPathToRemote(clean);
+        var fileName = OpenListPath.Basename(remotePath);
+        var fileSize = new FileInfo(stagedPath).Length;
+
+        // Detect if this write is a cloud-to-cloud copy/paste inside WinFsp O:\!
+        var detail = $"虚拟磁盘 {Config.DriveLetter}:";
+        if (_recentReadsByFileName.TryGetValue(fileName, out var srcRead)
+            && srcRead.Size == fileSize
+            && !srcRead.RemoteSourcePath.Equals(remotePath, StringComparison.OrdinalIgnoreCase)
+            && (DateTimeOffset.UtcNow - srcRead.ReadAt).TotalMinutes < 10)
+        {
+            detail = $"虚拟磁盘 {Config.DriveLetter}: 复制粘贴 (← {OpenListPath.Parent(srcRead.RemoteSourcePath)})";
+        }
+
+        if (EnqueueUploadTaskAsync is not null)
+        {
+            // Move staged file to durable upload queue folder so Explorer returns immediately while
+            // TransferEngine uploads with live progress %, MB/s speed, ETA, retry, and restart recovery!
+            var queueDir = Path.Combine(_cacheDir, "UploadQueue");
+            Directory.CreateDirectory(queueDir);
+            var queuedPath = Path.Combine(queueDir, $"{Guid.NewGuid():N}-{WindowsNtfsPathGuard.SanitizeForNtfs(fileName)}");
+            File.Move(stagedPath, queuedPath, overwrite: true);
+
+            ActivityRecorded?.Invoke(new CloudActivityEvent(DateTimeOffset.Now, TransferOrigin.WinFspVirtualDisk, "加入上传/复制任务", $"{detail} → {remotePath}"));
+            DiagnosticLogger.Shared.Info("VirtualDisk", $"Enqueued WinFsp upload task '{remotePath}' ({fileSize} bytes, {detail})");
+
+            var parent = OpenListPath.Parent(remotePath);
+            await EnqueueUploadTaskAsync(
+                queuedPath,
+                Config.SiteId,
+                remotePath,
+                TransferOrigin.WinFspVirtualDisk,
+                detail,
+                true, // delete temp queued file ONLY after verified upload!
+                async _ =>
+                {
+                    InvalidateDirectoryCache(parent);
+                    ScheduleBackgroundRefresh(parent);
+                    ActivityRecorded?.Invoke(new CloudActivityEvent(DateTimeOffset.Now, TransferOrigin.WinFspVirtualDisk, "云端写入完成", remotePath));
+                    await Task.CompletedTask;
+                });
+            return;
+        }
+
         try
         {
             await _client.UploadFileStreamAsync(stagedPath, remotePath, ct: ct);
@@ -304,6 +357,7 @@ public sealed class OpenListVirtualFileSystem : IDisposable
         var parent = OpenListPath.Parent(remote);
         InvalidateDirectoryCache(parent);
         ScheduleBackgroundRefresh(parent);
+        ActivityRecorded?.Invoke(new CloudActivityEvent(DateTimeOffset.Now, TransferOrigin.WinFspVirtualDisk, "新建目录", $"{Config.DriveLetter}: → {remote}"));
     }
 
     public async Task RenameAsync(string oldWindowsRelPath, string newWindowsRelPath, CancellationToken ct = default)
@@ -319,6 +373,7 @@ public sealed class OpenListVirtualFileSystem : IDisposable
             await _client.MoveAsync(oldParent, newParent, [OpenListPath.Basename(oldRemote)], ct);
         InvalidateDirectoryCache(oldParent);
         InvalidateDirectoryCache(newParent);
+        ActivityRecorded?.Invoke(new CloudActivityEvent(DateTimeOffset.Now, TransferOrigin.WinFspVirtualDisk, oldParent == newParent ? "重命名" : "云端移动", $"{oldRemote} → {newRemote}"));
     }
 
     public async Task DeleteAsync(string windowsRelPath, CancellationToken ct = default)
@@ -328,6 +383,12 @@ public sealed class OpenListVirtualFileSystem : IDisposable
         var parent = OpenListPath.Parent(remote);
         await _client.RemoveAsync(parent, [OpenListPath.Basename(remote)], ct);
         InvalidateDirectoryCache(parent);
+        ActivityRecorded?.Invoke(new CloudActivityEvent(DateTimeOffset.Now, TransferOrigin.WinFspVirtualDisk, "删除", $"{Config.DriveLetter}: {remote}"));
+    }
+
+    public void InvalidateRemoteParent(string remotePath)
+    {
+        InvalidateDirectoryCache(OpenListPath.Parent(remotePath));
     }
 
     private void EnsureWritable()

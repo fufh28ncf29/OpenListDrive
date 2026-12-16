@@ -126,6 +126,13 @@
                                 <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE72D;" /></MenuFlyoutItem.Icon>
                             </MenuFlyoutItem>
                             <MenuFlyoutSeparator />
+                            <MenuFlyoutItem Text="复制到其他云盘…" Click="CopyToCloudDrive_Click">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8C8;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutItem Text="移动到其他云盘…" Click="MoveToCloudDrive_Click">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8DE;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutSeparator />
                             <MenuFlyoutItem Text="重命名" Click="RenameSelected_Click" />
                             <MenuFlyoutItem Text="删除" Click="DeleteSelected_Click" />
                         </MenuFlyout>
@@ -251,6 +258,13 @@
                             </MenuFlyoutItem>
                             <MenuFlyoutItem Text="创建分享链接与二维码" Click="ShareSelected_Click">
                                 <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE72D;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutSeparator />
+                            <MenuFlyoutItem Text="复制到其他云盘…" Click="CopyToCloudDrive_Click">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8C8;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutItem Text="移动到其他云盘…" Click="MoveToCloudDrive_Click">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8DE;" /></MenuFlyoutItem.Icon>
                             </MenuFlyoutItem>
                             <MenuFlyoutSeparator />
                             <MenuFlyoutItem Text="重命名" Click="RenameSelected_Click" />

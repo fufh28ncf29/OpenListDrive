@@ -78,9 +78,14 @@ public partial class App : Application
             onOpenSettings: () =>
             {
                 ShowMainWindow();
-                MainAppWindow?.NavigateToTag("settings");
+                MainAppWindow?.DispatcherQueue.TryEnqueue(() => MainAppWindow?.NavigateToTag("settings"));
             },
-            onExitCompletely: ExitApplicationCompletely);
+            onExitCompletely: ExitApplicationCompletely,
+            onOpenTaskCenter: () =>
+            {
+                ShowMainWindow();
+                MainAppWindow?.DispatcherQueue.TryEnqueue(() => MainAppWindow?.NavigateToTag("transfers"));
+            });
         _tray.Initialize();
 
         if (!Program.StartMinimizedToTray)
