@@ -54,7 +54,9 @@ internal sealed class OpenListWinFspAdapter : FileSystemBase
             h.SectorSize = 4096;
             h.SectorsPerAllocationUnit = 1;
             h.MaxComponentLength = 255;
-            h.FileInfoTimeout = 1500;
+            h.FileInfoTimeout = 10000;
+            h.DirInfoTimeout = 10000;
+            h.VolumeInfoTimeout = 30000;
             h.CaseSensitiveSearch = false;
             h.CasePreservedNames = true;
             h.UnicodeOnDisk = true;

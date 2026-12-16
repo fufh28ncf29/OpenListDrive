@@ -5,9 +5,15 @@
     Title="在线流式预览"
     CloseButtonText="关闭"
     DefaultButton="Close"
+    FullSizeDesired="False"
     Closing="Dialog_Closing">
 
-    <Grid Width="900" Height="580" RowSpacing="10">
+    <ContentDialog.Resources>
+        <x:Double x:Key="ContentDialogMaxWidth">1240</x:Double>
+        <x:Double x:Key="ContentDialogMaxHeight">860</x:Double>
+    </ContentDialog.Resources>
+
+    <Grid MinWidth="820" MaxWidth="1080" Height="600" HorizontalAlignment="Stretch" RowSpacing="10">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
@@ -38,7 +44,9 @@
                 <MediaPlayerElement x:Name="PlayerElement"
                                     AreTransportControlsEnabled="True"
                                     AutoPlay="True"
-                                    Stretch="Uniform" />
+                                    Stretch="Uniform"
+                                    HorizontalAlignment="Stretch"
+                                    VerticalAlignment="Stretch" />
                 <ProgressRing x:Name="BufferingRing" IsActive="True" Width="44" Height="44" HorizontalAlignment="Center" VerticalAlignment="Center" />
                 <TextBlock x:Name="StatusText"
                            Visibility="Collapsed"

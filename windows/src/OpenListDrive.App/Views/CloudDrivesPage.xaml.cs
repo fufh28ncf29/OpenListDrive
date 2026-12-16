@@ -35,7 +35,8 @@ public sealed partial class CloudDrivesPage : Page
             : "尚未检测到官方已签名 WinFsp 驱动 — 请先点击右侧「一键安装官方 WinFsp (winget)」安装后即可挂载独立虚拟盘符";
         InstallWinFspBtn.Visibility = _coordinator.VirtualDriveManager.IsWinFspAvailable ? Visibility.Collapsed : Visibility.Visible;
 
-        CloudRootsList.ItemsSource = _coordinator.CloudSyncRoots.Select(r =>
+        var prevCloudId = (CloudRootsList.SelectedItem as CloudRootRowVm)?.Config.Id;
+        var cloudRows = _coordinator.CloudSyncRoots.Select(r =>
         {
             var connected = _coordinator.CloudFilesProvider.IsConnected(r.Id);
             return new CloudRootRowVm(
@@ -44,8 +45,12 @@ public sealed partial class CloudDrivesPage : Page
                 $"本地：{r.LocalRootPath}  ⇄  云端：{r.RemoteRootPath}",
                 connected ? "已连接（CFAPI 运行中）" : "未连接");
         }).ToList();
+        CloudRootsList.ItemsSource = cloudRows;
+        if (cloudRows.Count > 0)
+            CloudRootsList.SelectedItem = cloudRows.FirstOrDefault(r => r.Config.Id == prevCloudId) ?? cloudRows[0];
 
-        VirtualDrivesList.ItemsSource = _coordinator.VirtualDriveMounts.Select(m =>
+        var prevMountId = (VirtualDrivesList.SelectedItem as VirtualDriveRowVm)?.Config.Id;
+        var mountRows = _coordinator.VirtualDriveMounts.Select(m =>
         {
             var mounted = _coordinator.VirtualDriveManager.IsMounted(m.Id);
             var active = _coordinator.VirtualDriveManager.ActiveMounts.FirstOrDefault(a => a.Config.Id == m.Id);
@@ -56,6 +61,14 @@ public sealed partial class CloudDrivesPage : Page
                 $"云端目录：{m.RemoteRootPath}  •  模式：{mode}  •  缓存上限：{m.MaxCacheMegabytes} MB",
                 mounted ? (active?.StatusMessage ?? "已挂载") : "未挂载");
         }).ToList();
+        VirtualDrivesList.ItemsSource = mountRows;
+        if (mountRows.Count > 0)
+            VirtualDrivesList.SelectedItem = mountRows.FirstOrDefault(r => r.Config.Id == prevMountId) ?? mountRows[0];
+
+        WarmIndexBtn.Content = _coordinator.IsBuildingLocalIndex ? "停止本地索引" : "建立本地完整索引（极速提速虚拟盘）";
+        IndexWarmStatusText.Text = _coordinator.IsBuildingLocalIndex
+            ? _coordinator.LocalIndexProgressText
+            : $"当前本地 SQLite 完整索引：{_coordinator.LocalIndexDirectoryCount} 个目录 / {_coordinator.LocalIndexItemCount} 个文件（WinFsp 虚拟磁盘优先直接读取内存+本地索引，零网络迟滞）";
     }
 
     private async void AddCloudSyncRoot_Click(object sender, RoutedEventArgs e)
@@ -117,18 +130,24 @@ public sealed partial class CloudDrivesPage : Page
 
     private void OpenSelectedCloudRoot_Click(object sender, RoutedEventArgs e)
     {
-        if (CloudRootsList.SelectedItem is CloudRootRowVm row)
+        var row = CloudRootsList.SelectedItem as CloudRootRowVm
+            ?? (CloudRootsList.ItemsSource as IEnumerable<CloudRootRowVm>)?.FirstOrDefault();
+        if (row is null)
         {
-            if (Directory.Exists(row.Config.LocalRootPath))
-                AppCoordinator.OpenPathInExplorer(row.Config.LocalRootPath);
-            else
-                _coordinator.PostError($"云盘根目录不存在：{row.Config.LocalRootPath}");
+            _coordinator.PostError("请先添加一个云盘同步根目录");
+            return;
         }
+        if (Directory.Exists(row.Config.LocalRootPath))
+            AppCoordinator.OpenPathInExplorer(row.Config.LocalRootPath);
+        else
+            _coordinator.PostError($"云盘根目录不存在：{row.Config.LocalRootPath}");
     }
 
     private async void RemoveSelectedCloudRoot_Click(object sender, RoutedEventArgs e)
     {
-        if (CloudRootsList.SelectedItem is CloudRootRowVm row)
+        var row = CloudRootsList.SelectedItem as CloudRootRowVm
+            ?? (CloudRootsList.ItemsSource as IEnumerable<CloudRootRowVm>)?.FirstOrDefault();
+        if (row is not null)
             await _coordinator.RemoveCloudSyncRootAsync(row.Config);
     }
 
@@ -194,7 +213,13 @@ public sealed partial class CloudDrivesPage : Page
 
     private void OpenSelectedVirtualDrive_Click(object sender, RoutedEventArgs e)
     {
-        if (VirtualDrivesList.SelectedItem is not VirtualDriveRowVm row) return;
+        var row = VirtualDrivesList.SelectedItem as VirtualDriveRowVm
+            ?? (VirtualDrivesList.ItemsSource as IEnumerable<VirtualDriveRowVm>)?.FirstOrDefault();
+        if (row is null)
+        {
+            _coordinator.PostError("请先创建一个虚拟磁盘挂载");
+            return;
+        }
         var rootPath = $"{row.Config.DriveLetter}:\\";
         if (!_coordinator.VirtualDriveManager.IsMounted(row.Config.Id) || !Directory.Exists(rootPath))
         {
@@ -206,14 +231,30 @@ public sealed partial class CloudDrivesPage : Page
 
     private async void MountSelectedVirtualDrive_Click(object sender, RoutedEventArgs e)
     {
-        if (VirtualDrivesList.SelectedItem is VirtualDriveRowVm row)
+        var row = VirtualDrivesList.SelectedItem as VirtualDriveRowVm
+            ?? (VirtualDrivesList.ItemsSource as IEnumerable<VirtualDriveRowVm>)?.FirstOrDefault();
+        if (row is not null)
             await _coordinator.MountVirtualDriveAsync(row.Config);
     }
 
     private async void UnmountSelectedVirtualDrive_Click(object sender, RoutedEventArgs e)
     {
-        if (VirtualDrivesList.SelectedItem is VirtualDriveRowVm row)
+        var row = VirtualDrivesList.SelectedItem as VirtualDriveRowVm
+            ?? (VirtualDrivesList.ItemsSource as IEnumerable<VirtualDriveRowVm>)?.FirstOrDefault();
+        if (row is not null)
             await _coordinator.UnmountVirtualDriveAsync(row.Config.Id);
+    }
+
+    private void BuildFullIndexForVirtualDrive_Click(object sender, RoutedEventArgs e)
+    {
+        if (_coordinator.IsBuildingLocalIndex)
+        {
+            _coordinator.StopLocalDirectoryIndexing();
+            return;
+        }
+        var row = VirtualDrivesList.SelectedItem as VirtualDriveRowVm
+            ?? (VirtualDrivesList.ItemsSource as IEnumerable<VirtualDriveRowVm>)?.FirstOrDefault();
+        _coordinator.StartLocalDirectoryIndexing(row?.Config.RemoteRootPath ?? "/");
     }
 
     private void RefreshWinFsp_Click(object sender, RoutedEventArgs e)

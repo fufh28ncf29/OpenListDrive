@@ -257,24 +257,47 @@ public static unsafe class CfApiNative
         public long RequestKey;
     }
 
+    [Flags]
+    public enum CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAGS : uint
+    {
+        NONE = 0x00000000,
+        STOP_ON_ERROR = 0x00000001,
+        DISABLE_ON_DEMAND_POPULATION = 0x00000002
+    }
+
+    [Flags]
+    public enum CF_CONVERT_FLAGS : uint
+    {
+        NONE = 0x00000000,
+        MARK_IN_SYNC = 0x00000001,
+        DEHYDRATE = 0x00000002,
+        ENABLE_ON_DEMAND_POPULATION = 0x00000004,
+        ALWAYS_FULL = 0x00000008
+    }
+
+    public const uint TransferDataParamSize = 40;
+    public const uint TransferPlaceholdersParamSize = 40;
+    public const uint AckDeleteParamSize = 16;
+    public const uint AckRenameParamSize = 16;
+
     [StructLayout(LayoutKind.Explicit)]
     public struct CF_OPERATION_PARAMETERS
     {
         [FieldOffset(0)] public uint ParamSize;
-        // TransferData
+        // TransferData (offset 8..40 -> ParamSize = 40)
         [FieldOffset(8)] public uint TransferDataFlags;
         [FieldOffset(12)] public int CompletionStatus;
         [FieldOffset(16)] public IntPtr Buffer;
         [FieldOffset(24)] public long Offset;
         [FieldOffset(32)] public long Length;
-        // TransferPlaceholders
-        [FieldOffset(8)] public uint TransferPlaceholdersFlags;
+        // TransferPlaceholders (offset 8..40 -> ParamSize = 40)
+        [FieldOffset(8)] public CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAGS TransferPlaceholdersFlags;
         [FieldOffset(12)] public int PlaceholdersCompletionStatus;
         [FieldOffset(16)] public long PlaceholderTotalCount;
         [FieldOffset(24)] public IntPtr PlaceholderArray;
         [FieldOffset(32)] public uint PlaceholderCount;
         [FieldOffset(36)] public uint EntriesProcessed;
-        // AckDelete / AckRename
+        // AckDelete / AckRename (offset 8..16 -> ParamSize = 16)
         [FieldOffset(8)] public uint AckFlags;
         [FieldOffset(12)] public int AckCompletionStatus;
     }
@@ -368,6 +391,15 @@ public static unsafe class CfApiNative
         long startingOffset,
         long length,
         uint dehydrateFlags,
+        IntPtr overlapped);
+
+    [DllImport("cldapi.dll")]
+    public static extern int CfConvertToPlaceholder(
+        IntPtr fileHandle,
+        IntPtr fileIdentity,
+        uint fileIdentityLength,
+        CF_CONVERT_FLAGS convertFlags,
+        out long convertUsn,
         IntPtr overlapped);
 
     [DllImport("cldapi.dll")]

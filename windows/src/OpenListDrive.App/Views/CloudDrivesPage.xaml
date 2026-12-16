@@ -97,7 +97,9 @@
                         <Button Content="打开虚拟磁盘" Click="OpenSelectedVirtualDrive_Click" />
                         <Button Content="挂载所选" Click="MountSelectedVirtualDrive_Click" />
                         <Button Content="安全卸载所选" Click="UnmountSelectedVirtualDrive_Click" />
+                        <Button x:Name="WarmIndexBtn" Content="建立本地完整索引（极速提速虚拟盘）" Style="{ThemeResource AccentButtonStyle}" Click="BuildFullIndexForVirtualDrive_Click" />
                     </StackPanel>
+                    <TextBlock x:Name="IndexWarmStatusText" FontSize="12" Opacity="0.75" />
                 </StackPanel>
             </Border>
         </StackPanel>

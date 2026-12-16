@@ -5,6 +5,7 @@ using Microsoft.Win32.SafeHandles;
 using OpenListDrive.Core.Logging;
 using OpenListDrive.Core.Models;
 using OpenListDrive.Core.Paths;
+using OpenListDrive.Core.Rules;
 using OpenListDrive.Core.Storage;
 using OpenListDrive.SDK;
 
@@ -12,17 +13,19 @@ namespace OpenListDrive.CloudFiles;
 
 /// <summary>
 /// Live Windows Cloud Files API (CFAPI) Sync Provider handling real Explorer callbacks:
-/// - `FETCH_PLACEHOLDERS`: Populates cloud-only file & folder placeholders without downloading content
+/// - `FETCH_PLACEHOLDERS`: Directly transfers placeholder array via `CfExecute(TRANSFER_PLACEHOLDERS)` with
+///   `DISABLE_ON_DEMAND_POPULATION` and exact `ParamSize = 40` (zero `cldflt.sys` re-entrancy deadlock or 0x80070781!)
 /// - `FETCH_DATA`: On-demand streaming hydration from OpenList with live Explorer progress (`CfReportProviderProgress`)
-/// - `NOTIFY_FILE_CLOSE_COMPLETION`: Detects edits saved by Office/Photoshop/VS Code and auto-uploads back to OpenList
-/// - `NOTIFY_DELETE` / `NOTIFY_RENAME`: Propagates Explorer file operations safely to OpenList
-/// - Explicit Pin ("始终保留在此设备") & Free Up Space ("释放本地空间" — blocks dehydrating unuploaded edits!)
+/// - `NOTIFY_FILE_CLOSE_COMPLETION` + `FileSystemWatcher`: Auto-uploads BOTH edits to existing placeholders AND
+///   brand-new files/folders copied/dragged into the sync root, then marks them `IN_SYNC`!
+/// - `NOTIFY_DELETE` / `NOTIFY_RENAME`: Propagates Explorer file operations cleanly with exact `ParamSize = 16`.
 /// </summary>
 public sealed class CloudFilesProvider : IDisposable
 {
     private readonly MetadataDatabase _db;
     private readonly Func<Guid, OpenListClient?> _clientResolver;
     private readonly ConcurrentDictionary<Guid, ActiveConnection> _connections = new();
+    private readonly ConcurrentDictionary<string, byte> _inFlightUploads = new(StringComparer.OrdinalIgnoreCase);
 
     // Keep delegates pinned for the lifetime of the provider so GC never collects native callback thunks!
     private readonly CfApiNative.CF_CALLBACK _fetchDataDelegate;
@@ -38,6 +41,7 @@ public sealed class CloudFilesProvider : IDisposable
         public required CloudSyncRootConfig Config { get; init; }
         public required long ConnectionKey { get; init; }
         public required GCHandle ContextHandle { get; init; }
+        public FileSystemWatcher? Watcher { get; init; }
     }
 
     public CloudFilesProvider(MetadataDatabase db, Func<Guid, OpenListClient?> clientResolver)
@@ -78,7 +82,9 @@ public sealed class CloudFilesProvider : IDisposable
             config.LocalRootPath,
             callbacks,
             GCHandle.ToIntPtr(handle),
-            CfApiNative.CF_CONNECT_FLAGS.REQUIRE_PROCESS_INFO | CfApiNative.CF_CONNECT_FLAGS.REQUIRE_FULL_FILE_PATH,
+            CfApiNative.CF_CONNECT_FLAGS.REQUIRE_PROCESS_INFO
+                | CfApiNative.CF_CONNECT_FLAGS.REQUIRE_FULL_FILE_PATH
+                | CfApiNative.CF_CONNECT_FLAGS.BLOCK_SELF_IMPLICIT_HYDRATION,
             out var key);
 
         if (hr != CfApiNative.S_OK)
@@ -87,17 +93,40 @@ public sealed class CloudFilesProvider : IDisposable
             Marshal.ThrowExceptionForHR(hr);
         }
 
-        _connections[config.Id] = new ActiveConnection { Config = config, ConnectionKey = key, ContextHandle = handle };
-        DiagnosticLogger.Shared.Info("CloudFiles", $"Connected CFAPI provider for '{config.DisplayName}' (key={key})");
+        // Watch for brand-new normal files/folders copied or dragged into the CFAPI root by the user!
+        FileSystemWatcher? watcher = null;
+        try
+        {
+            watcher = new FileSystemWatcher(config.LocalRootPath)
+            {
+                IncludeSubdirectories = true,
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size,
+                InternalBufferSize = 64 * 1024,
+                EnableRaisingEvents = true
+            };
+            watcher.Created += (_, e) => ScheduleNewLocalItemUpload(config, e.FullPath);
+            watcher.Changed += (_, e) => ScheduleNewLocalItemUpload(config, e.FullPath);
+        }
+        catch (Exception ex)
+        {
+            DiagnosticLogger.Shared.Warn("CloudFiles", $"Watcher init skipped for {config.LocalRootPath}: {ex.Message}");
+        }
 
-        // Populate root level placeholders asynchronously so Explorer shows folders immediately!
-        _ = Task.Run(() => PopulateDirectoryPlaceholdersAsync(config, config.LocalRootPath, config.RemoteRootPath));
+        _connections[config.Id] = new ActiveConnection
+        {
+            Config = config,
+            ConnectionKey = key,
+            ContextHandle = handle,
+            Watcher = watcher
+        };
+        DiagnosticLogger.Shared.Info("CloudFiles", $"Connected CFAPI provider for '{config.DisplayName}' at '{config.LocalRootPath}' (key={key})");
     }
 
     public void DisconnectSyncRoot(Guid syncRootId)
     {
         if (_connections.TryRemove(syncRootId, out var conn))
         {
+            try { conn.Watcher?.Dispose(); } catch { }
             try { _ = CfApiNative.CfDisconnectSyncRoot(conn.ConnectionKey); } catch { }
             if (conn.ContextHandle.IsAllocated) conn.ContextHandle.Free();
         }
@@ -109,9 +138,6 @@ public sealed class CloudFilesProvider : IDisposable
             DisconnectSyncRoot(id);
     }
 
-    /// <summary>
-    /// "Always keep on this device": pins placeholder and triggers immediate full hydration from OpenList.
-    /// </summary>
     public static void PinAndHydrateFile(string localFilePath)
     {
         if (!OperatingSystem.IsWindows() || !File.Exists(localFilePath)) return;
@@ -121,9 +147,6 @@ public sealed class CloudFilesProvider : IDisposable
         if (hr != CfApiNative.S_OK) Marshal.ThrowExceptionForHR(hr);
     }
 
-    /// <summary>
-    /// "Free up space": safely dehydrates placeholder back to cloud-only ONLY if in-sync (zero unuploaded edits!).
-    /// </summary>
     public async Task FreeLocalSpaceSafelyAsync(Guid siteId, string remotePath, string localFilePath)
     {
         if (!OperatingSystem.IsWindows() || !File.Exists(localFilePath)) return;
@@ -137,66 +160,125 @@ public sealed class CloudFilesProvider : IDisposable
         if (hr != CfApiNative.S_OK) Marshal.ThrowExceptionForHR(hr);
     }
 
+    // MARK: - CFAPI Native Callback Implementations
+
     /// <summary>
-    /// Materializes lightweight cloud-only placeholders in a local CFAPI directory without downloading file contents.
+    /// Handles Windows Explorer's on-demand directory enumeration callback (`FETCH_PLACEHOLDERS`).
+    /// Builds the placeholder array in memory and completes it directly through `CfExecute(TRANSFER_PLACEHOLDERS)`
+    /// with `DISABLE_ON_DEMAND_POPULATION` and exact `ParamSize = 40` (prevents Explorer hang & 0x80070781!).
     /// </summary>
-    public async Task PopulateDirectoryPlaceholdersAsync(CloudSyncRootConfig config, string localDir, string remoteDir)
+    private void OnFetchPlaceholders(in CfApiNative.CF_CALLBACK_INFO info, in CfApiNative.CF_CALLBACK_PARAMETERS parameters)
     {
-        var client = _clientResolver(config.SiteId);
-        if (client is null) return;
-
-        DirectoryListing listing;
-        try
-        {
-            var cached = await _db.FetchCachedDirectoryListingAsync(config.SiteId, remoteDir);
-            listing = cached?.Listing ?? await client.ListAllEntriesAsync(remoteDir);
-            await _db.SaveDirectoryListingAsync(config.SiteId, remoteDir, listing);
-        }
-        catch (Exception ex)
-        {
-            DiagnosticLogger.Shared.Warn("CloudFiles", $"Populate placeholders failed for {remoteDir}: {ex.Message}");
+        if (!TryResolveContext(info, out var config, out var fullLocalPath, out var remotePath))
             return;
-        }
 
-        if (listing.Items.Count == 0) return;
+        var connKey = info.ConnectionKey;
+        var txKey = info.TransferKey;
+        var reqKey = info.RequestKey;
 
-        var infos = new CfApiNative.CF_PLACEHOLDER_CREATE_INFO[listing.Items.Count];
-        var allocs = new List<IntPtr>(listing.Items.Count * 2);
+        _ = Task.Run(async () =>
+        {
+            DiagnosticLogger.Shared.Info("CloudFiles", $"FETCH_PLACEHOLDERS '{remotePath}' -> '{fullLocalPath}'");
+            IReadOnlyList<RemoteFileItem> items = [];
+            var client = _clientResolver(config.SiteId);
+            if (client is not null)
+            {
+                try
+                {
+                    var cached = await _db.FetchCachedDirectoryListingAsync(config.SiteId, remotePath);
+                    if (cached is not null)
+                    {
+                        items = cached.Value.Listing.Items;
+                        // Background refresh if older than 120s
+                        if ((DateTimeOffset.UtcNow - cached.Value.IndexedAt).TotalSeconds > 120)
+                        {
+                            _ = Task.Run(async () =>
+                            {
+                                try
+                                {
+                                    var fresh = await client.ListAllEntriesAsync(remotePath);
+                                    await _db.SaveDirectoryListingAsync(config.SiteId, remotePath, fresh);
+                                }
+                                catch { }
+                            });
+                        }
+                    }
+                    else
+                    {
+                        var listing = await client.ListAllEntriesAsync(remotePath);
+                        items = listing.Items;
+                        await _db.SaveDirectoryListingAsync(config.SiteId, remotePath, listing);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    DiagnosticLogger.Shared.Warn("CloudFiles", $"FETCH_PLACEHOLDERS list failed for '{remotePath}': {ex.Message}");
+                }
+            }
+
+            TransferPlaceholdersViaCfExecute(connKey, txKey, reqKey, items);
+        });
+    }
+
+    private static void TransferPlaceholdersViaCfExecute(long connKey, long txKey, long reqKey, IReadOnlyList<RemoteFileItem> items)
+    {
+        var structSize = Marshal.SizeOf<CfApiNative.CF_PLACEHOLDER_CREATE_INFO>();
+        var allocs = new List<IntPtr>(items.Count * 2 + 1);
+        var arrayPtr = IntPtr.Zero;
+
         try
         {
-            for (var i = 0; i < listing.Items.Count; i++)
+            if (items.Count > 0)
             {
-                var item = listing.Items[i];
-                var safeName = WindowsNtfsPathGuard.SanitizeForNtfs(item.Name);
-                var namePtr = Marshal.StringToHGlobalUni(safeName);
-                var idBytes = Encoding.UTF8.GetBytes(item.Path);
-                var idPtr = Marshal.AllocHGlobal(idBytes.Length);
-                Marshal.Copy(idBytes, 0, idPtr, idBytes.Length);
-                allocs.Add(namePtr);
-                allocs.Add(idPtr);
+                arrayPtr = Marshal.AllocHGlobal(structSize * items.Count);
+                allocs.Add(arrayPtr);
 
-                var mtime = (item.Modified ?? DateTimeOffset.UtcNow).ToFileTime();
-                var ctime = (item.Created ?? item.Modified ?? DateTimeOffset.UtcNow).ToFileTime();
-                infos[i] = new CfApiNative.CF_PLACEHOLDER_CREATE_INFO
+                var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var validCount = 0;
+
+                for (var i = 0; i < items.Count; i++)
                 {
-                    RelativeFileName = namePtr,
-                    FileIdentity = idPtr,
-                    FileIdentityLength = (uint)idBytes.Length,
-                    Flags = CfApiNative.CF_PLACEHOLDER_CREATE_FLAGS.MARK_IN_SYNC,
-                    FsMetadata = new CfApiNative.CF_FS_METADATA
+                    var item = items[i];
+                    var safeName = WindowsNtfsPathGuard.SanitizeForNtfs(item.Name);
+                    if (!seenNames.Add(safeName)) continue;
+
+                    var namePtr = Marshal.StringToHGlobalUni(safeName);
+                    var idBytes = Encoding.UTF8.GetBytes(item.Path);
+                    var idPtr = Marshal.AllocHGlobal(idBytes.Length);
+                    Marshal.Copy(idBytes, 0, idPtr, idBytes.Length);
+                    allocs.Add(namePtr);
+                    allocs.Add(idPtr);
+
+                    var mtime = (item.Modified ?? DateTimeOffset.UtcNow).ToFileTime();
+                    var ctime = (item.Created ?? item.Modified ?? DateTimeOffset.UtcNow).ToFileTime();
+                    var entry = new CfApiNative.CF_PLACEHOLDER_CREATE_INFO
                     {
-                        CreationTime = ctime,
-                        LastAccessTime = mtime,
-                        LastWriteTime = mtime,
-                        ChangeTime = mtime,
-                        FileSize = item.IsDir ? 0 : item.Size,
-                        FileAttributes = item.IsDir
-                            ? (uint)FileAttributes.Directory
-                            : (uint)FileAttributes.Normal
-                    }
-                };
+                        RelativeFileName = namePtr,
+                        FileIdentity = idPtr,
+                        FileIdentityLength = (uint)idBytes.Length,
+                        Flags = CfApiNative.CF_PLACEHOLDER_CREATE_FLAGS.MARK_IN_SYNC,
+                        FsMetadata = new CfApiNative.CF_FS_METADATA
+                        {
+                            CreationTime = ctime,
+                            LastAccessTime = mtime,
+                            LastWriteTime = mtime,
+                            ChangeTime = mtime,
+                            FileSize = item.IsDir ? 0 : item.Size,
+                            FileAttributes = item.IsDir
+                                ? (uint)FileAttributes.Directory
+                                : (uint)FileAttributes.Normal
+                        }
+                    };
+                    Marshal.StructureToPtr(entry, IntPtr.Add(arrayPtr, validCount * structSize), false);
+                    validCount++;
+                }
+
+                ExecuteTransferPlaceholders(connKey, txKey, reqKey, arrayPtr, (uint)validCount);
             }
-            _ = CfApiNative.CfCreatePlaceholders(localDir, infos, (uint)infos.Length, 0, out _);
+            else
+            {
+                ExecuteTransferPlaceholders(connKey, txKey, reqKey, IntPtr.Zero, 0);
+            }
         }
         finally
         {
@@ -204,35 +286,35 @@ public sealed class CloudFilesProvider : IDisposable
         }
     }
 
-    // MARK: - CFAPI Native Callback Implementations
-
-    private void OnFetchPlaceholders(in CfApiNative.CF_CALLBACK_INFO info, in CfApiNative.CF_CALLBACK_PARAMETERS parameters)
+    private static void ExecuteTransferPlaceholders(long connKey, long txKey, long reqKey, IntPtr arrayPtr, uint count)
     {
-        if (!TryResolveContext(info, out var config, out var fullLocalPath, out var remotePath)) return;
-        var connKey = info.ConnectionKey;
-        var txKey = info.TransferKey;
-        var reqKey = info.RequestKey;
-
-        _ = Task.Run(async () =>
+        var opInfo = new CfApiNative.CF_OPERATION_INFO
         {
-            await PopulateDirectoryPlaceholdersAsync(config, fullLocalPath, remotePath);
-            var opInfo = new CfApiNative.CF_OPERATION_INFO
-            {
-                StructSize = (uint)Marshal.SizeOf<CfApiNative.CF_OPERATION_INFO>(),
-                Type = CfApiNative.CF_OPERATION_TYPE.TRANSFER_PLACEHOLDERS,
-                ConnectionKey = connKey,
-                TransferKey = txKey,
-                RequestKey = reqKey
-            };
-            var opParams = new CfApiNative.CF_OPERATION_PARAMETERS
-            {
-                ParamSize = (uint)Marshal.SizeOf<CfApiNative.CF_OPERATION_PARAMETERS>(),
-                PlaceholdersCompletionStatus = CfApiNative.S_OK,
-                PlaceholderTotalCount = 0,
-                PlaceholderCount = 0
-            };
-            _ = CfApiNative.CfExecute(in opInfo, ref opParams);
-        });
+            StructSize = (uint)Marshal.SizeOf<CfApiNative.CF_OPERATION_INFO>(),
+            Type = CfApiNative.CF_OPERATION_TYPE.TRANSFER_PLACEHOLDERS,
+            ConnectionKey = connKey,
+            TransferKey = txKey,
+            RequestKey = reqKey
+        };
+        var opParams = new CfApiNative.CF_OPERATION_PARAMETERS
+        {
+            ParamSize = CfApiNative.TransferPlaceholdersParamSize,
+            TransferPlaceholdersFlags = CfApiNative.CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAGS.DISABLE_ON_DEMAND_POPULATION,
+            PlaceholdersCompletionStatus = CfApiNative.S_OK,
+            PlaceholderTotalCount = count,
+            PlaceholderArray = arrayPtr,
+            PlaceholderCount = count,
+            EntriesProcessed = 0
+        };
+        var hr = CfApiNative.CfExecute(in opInfo, ref opParams);
+        if (hr != CfApiNative.S_OK)
+        {
+            DiagnosticLogger.Shared.Error("CloudFiles", $"CfExecute(TRANSFER_PLACEHOLDERS, count={count}) failed HR=0x{hr:X8}");
+        }
+        else
+        {
+            DiagnosticLogger.Shared.Info("CloudFiles", $"CfExecute(TRANSFER_PLACEHOLDERS) succeeded: {opParams.EntriesProcessed}/{count} entries");
+        }
     }
 
     private void OnFetchData(in CfApiNative.CF_CALLBACK_INFO info, in CfApiNative.CF_CALLBACK_PARAMETERS parameters)
@@ -249,7 +331,7 @@ public sealed class CloudFilesProvider : IDisposable
             var client = _clientResolver(config.SiteId);
             if (client is null)
             {
-                CompleteTransferDataWithError(connKey, txKey, reqKey, reqOffset, reqLength, unchecked((int)0x800704CF)); // ERROR_NETWORK_UNREACHABLE
+                CompleteTransferDataWithError(connKey, txKey, reqKey, reqOffset, reqLength, unchecked((int)0x800704CF));
                 return;
             }
 
@@ -257,7 +339,7 @@ public sealed class CloudFilesProvider : IDisposable
             {
                 ActivityOccurred?.Invoke($"按需水合下载：{OpenListPath.Basename(remotePath)}");
                 var item = await client.GetItemAsync(remotePath);
-                const int chunkSize = 256 * 1024;
+                const int chunkSize = 256 * 1024; // 4096-byte aligned!
                 var buffer = new byte[chunkSize];
                 long transferred = 0;
 
@@ -281,13 +363,18 @@ public sealed class CloudFilesProvider : IDisposable
                         };
                         var opParams = new CfApiNative.CF_OPERATION_PARAMETERS
                         {
-                            ParamSize = (uint)Marshal.SizeOf<CfApiNative.CF_OPERATION_PARAMETERS>(),
+                            ParamSize = CfApiNative.TransferDataParamSize,
                             CompletionStatus = CfApiNative.S_OK,
                             Buffer = nativeBuf,
                             Offset = reqOffset + transferred,
                             Length = read
                         };
-                        _ = CfApiNative.CfExecute(in opInfo, ref opParams);
+                        var hr = CfApiNative.CfExecute(in opInfo, ref opParams);
+                        if (hr != CfApiNative.S_OK)
+                        {
+                            DiagnosticLogger.Shared.Error("CloudFiles", $"CfExecute(TRANSFER_DATA) HR=0x{hr:X8} for '{remotePath}'");
+                            break;
+                        }
                     }
                     finally { Marshal.FreeHGlobal(nativeBuf); }
 
@@ -306,47 +393,129 @@ public sealed class CloudFilesProvider : IDisposable
     private void OnFileCloseCompletion(in CfApiNative.CF_CALLBACK_INFO info, in CfApiNative.CF_CALLBACK_PARAMETERS parameters)
     {
         if (!TryResolveContext(info, out var config, out var fullLocalPath, out var remotePath)) return;
-        // Bit 1 of CloseCompletionFlags indicates deleted on close; if file still exists and was modified by Office/VS Code, auto-upload!
         if (!File.Exists(fullLocalPath)) return;
 
+        _ = Task.Run(() => UploadLocalFileAndMarkInSyncAsync(config, fullLocalPath, remotePath));
+    }
+
+    /// <summary>
+    /// Detects brand-new normal files/folders dragged or copied into the CFAPI folder in Explorer,
+    /// waits until the write finishes, uploads to OpenList, and converts to an IN_SYNC placeholder!
+    /// </summary>
+    private void ScheduleNewLocalItemUpload(CloudSyncRootConfig config, string fullLocalPath)
+    {
+        if (!_inFlightUploads.TryAdd(fullLocalPath, 0)) return;
         _ = Task.Run(async () =>
         {
-            var client = _clientResolver(config.SiteId);
-            if (client is null) return;
             try
             {
-                var fi = new FileInfo(fullLocalPath);
-                var existing = await _db.FetchItemAsync(config.SiteId, remotePath);
-                if (existing is not null && existing.Size == fi.Length && existing.LocalModified.HasValue
-                    && Math.Abs((fi.LastWriteTimeUtc - existing.LocalModified.Value.UtcDateTime).TotalSeconds) < 1.5)
+                await Task.Delay(700); // Debounce Explorer copy burst
+                var rootFull = Path.GetFullPath(config.LocalRootPath).TrimEnd('\\');
+                if (!fullLocalPath.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase)) return;
+                var rel = fullLocalPath[rootFull.Length..].TrimStart('\\').Replace('\\', '/');
+                if (string.IsNullOrEmpty(rel) || IgnoreRuleMatcher.ShouldIgnore(rel, IgnoreRuleMatcher.DefaultPatterns))
                     return;
 
-                ActivityOccurred?.Invoke($"检测到本地编辑，自动上传：{fi.Name}");
-                var confirmed = await client.UploadFileStreamAsync(fullLocalPath, remotePath);
-                using var h = OpenPlaceholderHandle(fullLocalPath);
-                _ = CfApiNative.CfSetInSyncState(h.DangerousGetHandle(), CfApiNative.CF_IN_SYNC_STATE.IN_SYNC, CfApiNative.CF_SET_IN_SYNC_FLAGS.NONE, IntPtr.Zero);
-                await _db.UpsertItemAsync(new IndexedFileRecord
+                var remotePath = OpenListPath.Join(config.RemoteRootPath, rel);
+
+                if (Directory.Exists(fullLocalPath))
                 {
-                    Id = existing?.Id ?? Guid.NewGuid().ToString(),
-                    SiteId = config.SiteId,
-                    RemotePath = confirmed.Path,
-                    ParentId = "cfapi",
-                    Name = confirmed.Name,
-                    IsDir = false,
-                    Size = confirmed.Size,
-                    RemoteModified = confirmed.Modified,
-                    LocalModified = new DateTimeOffset(fi.LastWriteTimeUtc, TimeSpan.Zero),
-                    ContentVersion = confirmed.ContentVersionFingerprint,
-                    SyncState = SyncItemState.Synced,
-                    LocalCachePath = fullLocalPath,
-                    LastSyncedAt = DateTimeOffset.UtcNow
-                });
+                    var attr = (uint)File.GetAttributes(fullLocalPath);
+                    var state = CfApiNative.CfGetPlaceholderStateFromAttributeTag(attr, 0);
+                    if ((state & CfApiNative.CF_PLACEHOLDER_STATE.PLACEHOLDER) != 0) return;
+
+                    var client = _clientResolver(config.SiteId);
+                    if (client is null) return;
+                    try { await client.MkdirAsync(remotePath); } catch { }
+                    return;
+                }
+
+                if (!File.Exists(fullLocalPath)) return;
+                var fileAttr = (uint)File.GetAttributes(fullLocalPath);
+                // Ignore pure cloud-only unhydrated placeholders (ReparsePoint + Offline/RecallOnDataAccess)
+                if ((fileAttr & 0x00400000) != 0) return;
+
+                // Wait until Explorer finishes writing the copied file (retry up to 12 times)
+                for (var attempt = 0; attempt < 12; attempt++)
+                {
+                    try
+                    {
+                        await using var probe = new FileStream(fullLocalPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                        break;
+                    }
+                    catch (IOException)
+                    {
+                        await Task.Delay(500);
+                    }
+                }
+
+                await UploadLocalFileAndMarkInSyncAsync(config, fullLocalPath, remotePath);
             }
             catch (Exception ex)
             {
-                DiagnosticLogger.Shared.Error("CloudFiles", $"Auto-upload after close failed for {remotePath}: {ex.Message}");
+                DiagnosticLogger.Shared.Warn("CloudFiles", $"New item upload skipped for '{fullLocalPath}': {ex.Message}");
+            }
+            finally
+            {
+                _inFlightUploads.TryRemove(fullLocalPath, out _);
             }
         });
+    }
+
+    private async Task UploadLocalFileAndMarkInSyncAsync(CloudSyncRootConfig config, string fullLocalPath, string remotePath)
+    {
+        var client = _clientResolver(config.SiteId);
+        if (client is null || !File.Exists(fullLocalPath)) return;
+        try
+        {
+            var fi = new FileInfo(fullLocalPath);
+            var existing = await _db.FetchItemAsync(config.SiteId, remotePath);
+            if (existing is not null && existing.Size == fi.Length && existing.LocalModified.HasValue
+                && Math.Abs((fi.LastWriteTimeUtc - existing.LocalModified.Value.UtcDateTime).TotalSeconds) < 1.5)
+                return;
+
+            DiagnosticLogger.Shared.Info("CloudFiles", $"Uploading local CFAPI file '{fullLocalPath}' -> '{remotePath}' ({fi.Length} bytes)");
+            ActivityOccurred?.Invoke($"正在上传云盘文件：{fi.Name}");
+            var confirmed = await client.UploadFileStreamAsync(fullLocalPath, remotePath);
+
+            try
+            {
+                using var h = OpenPlaceholderHandle(fullLocalPath);
+                var idBytes = Encoding.UTF8.GetBytes(confirmed.Path);
+                var idPtr = Marshal.AllocHGlobal(idBytes.Length);
+                try
+                {
+                    Marshal.Copy(idBytes, 0, idPtr, idBytes.Length);
+                    _ = CfApiNative.CfConvertToPlaceholder(h.DangerousGetHandle(), idPtr, (uint)idBytes.Length, CfApiNative.CF_CONVERT_FLAGS.MARK_IN_SYNC, out _, IntPtr.Zero);
+                }
+                finally { Marshal.FreeHGlobal(idPtr); }
+                _ = CfApiNative.CfSetInSyncState(h.DangerousGetHandle(), CfApiNative.CF_IN_SYNC_STATE.IN_SYNC, CfApiNative.CF_SET_IN_SYNC_FLAGS.NONE, IntPtr.Zero);
+            }
+            catch { }
+
+            await _db.UpsertItemAsync(new IndexedFileRecord
+            {
+                Id = existing?.Id ?? Guid.NewGuid().ToString(),
+                SiteId = config.SiteId,
+                RemotePath = confirmed.Path,
+                ParentId = "cfapi",
+                Name = confirmed.Name,
+                IsDir = false,
+                Size = confirmed.Size,
+                RemoteModified = confirmed.Modified,
+                LocalModified = new DateTimeOffset(fi.LastWriteTimeUtc, TimeSpan.Zero),
+                ContentVersion = confirmed.ContentVersionFingerprint,
+                SyncState = SyncItemState.Synced,
+                LocalCachePath = fullLocalPath,
+                LastSyncedAt = DateTimeOffset.UtcNow
+            });
+            await _db.ClearLocalIndexAsync(config.SiteId);
+            DiagnosticLogger.Shared.Info("CloudFiles", $"Upload & IN_SYNC complete: '{confirmed.Path}'");
+        }
+        catch (Exception ex)
+        {
+            DiagnosticLogger.Shared.Error("CloudFiles", $"Upload failed for {remotePath}: {ex.Message}");
+        }
     }
 
     private void OnNotifyDelete(in CfApiNative.CF_CALLBACK_INFO info, in CfApiNative.CF_CALLBACK_PARAMETERS parameters)
@@ -367,7 +536,11 @@ public sealed class CloudFilesProvider : IDisposable
                     await client.RemoveAsync(OpenListPath.Parent(remotePath), [OpenListPath.Basename(remotePath)]);
                     ActivityOccurred?.Invoke($"已同步删除云端：{OpenListPath.Basename(remotePath)}");
                 }
-                catch { status = unchecked((int)0x80070005); }
+                catch (Exception ex)
+                {
+                    DiagnosticLogger.Shared.Warn("CloudFiles", $"NOTIFY_DELETE failed for '{remotePath}': {ex.Message}");
+                    status = unchecked((int)0x80070005);
+                }
             }
             var opInfo = new CfApiNative.CF_OPERATION_INFO
             {
@@ -379,10 +552,12 @@ public sealed class CloudFilesProvider : IDisposable
             };
             var opParams = new CfApiNative.CF_OPERATION_PARAMETERS
             {
-                ParamSize = (uint)Marshal.SizeOf<CfApiNative.CF_OPERATION_PARAMETERS>(),
+                ParamSize = CfApiNative.AckDeleteParamSize,
                 AckCompletionStatus = status
             };
-            _ = CfApiNative.CfExecute(in opInfo, ref opParams);
+            var hr = CfApiNative.CfExecute(in opInfo, ref opParams);
+            if (hr != CfApiNative.S_OK)
+                DiagnosticLogger.Shared.Error("CloudFiles", $"CfExecute(ACK_DELETE) HR=0x{hr:X8}");
         });
     }
 
@@ -406,7 +581,11 @@ public sealed class CloudFilesProvider : IDisposable
                     await client.RenameAsync(remotePath, newName);
                     ActivityOccurred?.Invoke($"已同步重命名：{OpenListPath.Basename(remotePath)} → {newName}");
                 }
-                catch { status = unchecked((int)0x80070005); }
+                catch (Exception ex)
+                {
+                    DiagnosticLogger.Shared.Warn("CloudFiles", $"NOTIFY_RENAME failed for '{remotePath}': {ex.Message}");
+                    status = unchecked((int)0x80070005);
+                }
             }
             var opInfo = new CfApiNative.CF_OPERATION_INFO
             {
@@ -418,10 +597,12 @@ public sealed class CloudFilesProvider : IDisposable
             };
             var opParams = new CfApiNative.CF_OPERATION_PARAMETERS
             {
-                ParamSize = (uint)Marshal.SizeOf<CfApiNative.CF_OPERATION_PARAMETERS>(),
+                ParamSize = CfApiNative.AckRenameParamSize,
                 AckCompletionStatus = status
             };
-            _ = CfApiNative.CfExecute(in opInfo, ref opParams);
+            var hr = CfApiNative.CfExecute(in opInfo, ref opParams);
+            if (hr != CfApiNative.S_OK)
+                DiagnosticLogger.Shared.Error("CloudFiles", $"CfExecute(ACK_RENAME) HR=0x{hr:X8}");
         });
     }
 
@@ -468,7 +649,7 @@ public sealed class CloudFilesProvider : IDisposable
         };
         var opParams = new CfApiNative.CF_OPERATION_PARAMETERS
         {
-            ParamSize = (uint)Marshal.SizeOf<CfApiNative.CF_OPERATION_PARAMETERS>(),
+            ParamSize = CfApiNative.TransferDataParamSize,
             CompletionStatus = hr,
             Offset = offset,
             Length = length

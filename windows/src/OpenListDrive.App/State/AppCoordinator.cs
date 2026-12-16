@@ -681,7 +681,7 @@ public sealed class AppCoordinator
             queue.Enqueue(startRoot);
             int dirs = 0, items = 0;
 
-            while (queue.Count > 0 && dirs < 1500 && !ct.IsCancellationRequested)
+            while (queue.Count > 0 && dirs < 10000 && !ct.IsCancellationRequested)
             {
                 var dir = queue.Dequeue();
                 if (!visited.Add(dir)) continue;
@@ -696,9 +696,12 @@ public sealed class AppCoordinator
                         if (!visited.Contains(child.Path)) queue.Enqueue(child.Path);
 
                     LocalIndexProgressText = $"已索引 {dirs} 目录 / {items} 项";
-                    if (dirs % 8 == 0) await RefreshLocalIndexStatsAsync(targetSiteId);
-                    RaiseStateChanged();
-                    await Task.Delay(60, ct);
+                    if (dirs % 8 == 0)
+                    {
+                        await RefreshLocalIndexStatsAsync(targetSiteId);
+                        RaiseStateChanged();
+                    }
+                    await Task.Delay(25, ct);
                 }
                 catch { }
             }
