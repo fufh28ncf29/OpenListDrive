@@ -43,6 +43,7 @@ public sealed class CloudFilesProvider : IDisposable
     /// </summary>
     public Func<string, Guid, string, TransferOrigin, string?, Func<RemoteFileItem?, Task>?, Task>? EnqueueUploadTaskAsync { get; set; }
     public Func<Guid, string, bool>? IsRemoteUploadActive { get; set; }
+    public Func<string, Task>? CancelUploadsForLocalPathAsync { get; set; }
     public Func<TransferKind, TransferOrigin, string?, string, Guid?, string, Guid?, string, long, Guid>? BeginTrackedTransfer { get; set; }
     public Action<Guid, long, long, double>? UpdateTrackedTransfer { get; set; }
     public Func<Guid, bool, string?, Task>? CompleteTrackedTransferAsync { get; set; }
@@ -118,7 +119,19 @@ public sealed class CloudFilesProvider : IDisposable
             };
             watcher.Created += (_, e) => ScheduleNewLocalItemUpload(config, e.FullPath);
             watcher.Changed += (_, e) => ScheduleNewLocalItemUpload(config, e.FullPath);
-            watcher.Renamed += (_, e) => ScheduleNewLocalItemUpload(config, e.FullPath);
+            watcher.Renamed += (_, e) =>
+            {
+                _recentUploadEnqueues.TryRemove(e.OldFullPath, out _);
+                if (CancelUploadsForLocalPathAsync is not null)
+                    _ = Task.Run(() => CancelUploadsForLocalPathAsync(e.OldFullPath));
+                ScheduleNewLocalItemUpload(config, e.FullPath);
+            };
+            watcher.Deleted += (_, e) =>
+            {
+                _recentUploadEnqueues.TryRemove(e.FullPath, out _);
+                if (CancelUploadsForLocalPathAsync is not null)
+                    _ = Task.Run(() => CancelUploadsForLocalPathAsync(e.FullPath));
+            };
             watcher.Error += (_, e) =>
             {
                 DiagnosticLogger.Shared.Warn("CloudFiles", $"FileSystemWatcher overflow/error for '{config.LocalRootPath}': {e.GetException().Message}; running reconciliation scan.");
@@ -633,9 +646,10 @@ public sealed class CloudFilesProvider : IDisposable
                     if (!File.Exists(fullLocalPath)) return;
                     try
                     {
-                        // Opening with FileShare.Read fails while Explorer holds Write access, yet coexists cleanly with Windows Defender read-only scan!
+                        // Opening with FileShare.Read | FileShare.Delete fails while Explorer holds Write access,
+                        // coexists with Windows Defender read-only scan, AND NEVER blocks user deletion/move!
                         long len;
-                        using (var probe = new FileStream(fullLocalPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                        using (var probe = new FileStream(fullLocalPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
                         {
                             len = probe.Length;
                         }
@@ -775,22 +789,34 @@ public sealed class CloudFilesProvider : IDisposable
 
     private void OnNotifyDelete(in CfApiNative.CF_CALLBACK_INFO info, in CfApiNative.CF_CALLBACK_PARAMETERS parameters)
     {
-        if (!TryResolveContext(info, out var config, out _, out var remotePath)) return;
+        if (!TryResolveContext(info, out var config, out var fullLocalPath, out var remotePath)) return;
         var connKey = info.ConnectionKey;
         var txKey = info.TransferKey;
         var reqKey = info.RequestKey;
 
         _ = Task.Run(async () =>
         {
+            // Immediately release any open upload handle on this file/folder before deleting!
+            _recentUploadEnqueues.TryRemove(fullLocalPath, out _);
+            if (CancelUploadsForLocalPathAsync is not null)
+            {
+                try { await CancelUploadsForLocalPathAsync(fullLocalPath); } catch { }
+            }
+
             var status = CfApiNative.S_OK;
             var client = _clientResolver(config.SiteId);
-            if (client is not null)
+            if (client is not null && remotePath != "/")
             {
                 try
                 {
                     await client.RemoveAsync(OpenListPath.Parent(remotePath), [OpenListPath.Basename(remotePath)]);
                     ActivityOccurred?.Invoke($"已同步删除云端：{OpenListPath.Basename(remotePath)}");
                     ActivityRecorded?.Invoke(new CloudActivityEvent(DateTimeOffset.Now, TransferOrigin.CloudFilesApi, "删除云端项目", remotePath));
+                }
+                catch (OpenListException ex) when (ex.IsConfirmedNotFound)
+                {
+                    // File already absent on cloud (or never finished uploading) -> allow local delete cleanly!
+                    DiagnosticLogger.Shared.Info("CloudFiles", $"NOTIFY_DELETE remote already absent '{remotePath}', allowing local delete");
                 }
                 catch (Exception ex)
                 {
@@ -819,7 +845,7 @@ public sealed class CloudFilesProvider : IDisposable
 
     private void OnNotifyRename(in CfApiNative.CF_CALLBACK_INFO info, in CfApiNative.CF_CALLBACK_PARAMETERS parameters)
     {
-        if (!TryResolveContext(info, out var config, out _, out var remotePath)) return;
+        if (!TryResolveContext(info, out var config, out var fullLocalPath, out var remotePath)) return;
         var targetLocal = parameters.RenameTargetPath != IntPtr.Zero ? Marshal.PtrToStringUni(parameters.RenameTargetPath) ?? "" : "";
         var connKey = info.ConnectionKey;
         var txKey = info.TransferKey;
@@ -827,16 +853,43 @@ public sealed class CloudFilesProvider : IDisposable
 
         _ = Task.Run(async () =>
         {
+            // Immediately release any open upload handle on the source path!
+            _recentUploadEnqueues.TryRemove(fullLocalPath, out _);
+            if (CancelUploadsForLocalPathAsync is not null)
+            {
+                try { await CancelUploadsForLocalPathAsync(fullLocalPath); } catch { }
+            }
+
             var status = CfApiNative.S_OK;
             var client = _clientResolver(config.SiteId);
-            if (client is not null && !string.IsNullOrEmpty(targetLocal))
+            if (client is not null && !string.IsNullOrEmpty(targetLocal) && remotePath != "/")
             {
                 try
                 {
-                    var newName = Path.GetFileName(targetLocal);
-                    await client.RenameAsync(remotePath, newName);
-                    ActivityOccurred?.Invoke($"已同步重命名：{OpenListPath.Basename(remotePath)} → {newName}");
-                    ActivityRecorded?.Invoke(new CloudActivityEvent(DateTimeOffset.Now, TransferOrigin.CloudFilesApi, "重命名云端项目", $"{OpenListPath.Basename(remotePath)} → {newName}"));
+                    var rootFull = Path.GetFullPath(config.LocalRootPath).TrimEnd('\\');
+                    var normTarget = targetLocal.StartsWith(@"\\", StringComparison.Ordinal) || targetLocal.Contains(':')
+                        ? targetLocal
+                        : targetLocal;
+                    var movedOutsideSyncRoot = !normTarget.Contains(rootFull.TrimStart('\\'), StringComparison.OrdinalIgnoreCase);
+
+                    if (movedOutsideSyncRoot || normTarget.Contains("$Recycle.Bin", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // User deleted to Recycle Bin or moved the item out of OpenList Drive -> remove remote copy cleanly
+                        await client.RemoveAsync(OpenListPath.Parent(remotePath), [OpenListPath.Basename(remotePath)]);
+                        ActivityRecorded?.Invoke(new CloudActivityEvent(DateTimeOffset.Now, TransferOrigin.CloudFilesApi, "移出/回收站删除", remotePath));
+                    }
+                    else
+                    {
+                        var newName = Path.GetFileName(normTarget);
+                        await client.RenameAsync(remotePath, newName);
+                        ActivityOccurred?.Invoke($"已同步重命名：{OpenListPath.Basename(remotePath)} → {newName}");
+                        ActivityRecorded?.Invoke(new CloudActivityEvent(DateTimeOffset.Now, TransferOrigin.CloudFilesApi, "重命名云端项目", $"{OpenListPath.Basename(remotePath)} → {newName}"));
+                    }
+                }
+                catch (OpenListException ex) when (ex.IsConfirmedNotFound)
+                {
+                    // File already absent on cloud -> allow Explorer move/recycle/rename cleanly instead of trapping user!
+                    DiagnosticLogger.Shared.Info("CloudFiles", $"NOTIFY_RENAME remote already absent '{remotePath}', allowing local operation");
                 }
                 catch (Exception ex)
                 {

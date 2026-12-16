@@ -15,7 +15,11 @@ public sealed class AppUpdateManager
     {
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
         http.DefaultRequestHeaders.UserAgent.ParseAdd("OpenListDrive-Windows/1.0.0");
-        var json = await http.GetStringAsync(feedUrl, ct);
+        using var resp = await http.GetAsync(feedUrl, ct);
+        if (resp.StatusCode == System.Net.HttpStatusCode.NotFound)
+            return null; // No formal GitHub Release published yet -> up to date on current build
+        resp.EnsureSuccessStatusCode();
+        var json = await resp.Content.ReadAsStringAsync(ct);
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
         var tag = (root.TryGetProperty("tag_name", out var t) ? t.GetString() ?? "" : "").TrimStart('v', 'V');

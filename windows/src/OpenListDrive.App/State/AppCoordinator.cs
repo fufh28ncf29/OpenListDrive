@@ -141,6 +141,8 @@ public sealed class AppCoordinator
         };
         CloudFilesProvider.IsRemoteUploadActive = (siteId, remotePath)
             => TransferEngine.HasActiveUpload(siteId, remotePath);
+        CloudFilesProvider.CancelUploadsForLocalPathAsync = localPath
+            => TransferEngine.CancelTasksForLocalPathAsync(localPath);
         CloudFilesProvider.BeginTrackedTransfer = (kind, origin, detail, fileName, srcSite, srcPath, dstSite, dstPath, totalBytes)
             => TransferEngine.BeginExternalTrackedTask(kind, origin, detail, fileName, srcSite, srcPath, dstSite, dstPath, totalBytes).Id;
         CloudFilesProvider.UpdateTrackedTransfer = (taskId, done, total, bps)

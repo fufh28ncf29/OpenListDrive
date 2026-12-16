@@ -18,7 +18,7 @@ public static class ChecksumVerifier
             _ => throw new NotSupportedException($"不支持的校验算法：{algorithm}")
         };
 
-        await using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 256 * 1024, useAsync: true);
+        await using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 256 * 1024, useAsync: true);
         var buffer = new byte[256 * 1024];
         int read;
         while ((read = await stream.ReadAsync(buffer, ct)) > 0)

@@ -17,11 +17,11 @@
                 <TextBlock x:Name="SpeedSummaryText" Opacity="0.72" FontSize="13" />
             </StackPanel>
             <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" VerticalAlignment="Center">
-                <Button Content="打开文件" Style="{ThemeResource AccentButtonStyle}" Click="OpenSelectedFile_Click" />
-                <Button Content="打开所在目录" Click="ShowSelectedInExplorer_Click" />
+                <Button Content="在云端查看" Style="{ThemeResource AccentButtonStyle}" Click="OpenCloudFolder_Click" />
+                <Button Content="定位本地文件" Click="ShowSelectedInExplorer_Click" />
                 <Button Content="全部暂停" Click="PauseAll_Click" />
                 <Button Content="全部继续" Click="ResumeAll_Click" />
-                <Button Content="重试全部失败" Click="RetryAllFailed_Click" />
+                <Button Content="重试失败" Click="RetryAllFailed_Click" />
                 <Button Content="清理已完成" Click="ClearCompleted_Click" />
             </StackPanel>
         </Grid>
@@ -54,17 +54,17 @@
                        FontSize="12"
                        Opacity="0.68"
                        TextWrapping="Wrap"
-                       Text="所有 CFAPI 拖入上传/按需下载、WinFsp 虚拟磁盘写入与云盘内复制粘贴、文件浏览器及同步任务均统一在此显示并同步至 OpenList。" />
+                       Text="每条任务均支持右侧一键暂停/继续/取消与定位，原地平滑刷新不闪烁；取消任务后将立即释放文件占用。" />
         </Grid>
 
         <!-- Main Split: Task Queue (Left) + Live Cloud Activity Stream (Right) -->
         <Grid Grid.Row="2" ColumnSpacing="14">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="330" />
+                <ColumnDefinition Width="320" />
             </Grid.ColumnDefinitions>
 
-            <!-- Left: Transfer & Sync Task Queue -->
+            <!-- Left: Zero-Flicker Observable Task Queue with Direct Inline Action Buttons -->
             <Border Grid.Column="0"
                     Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                     BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
@@ -77,18 +77,26 @@
                               IsDoubleTapEnabled="True"
                               DoubleTapped="TransfersListView_DoubleTapped"
                               RightTapped="TransfersListView_RightTapped">
+                        <ListView.ItemContainerStyle>
+                            <Style TargetType="ListViewItem">
+                                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                            </Style>
+                        </ListView.ItemContainerStyle>
                         <ListView.ContextFlyout>
                             <MenuFlyout x:Name="TransferContextMenu">
-                                <MenuFlyoutItem Text="直接打开文件 / 运行" Click="OpenSelectedFile_Click">
+                                <MenuFlyoutItem Text="在云端目录中查看" Click="OpenCloudFolder_Click">
+                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE753;" /></MenuFlyoutItem.Icon>
+                                </MenuFlyoutItem>
+                                <MenuFlyoutItem Text="打开已下载的本地文件" Click="OpenDownloadedFile_Click">
                                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8E5;" /></MenuFlyoutItem.Icon>
                                 </MenuFlyoutItem>
-                                <MenuFlyoutItem Text="在资源管理器中显示所在目录" Click="ShowSelectedInExplorer_Click">
+                                <MenuFlyoutItem Text="在资源管理器中选中本地文件" Click="ShowSelectedInExplorer_Click">
                                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xED25;" /></MenuFlyoutItem.Icon>
                                 </MenuFlyoutItem>
                                 <MenuFlyoutSeparator />
                                 <MenuFlyoutItem Text="暂停任务" Click="PauseSelected_Click" />
                                 <MenuFlyoutItem Text="继续 / 重试任务" Click="ResumeSelected_Click" />
-                                <MenuFlyoutItem Text="取消任务" Click="CancelSelected_Click" />
+                                <MenuFlyoutItem Text="取消任务并释放文件" Click="CancelSelected_Click" />
                             </MenuFlyout>
                         </ListView.ContextFlyout>
                         <ListView.ItemTemplate>
@@ -114,11 +122,38 @@
                                                    VerticalAlignment="Center" />
                                     </StackPanel>
 
-                                    <TextBlock Grid.Column="1"
-                                               Text="{Binding StatusBadge}"
-                                               Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
-                                               FontWeight="SemiBold"
-                                               VerticalAlignment="Center" />
+                                    <!-- Status + Direct Inline Buttons (Never requires fighting right-click menus!) -->
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding StatusBadge}"
+                                                   Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                                                   FontWeight="SemiBold"
+                                                   VerticalAlignment="Center"
+                                                   Margin="0,0,4,0" />
+                                        <Button Content="暂停"
+                                                Padding="8,3"
+                                                FontSize="11"
+                                                Tag="{Binding TaskId}"
+                                                Visibility="{Binding PauseVisibility}"
+                                                Click="InlinePause_Click" />
+                                        <Button Content="继续/重试"
+                                                Padding="8,3"
+                                                FontSize="11"
+                                                Tag="{Binding TaskId}"
+                                                Visibility="{Binding ResumeVisibility}"
+                                                Click="InlineResume_Click" />
+                                        <Button Content="取消"
+                                                Padding="8,3"
+                                                FontSize="11"
+                                                Tag="{Binding TaskId}"
+                                                Visibility="{Binding CancelVisibility}"
+                                                Click="InlineCancel_Click" />
+                                        <Button Content="定位"
+                                                Padding="8,3"
+                                                FontSize="11"
+                                                Tag="{Binding TaskId}"
+                                                ToolTipService.ToolTip="在资源管理器中选中本地文件（不进入压缩包）"
+                                                Click="InlineReveal_Click" />
+                                    </StackPanel>
 
                                     <ProgressBar Grid.Row="1" Grid.ColumnSpan="2" Minimum="0" Maximum="100" Value="{Binding Percent}" IsIndeterminate="{Binding IsCloudCommitting}" />
 
@@ -146,7 +181,7 @@
                 </Grid>
             </Border>
 
-            <!-- Right: Live Cloud Mutation & Sync Activity Stream -->
+            <!-- Right: Zero-Flicker Live Cloud Mutation & Sync Activity Stream -->
             <Border Grid.Column="1"
                     Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                     BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"

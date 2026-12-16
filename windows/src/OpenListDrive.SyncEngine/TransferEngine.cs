@@ -364,6 +364,31 @@ public sealed class TransferEngine
         }
     }
 
+    /// <summary>
+    /// Immediately cancels any queued/running upload whose local source path equals or lives inside `localPath`,
+    /// releasing all open file handles immediately so Windows Explorer can delete/move the file or folder cleanly!
+    /// </summary>
+    public async Task CancelTasksForLocalPathAsync(string localPath)
+    {
+        if (string.IsNullOrWhiteSpace(localPath)) return;
+        var norm = Path.GetFullPath(localPath).TrimEnd('\\');
+        var prefix = norm + "\\";
+        var matches = _tasks.Values.Where(t =>
+            t.Kind == TransferKind.Upload
+            && t.State is TransferState.Queued or TransferState.Running or TransferState.Verifying
+            && !string.IsNullOrEmpty(t.SourcePath)
+            && (t.SourcePath.TrimEnd('\\').Equals(norm, StringComparison.OrdinalIgnoreCase)
+                || t.SourcePath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
+            .Select(t => t.Id)
+            .ToList();
+
+        foreach (var id in matches)
+        {
+            DiagnosticLogger.Shared.Info("Transfer", $"Cancelling upload {id} because local path was deleted/moved: '{norm}'");
+            await CancelTaskAsync(id);
+        }
+    }
+
     public async Task PauseAllAsync()
     {
         foreach (var t in _tasks.Values.Where(x => x.State is TransferState.Running or TransferState.Queued))

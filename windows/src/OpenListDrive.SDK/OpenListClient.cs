@@ -326,7 +326,7 @@ public sealed class OpenListClient : IDisposable
         var fileInfo = new FileInfo(localFilePath);
         var fileSize = fileInfo.Length;
 
-        using var uploadStream = new FileStream(localFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 256 * 1024, useAsync: true);
+        using var uploadStream = new FileStream(localFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 256 * 1024, useAsync: true);
         using var content = new ThrottledStreamContent(uploadStream, fileSize, throttle, progress, onStreamSentToServer);
         content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
         content.Headers.ContentLength = fileSize;
