@@ -46,14 +46,19 @@ if (-not (Test-Path $OpenListExe)) {
 $SlnPath = Join-Path $RepoRoot "windows\OpenListDrive.Windows.sln"
 Write-Host "=== [2/5] Building Windows Solution ($Configuration | $MsBuildPlatform) ===" -ForegroundColor Cyan
 dotnet restore $SlnPath -p:Platform=$MsBuildPlatform
+if ($LASTEXITCODE -ne 0) { throw "dotnet restore failed" }
 dotnet build $SlnPath -c $Configuration -p:Platform=$MsBuildPlatform --no-restore
+if ($LASTEXITCODE -ne 0) { throw "dotnet build failed" }
 
 if (-not $SkipTests -and $Arch -eq "x64") {
     Write-Host "=== [3/5] Running Live xUnit Tests against Real Windows openlist.exe ===" -ForegroundColor Cyan
     $env:OPENLIST_WIN_EXE = $OpenListExe
     dotnet test (Join-Path $RepoRoot "windows\tests\OpenListDrive.Core.Tests\OpenListDrive.Core.Tests.csproj") -c $Configuration --verbosity normal
+    if ($LASTEXITCODE -ne 0) { throw "dotnet test failed" }
     dotnet test (Join-Path $RepoRoot "windows\tests\OpenListDrive.SDK.Tests\OpenListDrive.SDK.Tests.csproj") -c $Configuration --verbosity normal
+    if ($LASTEXITCODE -ne 0) { throw "dotnet test failed" }
     dotnet test (Join-Path $RepoRoot "windows\tests\OpenListDrive.SyncEngine.Tests\OpenListDrive.SyncEngine.Tests.csproj") -c $Configuration --verbosity normal
+    if ($LASTEXITCODE -ne 0) { throw "dotnet test failed" }
 }
 
 Write-Host "=== [4/5] Publishing Self-Contained WinUI 3 App ($Rid) ===" -ForegroundColor Cyan
@@ -71,6 +76,7 @@ dotnet publish (Join-Path $RepoRoot "windows\src\OpenListDrive.App\OpenListDrive
     -p:EnableMsixTooling=true `
     -p:WindowsAppSDKSelfContained=true `
     -o $AppOutDir
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$AppOutDir/OpenListDrive.exe")) { throw "Missing published OpenListDrive.exe" }
 
 python "$RepoRoot/scripts/package-cinema.py" "$AppOutDir" "$Arch"
 if ($LASTEXITCODE -ne 0) { throw "Cinema verification failed" }
