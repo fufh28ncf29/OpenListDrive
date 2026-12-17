@@ -353,7 +353,7 @@ public actor SyncEngine {
         // 2. Scan local directory tree
         let localFiles: [String: LocalFileEntry]
         do {
-                localFiles = try collectLocalTree(
+            localFiles = try collectLocalTree(
                 localRoot: localRoot,
                 selectiveSubpaths: task.selectiveSubpaths,
                 ignorePatterns: task.ignorePatterns
@@ -773,6 +773,10 @@ public actor SyncEngine {
         while !queue.isEmpty {
             let dir = queue.removeFirst()
             let listing = try await client.listAllEntries(path: dir, refresh: refresh)
+            guard listing.items.count == listing.total,
+                  Set(listing.items.map { $0.name.lowercased() }).count == listing.items.count else {
+                throw OpenListError.decodingError("远程目录分页缺失或文件名冲突，已中止同步")
+            }
             for item in listing.items {
                 guard let rel = relativePath(of: item.path, under: remoteRoot) else { continue }
                 if IgnoreRuleMatcher.shouldIgnore(path: rel, patterns: ignorePatterns) { continue }

@@ -113,6 +113,31 @@ public sealed class LiveSyncEngineTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Recovery_ArchivesRemoteDeletesAndBlocksMissingRoot()
+    {
+        var local = Path.Combine(_tempRoot, "Recovery");
+        Directory.CreateDirectory(local);
+        await File.WriteAllTextAsync(Path.Combine(local, "keep.txt"), "keep");
+        await File.WriteAllTextAsync(Path.Combine(local, "restore.txt"), "original");
+        var task = new FolderSyncTask
+        {
+            SiteId = _siteId, Name = "Recovery", LocalFolderPath = local,
+            RemoteFolderPath = "/SyncDrive/Recovery", Direction = SyncDirection.Bidirectional, Enabled = false
+        };
+        await _sync.AddFolderSyncTaskAsync(task);
+        Assert.Equal(2, (await _sync.RunFolderSyncAsync(task, forceRemoteRefresh: true)).UploadedCount);
+        var remote = Path.Combine(_backingDir,"Recovery");
+        File.Delete(Path.Combine(remote,"restore.txt"));
+        var r = await _sync.RunFolderSyncAsync(task, forceRemoteRefresh: true);
+        Assert.Equal(1, r.DeletedLocalCount);
+        var saved = Directory.GetFiles(Path.Combine(_container.RootDirectory,"Recovered"), "restore.txt",SearchOption.AllDirectories);
+        Assert.Equal("original", await File.ReadAllTextAsync(Assert.Single(saved)));
+        Directory.Move(local, local+"-offline");
+        Assert.False((await _sync.RunFolderSyncAsync(task, forceRemoteRefresh: true)).IsFullyClean);
+        Assert.True(File.Exists(Path.Combine(remote,"keep.txt")));
+    }
+
+    [Fact]
     public async Task MassDeleteGuard_BlocksUnexpectedMassDeletion()
     {
         var localFolder = Path.Combine(_tempRoot, "MassDeleteFolder");

@@ -278,7 +278,14 @@ public sealed class SyncEngine : IDisposable
             }
 
             // 2. Scan local NTFS tree
-            var localFiles = CollectLocalTree(localRoot, task.SelectiveSubpaths, task.IgnorePatterns);
+            Dictionary<string, LocalFileEntry> localFiles;
+            try { localFiles = CollectLocalTree(localRoot, task.SelectiveSubpaths, task.IgnorePatterns); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                await PersistTaskStatusAsync(task, "本地扫描不完整，已停止同步：" + ex.Message, false, ct: ct);
+                SetStatus(SyncEngineStatus.Error);
+                return new(0, 0, 0, 0, 0, 1, false, false, DateTimeOffset.UtcNow);
+            }
 
             // 4. Evaluate Mass-Delete Guard BEFORE any deletion!
             var allRels = new HashSet<string>(localFiles.Keys, StringComparer.OrdinalIgnoreCase);
@@ -575,6 +582,9 @@ public sealed class SyncEngine : IDisposable
         {
             var dir = queue.Dequeue();
             var listing = await client.ListAllEntriesAsync(dir, refresh: refresh, ct: ct);
+            if (listing.Items.Count != listing.Total ||
+                listing.Items.Select(i => i.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != listing.Items.Count)
+                throw new IOException("远程目录分页缺失或文件名冲突，已中止同步");
             foreach (var item in listing.Items)
             {
                 var rel = OpenListPath.RelativePath(item.Path, remoteRoot);

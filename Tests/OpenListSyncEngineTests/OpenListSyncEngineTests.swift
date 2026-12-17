@@ -222,5 +222,18 @@ struct OpenListSyncEngineTests {
         #expect(s2.downloadedCount == 1)
         let downloadedText = try String(contentsOf: localSyncDir.appendingPathComponent("云端电影 说明.txt"), encoding: .utf8)
         #expect(downloadedText == "云端中文内容-2026")
+
+        let fm = FileManager.default
+        try fm.removeItem(at: remoteTargetDir.appendingPathComponent("云端电影 说明.txt"))
+        let removed = try await engine.runFolderSync(task: task, forceRemoteRefresh: true)
+        #expect(removed.deletedLocalCount == 1)
+        let recovery = container.rootURL.appendingPathComponent("Recovered")
+        let paths = try fm.subpathsOfDirectory(atPath: recovery.path)
+        let saved = try #require(paths.first { $0.hasSuffix("云端电影 说明.txt") })
+        #expect(try String(contentsOf: recovery.appendingPathComponent(saved), encoding: .utf8) == downloadedText)
+        try fm.moveItem(at: localSyncDir, to: tmpRoot.appendingPathComponent("offline"))
+        let offline = try await engine.runFolderSync(task: task, forceRemoteRefresh: true)
+        #expect(!offline.isFullyClean)
+        #expect(fm.fileExists(atPath: remoteTargetDir.appendingPathComponent("中文测试报告.txt").path))
     }
 }

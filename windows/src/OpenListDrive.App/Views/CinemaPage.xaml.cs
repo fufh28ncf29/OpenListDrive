@@ -81,7 +81,7 @@ public sealed partial class CinemaPage : Page
         var scanning = op is "add" or "scan" or "rescan";
         PauseBtn.Visibility = scanning ? Visibility.Visible : Visibility.Collapsed;
         PauseBtn.Content = "暂停扫描";
-        Toolbar.IsEnabled = Wall.IsEnabled = Paging.IsEnabled = SettingsPanel.IsEnabled = false;
+        Toolbar.IsHitTestVisible = Wall.IsEnabled = Paging.IsHitTestVisible = SettingsPanel.IsHitTestVisible = Category.IsEnabled = Query.IsEnabled = Folder.IsEnabled = Token.IsEnabled = false;
         Working.IsActive = true;
         Notice.Text = scanning ? "扫描中，已完成的目录会自动保存…" : op == "play" ? "正在使用 mpv 播放。按 J 切换字幕，按 # 切换音轨。" : "";
         try
@@ -112,7 +112,7 @@ public sealed partial class CinemaPage : Page
         {
             _busy = Working.IsActive = false;
             PauseBtn.Visibility = Visibility.Collapsed;
-            Toolbar.IsEnabled = Wall.IsEnabled = Paging.IsEnabled = SettingsPanel.IsEnabled = true;
+            Toolbar.IsHitTestVisible = Wall.IsEnabled = Paging.IsHitTestVisible = SettingsPanel.IsHitTestVisible = Category.IsEnabled = Query.IsEnabled = Folder.IsEnabled = Token.IsEnabled = true;
         }
     }
 
