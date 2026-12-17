@@ -225,27 +225,52 @@ public sealed class TransferEngine
 
     public async Task<int> EnqueueFolderDownloadAsync(Guid sourceSiteId, string remoteDir, string destinationLocalParent, CancellationToken ct = default)
     {
-        var folderName = OpenListPath.Basename(remoteDir);
-        var localBase = Path.Combine(destinationLocalParent, WindowsNtfsPathGuard.SanitizeForNtfs(folderName));
+        var normRoot = OpenListPath.Normalize(remoteDir);
+        var folderName = OpenListPath.Basename(normRoot);
+        var localBase = Path.Combine(destinationLocalParent, WindowsNtfsPathGuard.SanitizeForNtfs(string.IsNullOrEmpty(folderName) ? "OpenListDownload" : folderName));
         Directory.CreateDirectory(localBase);
 
         var count = 0;
-        if (_clients.TryGetValue(sourceSiteId, out var client))
+        var hasOpenList = _clients.TryGetValue(sourceSiteId, out var client);
+        var hasWebDav = !hasOpenList && _webdavClients.TryGetValue(sourceSiteId, out var webdav);
+        if (!hasOpenList && !hasWebDav)
+            throw new InvalidOperationException("目标站点尚未连接，无法扫描远程目录");
+
+        var queue = new Queue<string>();
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        queue.Enqueue(normRoot);
+        visited.Add(normRoot);
+
+        while (queue.Count > 0)
         {
-            var queue = new Queue<string>();
-            queue.Enqueue(OpenListPath.Normalize(remoteDir));
-            while (queue.Count > 0)
+            ct.ThrowIfCancellationRequested();
+            var dir = queue.Dequeue();
+            var listing = hasOpenList
+                ? await client!.ListAllEntriesAsync(dir, ct: ct)
+                : await _webdavClients[sourceSiteId].ListDirectoryAsync(dir, ct: ct);
+
+            foreach (var item in listing.Items)
             {
-                var dir = queue.Dequeue();
-                var listing = await client.ListAllEntriesAsync(dir, ct: ct);
-                foreach (var item in listing.Items)
+                var rel = OpenListPath.RelativePath(item.Path, normRoot) ?? item.Name;
+                var safeParts = rel
+                    .Split('/', StringSplitOptions.RemoveEmptyEntries)
+                    .Select(WindowsNtfsPathGuard.SanitizeForNtfs)
+                    .ToArray();
+                var dest = safeParts.Length > 0
+                    ? Path.Combine(new[] { localBase }.Concat(safeParts).ToArray())
+                    : Path.Combine(localBase, WindowsNtfsPathGuard.SanitizeForNtfs(item.Name));
+
+                if (item.IsDir)
                 {
-                    if (item.IsDir) { queue.Enqueue(item.Path); continue; }
-                    var rel = OpenListPath.RelativePath(item.Path, remoteDir) ?? item.Name;
-                    var dest = Path.Combine(localBase, rel.Replace('/', Path.DirectorySeparatorChar));
-                    await EnqueueDownloadAsync(sourceSiteId, item.Path, dest, item.Size);
-                    count++;
+                    Directory.CreateDirectory(dest);
+                    var normChild = OpenListPath.Normalize(item.Path);
+                    if (visited.Add(normChild))
+                        queue.Enqueue(normChild);
+                    continue;
                 }
+
+                await EnqueueDownloadAsync(sourceSiteId, item.Path, dest, item.Size);
+                count++;
             }
         }
         return count;

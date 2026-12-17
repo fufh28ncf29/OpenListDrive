@@ -271,6 +271,23 @@ public sealed class LiveSyncEngineTests : IAsyncLifetime
 
         var copiedSub = await _client.ListAllEntriesAsync("/SyncDrive/UnifiedDst/UnifiedSrc/Sub", refresh: true);
         Assert.Contains(copiedSub.Items, i => i.Name == "copied.txt");
+
+        // 4. Recursive folder download to local disk (verifying nested subfolders & files download cleanly)
+        var dlTargetRoot = Path.Combine(_tempRoot, "folder-dl-out");
+        Directory.CreateDirectory(dlTargetRoot);
+        var dlDone = new TaskCompletionSource<TransferTaskRecord>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _transfer.TransferCompleted += t =>
+        {
+            if (t.Kind == TransferKind.Download && t.SourcePath == "/SyncDrive/UnifiedSrc/Sub/copied.txt")
+                dlDone.TrySetResult(t);
+        };
+        var queuedFiles = await _transfer.EnqueueFolderDownloadAsync(_siteId, "/SyncDrive/UnifiedSrc", dlTargetRoot);
+        Assert.Equal(1, queuedFiles);
+        var finishedDl = await dlDone.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.Equal(TransferState.Completed, finishedDl.State);
+        var expectedLocalFile = Path.Combine(dlTargetRoot, "UnifiedSrc", "Sub", "copied.txt");
+        Assert.True(File.Exists(expectedLocalFile));
+        Assert.Equal("winfsp pasted cloud content 2026", await File.ReadAllTextAsync(expectedLocalFile));
     }
 
     private static string LocateOpenListExe()

@@ -526,14 +526,53 @@ public sealed partial class FileBrowserPage : Page
     {
         if (_coordinator.SelectedSite is not { } site || items.Count == 0) return;
         Directory.CreateDirectory(_coordinator.Settings.DefaultDownloadDirectory);
-        var count = 0;
-        foreach (var item in items.Where(i => !i.IsDir))
+
+        var fileCount = 0;
+        var folderCount = 0;
+        var folders = items.Where(i => i.IsDir).ToList();
+        var files = items.Where(i => !i.IsDir).ToList();
+
+        if (folders.Count > 0)
         {
-            var dest = Path.Combine(_coordinator.Settings.DefaultDownloadDirectory, item.Name);
-            await _coordinator.TransferEngine.EnqueueDownloadAsync(site.Id, item.Path, dest, item.Size);
-            count++;
+            var label = folders.Count == 1 ? $"「{folders[0].Name}」" : $"{folders.Count} 个文件夹";
+            _coordinator.PostInfo($"正在扫描文件夹 {label} 并加入递归下载队列…");
         }
-        if (count > 0) _coordinator.PostInfo($"已将 {count} 个文件加入下载队列 → {_coordinator.Settings.DefaultDownloadDirectory}（完成后可在传输中心双击打开或右键定位目录）");
+
+        try
+        {
+            foreach (var item in files)
+            {
+                var dest = Path.Combine(
+                    _coordinator.Settings.DefaultDownloadDirectory,
+                    OpenListDrive.Core.Paths.WindowsNtfsPathGuard.SanitizeForNtfs(item.Name));
+                await _coordinator.TransferEngine.EnqueueDownloadAsync(site.Id, item.Path, dest, item.Size);
+                fileCount++;
+            }
+
+            foreach (var dir in folders)
+            {
+                var added = await _coordinator.TransferEngine.EnqueueFolderDownloadAsync(
+                    site.Id,
+                    dir.Path,
+                    _coordinator.Settings.DefaultDownloadDirectory);
+                fileCount += added;
+                folderCount++;
+            }
+
+            if (fileCount > 0)
+            {
+                var scopeText = folderCount > 0 ? $"{folderCount} 个文件夹（共 {fileCount} 个文件）" : $"{fileCount} 个文件";
+                _coordinator.PostInfo($"已将 {scopeText} 加入下载队列 → {_coordinator.Settings.DefaultDownloadDirectory}（完成后可在传输中心双击打开或右键定位目录）");
+            }
+            else if (folderCount > 0)
+            {
+                _coordinator.PostInfo($"所选文件夹为空，已在本地创建目录 → {_coordinator.Settings.DefaultDownloadDirectory}");
+            }
+        }
+        catch (Exception ex)
+        {
+            _coordinator.PostError($"加入下载队列失败：{ex.Message}");
+        }
     }
 
     private async void ShareSelected_Click(object sender, RoutedEventArgs e)
