@@ -69,8 +69,9 @@ if (-not (Test-Path $RcloneExe)) {
     Remove-Item -Force $RcloneZip
 }
 if ($Arch -eq "x64") {
-    & $RcloneExe version | Select-Object -First 2
+    $rcloneVerOut = & $RcloneExe version
     if ($LASTEXITCODE -ne 0) { throw "rclone.exe version smoke test failed" }
+    $rcloneVerOut | Select-Object -First 2
 }
 
 $SlnPath = Join-Path $RepoRoot "windows\OpenListDrive.Windows.sln"

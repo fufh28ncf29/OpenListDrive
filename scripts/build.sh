@@ -62,7 +62,7 @@ RCLONE_SRC="$ROOT_DIR/Vendor/rclone/rclone"
 if [[ -x "$RCLONE_SRC" ]]; then
   cp "$RCLONE_SRC" "$APP_BUNDLE/Contents/Resources/Binaries/rclone"
   chmod +x "$APP_BUNDLE/Contents/Resources/Binaries/rclone"
-  echo "    Embedded: $("$RCLONE_SRC" version | head -n 1 || true)"
+  echo "    Embedded: $("$RCLONE_SRC" version | sed -n '1p' || true)"
 else
   echo "WARNING: Vendor/rclone/rclone not found; building without bundled rclone." >&2
 fi

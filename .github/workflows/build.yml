@@ -46,7 +46,7 @@ jobs:
           cp Vendor/rclone/rclone-v1.76.1-osx-arm64/rclone Vendor/rclone/rclone
           chmod +x Vendor/rclone/rclone
           rm -rf Vendor/rclone/rclone-v1.76.1-osx-arm64 Vendor/rclone/rclone-v1.76.1-osx-arm64.zip
-          ./Vendor/rclone/rclone version | head -n 2
+          ./Vendor/rclone/rclone version
 
       - name: Run Live Integration & Unit Test Suites
         run: |
