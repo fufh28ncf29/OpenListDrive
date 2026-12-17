@@ -986,6 +986,15 @@ public sealed class AppCoordinator
         PostInfo("已安全卸载虚拟磁盘");
     }
 
+    public async Task DeleteVirtualDriveMountAsync(Guid mountId)
+    {
+        if (VirtualDriveManager.IsMounted(mountId))
+            await VirtualDriveManager.UnmountAsync(mountId);
+        await Database.DeleteVirtualDriveMountAsync(mountId);
+        await RefreshSnapshotsAsync();
+        PostInfo("已删除虚拟磁盘挂载配置");
+    }
+
     // MARK: - Folder Sync & Shell IPC
 
     public async Task AddFolderSyncTaskAsync(FolderSyncTask task)

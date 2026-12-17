@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using OpenListDrive.Core.Logging;
@@ -54,6 +55,11 @@ public sealed class OpenListClient : IDisposable
     private readonly ConcurrentDictionary<string, bool> _proxyRequiredMounts = new(StringComparer.OrdinalIgnoreCase);
     private string? _authToken;
     private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNameCaseInsensitive = true };
+    // Never HTML-escape '+' as '\u002B' (Go jsoniter rejects "2026-12-18T02:34:19\u002B08:00" as invalid RFC3339!)
+    public static readonly JsonSerializerOptions RelaxedJsonOpts = new()
+    {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
 
     public Uri BaseUri { get; }
 
@@ -802,7 +808,7 @@ public sealed class OpenListClient : IDisposable
         await RequestOptionalJsonAsync<JsonElement>(
             HttpMethod.Post,
             "/api/admin/storage/update",
-            obj.ToJsonString(),
+            obj.ToJsonString(RelaxedJsonOpts),
             requiresAuth: true,
             ct: ct);
 
@@ -870,7 +876,7 @@ public sealed class OpenListClient : IDisposable
             req.Headers.TryAddWithoutValidation("Authorization", _authToken);
         if (body is not null)
         {
-            var json = body is string rawJson ? rawJson : JsonSerializer.Serialize(body);
+            var json = body is string rawJson ? rawJson : JsonSerializer.Serialize(body, RelaxedJsonOpts);
             req.Content = new StringContent(json, Encoding.UTF8, "application/json");
         }
 

@@ -398,6 +398,17 @@ public sealed partial class CloudDrivesPage : Page
         }
     }
 
+    private async void DeleteSelectedVirtualDrive_Click(object sender, RoutedEventArgs e)
+    {
+        var row = VirtualDrivesList.SelectedItem as VirtualDriveRowVm
+            ?? (VirtualDrivesList.ItemsSource as IEnumerable<VirtualDriveRowVm>)?.FirstOrDefault();
+        if (row is not null)
+        {
+            await _coordinator.DeleteVirtualDriveMountAsync(row.Config.Id);
+            _ = RefreshRcloneLiveStatsAsync();
+        }
+    }
+
     private void BuildFullIndexForVirtualDrive_Click(object sender, RoutedEventArgs e)
     {
         if (_coordinator.IsBuildingLocalIndex)

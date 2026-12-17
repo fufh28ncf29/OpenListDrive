@@ -432,7 +432,12 @@ public static unsafe class CfApiNative
     public const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
     public const uint FILE_ATTRIBUTE_OFFLINE = 0x00001000;
     public const uint FILE_ATTRIBUTE_RECALL_ON_OPEN = 0x00040000;
+    public const uint FILE_ATTRIBUTE_PINNED = 0x00080000;
+    public const uint FILE_ATTRIBUTE_UNPINNED = 0x00100000;
     public const uint FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x00400000;
+    public const uint FILE_FLAG_OPEN_NO_RECALL = 0x00100000;
+    public const int HRESULT_CLOUD_FILE_REQUEST_CANCELED = unchecked((int)0x8007018E);
+    public const int HRESULT_CLOUD_FILE_REQUEST_ABORTED = unchecked((int)0x8007018C);
     public static readonly IntPtr INVALID_HANDLE_VALUE = new(-1);
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -482,6 +487,23 @@ public static unsafe class CfApiNative
             IntPtr.Zero,
             3,          // OPEN_EXISTING
             0x02000000, // FILE_FLAG_BACKUP_SEMANTICS
+            IntPtr.Zero);
+
+    /// <summary>
+    /// Opens a placeholder file handle with `FILE_FLAG_OPEN_NO_RECALL` so explicit CFAPI operations
+    /// (`CfHydratePlaceholder`, `CfDehydratePlaceholder`, `CfSetPinState`) can run cleanly without
+    /// triggering implicit recall or failing on read-only attributes.
+    /// </summary>
+    public static Microsoft.Win32.SafeHandles.SafeFileHandle OpenPlaceholderHandleNoRecall(string filePath, bool includeWriteData)
+        => CreateFileW(
+            filePath,
+            includeWriteData
+                ? 0x00100183u // FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE
+                : 0x00100181u, // FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE
+            0x00000007, // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+            IntPtr.Zero,
+            3,          // OPEN_EXISTING
+            FILE_FLAG_OPEN_NO_RECALL,
             IntPtr.Zero);
 
     /// <summary>

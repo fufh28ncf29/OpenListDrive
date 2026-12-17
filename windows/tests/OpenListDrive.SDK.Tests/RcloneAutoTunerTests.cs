@@ -91,4 +91,17 @@ public sealed class RcloneAutoTunerTests
         Assert.True(baidu302.RequiresWebDavNativeProxy);
         Assert.False(local302.RequiresWebDavNativeProxy);
     }
+
+    [Fact]
+    public void RelaxedJsonOpts_PreservesPlusTimezoneOffsetWithoutUnicodeEscaping()
+    {
+        var raw = "{\"id\":1,\"modified\":\"2026-12-18T02:34:19.2633476+08:00\",\"webdav_policy\":\"302_redirect\"}";
+        var obj = System.Text.Json.Nodes.JsonNode.Parse(raw)!.AsObject();
+        obj["webdav_policy"] = "native_proxy";
+        var serialized = obj.ToJsonString(OpenListClient.RelaxedJsonOpts);
+
+        Assert.Contains("+08:00", serialized);
+        Assert.DoesNotContain("\\u002B", serialized, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("\"native_proxy\"", serialized);
+    }
 }

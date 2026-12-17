@@ -221,10 +221,11 @@ public sealed class RcloneMountProcess : IAsyncDisposable, IDisposable
         {
             if (proc.HasExited)
             {
+                var exitCode = proc.ExitCode;
                 var tail = ReadLogTail(logFile);
                 await instance.DisposeAsync();
                 throw new InvalidOperationException(
-                    $"rclone 挂载盘符 {letter}: 启动后异常退出 (exit={proc.ExitCode})。{(string.IsNullOrWhiteSpace(tail) ? "" : $"日志：{tail}")}");
+                    $"rclone 挂载盘符 {letter}: 启动后异常退出 (exit={exitCode})。{(string.IsNullOrWhiteSpace(tail) ? "" : $"日志：{tail}")}");
             }
             if (Directory.Exists(rootPath))
             {
