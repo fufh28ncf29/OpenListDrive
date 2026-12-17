@@ -7,14 +7,30 @@ import {gateway} from './player.mjs'
 import {api,listing,inside,checked} from './network.mjs'
 
 const exec=promisify(execFile)
-export const same=(a,b)=>a.normalize('NFC').toLowerCase()===b.normalize('NFC').toLowerCase()
+const fold=name=>name.normalize('NFC').toLowerCase()
+export const same=(a,b)=>fold(a)===fold(b)
 export const fingerprint=f=>[f.name,f.size,f.modified].join('|')
 const date=s=>s?.match(/^\d{4}-\d{2}-\d{2}/)?.[0]||''
 const num=s=>Number.isFinite(+s)&&+s>0?+s:undefined
+// Each listing is an immutable snapshot. Build its name index once per scan batch.
+const indexes=new WeakMap()
 export function sidecars(files,file,personal) {
-    const name=stem(file),matches=files.filter(x=>!x.is_dir&&video.test(x.name))
-    const single=matches.length===1,ambiguous=matches.filter(x=>same(stem(x.name),name)).length>1
-    const find=names=>names.map(n=>files.find(x=>same(x.name,n)&&!x.is_dir)).find(Boolean)
+    if(!indexes.has(files)){
+        const names=new Map(),stems=new Map()
+        let videos=0
+        for(const f of files){
+            if(f.is_dir)continue
+            names.set(fold(f.name),f)
+            if(!video.test(f.name))continue
+            videos++
+            const k=fold(stem(f.name))
+            stems.set(k,(stems.get(k)||0)+1)
+        }
+        indexes.set(files,{names,stems,videos})
+    }
+    const {names,stems,videos}=indexes.get(files)
+    const name=stem(file),single=videos===1,ambiguous=stems.get(fold(name))>1
+    const find=options=>options.map(n=>names.get(fold(n))).find(Boolean)
     const bases=[...['-poster','.poster','_poster','','-thumb'].map(x=>name+x),
         ...(single||!personal?['poster','cover','folder']:[])]
     return {ambiguous,info:find([name+'.nfo',...(single?['movie.nfo']:[])]),
@@ -51,8 +67,9 @@ async function probe(url) {
     const [n,d]=(v.avg_frame_rate||'').split('/')
     const time=format.tags?.['com.apple.quicktime.creationdate']||format.tags?.creation_time||v.tags?.creation_time
     const recorded=time&&date(time)&&Number.isFinite(Date.parse(time))?time:''
+    const duration=num(format.duration)||num(v.duration)
     return {width:v.width,height:v.height,codec:v.codec_name,audio:a?.codec_name,channels:a?.channels,
-        seconds:num(Math.round(num(format.duration)||num(v.duration)||0)),
+        seconds:duration?Math.max(1,Math.round(duration)):undefined,
         fps:num(Math.round(n/d*100)/100),recorded,date:date(recorded),year:recorded.slice(0,4)}
 }
 async function frame(url,seconds) {

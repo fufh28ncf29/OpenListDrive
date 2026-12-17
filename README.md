@@ -4,7 +4,7 @@
 
 ## 关键特性
 
-- **[媒体中心使用与恢复指南](docs/CINEMA.md)**。右键 OpenList 影视目录加入片库，按需匹配 TMDB，分季查看、切换版本、用 mpv 续播。改名和生成 NFO、海报需要预览确认。
+- **[媒体中心使用与恢复指南](docs/CINEMA.md)**。个人视频优先使用同目录 NFO 和封面，缺失时通过 FFprobe 和 FFmpeg 生成，可自动写回原目录。电影与剧集可选 TMDB 匹配。媒体库使用 mpv 和 uosc 播放，支持续播。
 
 - **三种工作模式**：内置 OpenList v4.2.10 本地服务端（默认仅监听 `127.0.0.1`）、多站点远程客户端（NAS/VPS/Docker/WebDAV）、以及混合模式（按站点严格隔离凭据、缓存与元数据）。
 - **macOS 原生版 (`Sources/`)**：Swift 6 + SwiftUI + AppKit、Liquid Glass 材质、FSEvents 双向同步、SQLite WAL 本地目录索引、智能 `.nfo`/`-poster`/`-thumb` 媒体配对与图片画廊 `←`/`→` 翻页。

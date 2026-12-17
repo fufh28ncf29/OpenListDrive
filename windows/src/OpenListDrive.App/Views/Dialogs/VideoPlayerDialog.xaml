@@ -60,7 +60,7 @@
                                     HorizontalAlignment="Stretch"
                                     VerticalAlignment="Stretch">
                     <MediaPlayerElement.TransportControls>
-                        <MediaTransportControls IsCompact="False" IsFullWindowButtonVisible="True"
+                        <MediaTransportControls IsCompact="False"
                             IsPlaybackRateButtonVisible="True" IsPlaybackRateEnabled="True"
                             IsSkipBackwardButtonVisible="True" IsSkipBackwardEnabled="True"
                             IsSkipForwardButtonVisible="True" IsSkipForwardEnabled="True"/>
@@ -80,7 +80,7 @@
         <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="8">
             <FontIcon Glyph="&#xE753;" FontSize="14" Foreground="#7DE6D5"/>
             <TextBlock Text="云端播放" FontSize="12" Foreground="#C1CCD9"/>
-            <TextBlock Text="·  可拖动进度条，选择倍速或全屏" FontSize="12" Foreground="#8E9BAD"/>
+            <TextBlock Text="·  支持拖动进度条和倍速播放" FontSize="12" Foreground="#8E9BAD"/>
         </StackPanel>
     </Grid>
 </ContentDialog>

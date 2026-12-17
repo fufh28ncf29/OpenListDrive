@@ -19,6 +19,8 @@ public sealed partial class VideoPlayerDialog : ContentDialog
     private readonly Action<RemoteFileItem>? _onDownloadRequested;
     private Uri? _streamUri;
     private MediaPlayer? _player;
+    private XamlRoot? _observedRoot;
+    private bool _closed;
 
     public VideoPlayerDialog(OpenListClient client, RemoteFileItem item, Action<RemoteFileItem>? onDownloadRequested = null)
     {
@@ -31,10 +33,10 @@ public sealed partial class VideoPlayerDialog : ContentDialog
         Loaded += (_, _) =>
         {
             FitStage();
-            XamlRoot.Changed += OnRootChanged;
+            _observedRoot = XamlRoot;
+            _observedRoot.Changed += OnRootChanged;
             _ = StartStreamingAsync();
         };
-        Unloaded += (_, _) => { if (XamlRoot != null) XamlRoot.Changed -= OnRootChanged; };
     }
 
     private void OnRootChanged(XamlRoot sender, XamlRootChangedEventArgs args) => FitStage();
@@ -51,6 +53,7 @@ public sealed partial class VideoPlayerDialog : ContentDialog
         try
         {
             var full = await _client.GetItemAsync(_item.Path);
+            if (_closed) return;
             _streamUri = App.Coordinator.MediaStreamProxy.RegisterPlaybackUri(_client, full);
 
             _player = new MediaPlayer
@@ -100,6 +103,8 @@ public sealed partial class VideoPlayerDialog : ContentDialog
 
     private void Dialog_Closing(ContentDialog sender, ContentDialogClosingEventArgs args)
     {
+        _closed = true;
+        if (_observedRoot != null) _observedRoot.Changed -= OnRootChanged;
         try
         {
             _player?.Pause();

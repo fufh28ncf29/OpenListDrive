@@ -103,6 +103,11 @@ test('real video, missing files only, read-only and ambiguous stems',{skip:!exis
         '-metadata','creation_time=2024-06-18T12:30:00Z','-c:v','mpeg4','-movflags','frag_keyframe+empty_moov','-f','mp4','pipe:1'])
     const files={'/A/IMG_001.mov':data}
     const {run,app,reads,puts,site}=await setup(t,files)
+    const cached=await run({sync:false})
+    assert.equal(puts.length,0)
+    assert.ok(existsSync(cached.items[0].poster))
+    assert.equal((await run({sync:false})).total,1)
+    assert.equal(puts.length,0)
     const first=await run({})
     assert.deepEqual(puts,['/A/IMG_001.nfo','/A/IMG_001-poster.jpg'],first.message)
     const row=app.find(first.items[0].id)
@@ -127,5 +132,13 @@ test('real video, missing files only, read-only and ambiguous stems',{skip:!exis
     site.protected=[]
     files['/A/IMG_001.mp4']=data
     assert.match((await scan()).message,/同名/)
+    assert.equal(puts.length,4)
+    delete files['/A/IMG_001.mp4']
+    const original=app.readMeta.bind(app)
+    app.readMeta=async (...args)=>{
+        files['/A/IMG_001.NFO']=Buffer.from('<movie><title>其他设备</title></movie>')
+        return original(...args)
+    }
+    assert.match((await scan()).message,/冲突/)
     assert.equal(puts.length,4)
 })

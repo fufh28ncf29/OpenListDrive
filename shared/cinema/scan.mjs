@@ -81,7 +81,7 @@ export class Scanner {
         const old=this.rows('SELECT * FROM sources WHERE root=? AND path=?',this.active.id,full)[0]
         const prev=old&&JSON.parse(old.meta)
         const online=!personal&&!local&&!info&&!show&&this.q.token
-        if(old?.signature===signature && (prev.manual||!online||prev.image) && (!(local||prev.image)||existsSync(prev.poster)))return {signature,m:prev}
+        if(old?.signature===signature && (prev.manual||!online||prev.image) && (!(local||prev.image||prev.poster)||existsSync(prev.poster)))return {signature,m:prev}
         const text=async x=>{
             if(!x)return ''
             const resource=p.join(x.parent||path,x.name)

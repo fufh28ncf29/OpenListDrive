@@ -7,6 +7,8 @@ on:
       - 'windows/**'
       - 'shared/**'
       - 'scripts/build-windows.ps1'
+      - 'scripts/package-cinema.py'
+      - 'scripts/verify-cinema.mjs'
       - '.github/workflows/build-windows.yml'
   pull_request:
     branches: [ main ]
@@ -46,6 +48,15 @@ jobs:
         run: |
           dotnet restore windows/OpenListDrive.Windows.sln -p:Platform=x64
           dotnet build windows/OpenListDrive.Windows.sln -c Release -p:Platform=x64 --no-restore
+
+      - name: Show WinUI compiler diagnostics
+        if: failure()
+        shell: pwsh
+        run: |
+          Get-ChildItem windows/src/OpenListDrive.App/obj -Recurse -Filter output.json -ErrorAction SilentlyContinue | ForEach-Object {
+            $report = Get-Content $_.FullName -Raw | ConvertFrom-Json
+            $report.LogEntries | Where-Object { $_.Message } | Select-Object -Last 30 | Format-List
+          }
 
       - name: Run Core & Windows Feature Unit Tests
         shell: pwsh

@@ -9,8 +9,8 @@ export const norm = s => s.toLowerCase().replace(/[\s._:·\-()（）]/g,'')
 const clean = s => s.replace(/^\[[^\]]+\]\s*/,'').split(/(?:[ ._[(\-])(?:19\d{2}|20\d{2}|2160p|1080[pi]|720p|4k|uhd|blu.?ray|web.?dl|remux|x26[45]|hdr|hevc|tmdb)\b/i)[0].replace(/[._]+/g,' ').replace(/[\s\[(\-]+$/,'').trim()
 export const field = (x,k) => {
     const text = x.match(new RegExp('<'+k+'(?:\\s[^>]*)?>([\\s\\S]*?)</'+k+'>','i'))?.[1] || ''
-        return text.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g,'$1').replaceAll('&lt;','<').replaceAll('&gt;','>').replaceAll('&quot;','"').replaceAll('&apos;',"'").replaceAll('&amp;','&').trim()
-    }
+    return text.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g,'$1').replaceAll('&lt;','<').replaceAll('&gt;','>').replaceAll('&quot;','"').replaceAll('&apos;',"'").replaceAll('&amp;','&').trim()
+}
 export function identify(path,xml='',show='') {
     const file = stem(path), parent = p.basename(p.dirname(path))
     const series = parent.match(/^(?:S(?:eason)?[ ._-]*0*(\d{1,2})|第(\d+)季)(?:\D|$)/i)
