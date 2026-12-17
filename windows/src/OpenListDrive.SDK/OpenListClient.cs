@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -22,6 +23,7 @@ public sealed class OpenListClient : IDisposable
 {
     private readonly HttpClient _http;
     private readonly HttpClient _longListHttp;
+    private readonly ConcurrentDictionary<string, bool> _proxyRequiredMounts = new(StringComparer.OrdinalIgnoreCase);
     private string? _authToken;
     private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNameCaseInsensitive = true };
 
@@ -446,66 +448,76 @@ public sealed class OpenListClient : IDisposable
                 existingOffset = len;
         }
 
-        using var req = new HttpRequestMessage(HttpMethod.Get, downloadUri);
-        if (downloadUri.Host.Equals(BaseUri.Host, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(_authToken))
-            req.Headers.TryAddWithoutValidation("Authorization", _authToken);
-        if (existingOffset > 0)
-            req.Headers.Range = new RangeHeaderValue(existingOffset, null);
-
         using var dlClient = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
-        using var resp = await dlClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+        HttpResponseMessage resp = await SendDownloadRequestAsync(dlClient, downloadUri, existingOffset, null, ct);
 
-        if (resp.StatusCode == HttpStatusCode.Unauthorized)
-            throw new OpenListException(OpenListErrorKind.AuthExpired, "下载鉴权失败 (HTTP 401)", 401);
-        if (resp.StatusCode == HttpStatusCode.NotFound)
-            throw new OpenListException(OpenListErrorKind.NotFound, "下载对象不存在 (HTTP 404)", 404);
-        if (resp.StatusCode is not HttpStatusCode.OK and not HttpStatusCode.PartialContent)
-            throw new OpenListException(OpenListErrorKind.ServerError, $"下载失败 HTTP {(int)resp.StatusCode}", (int)resp.StatusCode);
-
-        var isResumed = resp.StatusCode == HttpStatusCode.PartialContent && existingOffset > 0;
-        var mode = isResumed ? FileMode.OpenOrCreate : FileMode.Create;
-        long written = isResumed ? existingOffset : 0;
-        var totalExpected = item.Size > 0 ? item.Size : Math.Max(0, (resp.Content.Headers.ContentLength ?? 0) + written);
-
-        await using (var remoteStream = await resp.Content.ReadAsStreamAsync(ct))
-        await using (var fs = new FileStream(tempPath, mode, FileAccess.Write, FileShare.None, 256 * 1024, useAsync: true))
+        // Automatic fallback to OpenList's /p/<path>?force=1&d=1 proxy when direct CDN URLs reject
+        // missing driver headers (e.g., Quark/UC HTTP 412 Precondition Failed, Baidu/115 HTTP 403).
+        if (ShouldFallbackToProxy(downloadUri, resp.StatusCode))
         {
-            if (isResumed) fs.Seek(0, SeekOrigin.End);
-            var buffer = new byte[256 * 1024];
-            var start = DateTimeOffset.UtcNow;
-            var lastEmit = start;
-            int read;
-            while ((read = await remoteStream.ReadAsync(buffer, ct)) > 0)
-            {
-                if (throttle is not null)
-                    await throttle.ConsumeAsync(read, ct);
-                await fs.WriteAsync(buffer.AsMemory(0, read), ct);
-                written += read;
+            var originalCode = (int)resp.StatusCode;
+            resp.Dispose();
+            RememberMountRequiresProxy(item.Path);
+            var proxyUri = BuildProxyStreamUri(item.Path, item.Sign);
+            DiagnosticLogger.Shared.Info("OpenListSDK",
+                $"Direct download returned HTTP {originalCode} for '{item.Path}' (provider='{item.Provider}'); retrying via OpenList /p/ proxy");
+            resp = await SendDownloadRequestAsync(dlClient, proxyUri, existingOffset, null, ct);
+        }
 
-                var now = DateTimeOffset.UtcNow;
-                if ((now - lastEmit).TotalMilliseconds >= 150)
+        using (resp)
+        {
+            if (resp.StatusCode == HttpStatusCode.Unauthorized)
+                throw new OpenListException(OpenListErrorKind.AuthExpired, "下载鉴权失败 (HTTP 401)", 401);
+            if (resp.StatusCode == HttpStatusCode.NotFound)
+                throw new OpenListException(OpenListErrorKind.NotFound, "下载对象不存在 (HTTP 404)", 404);
+            if (resp.StatusCode is not HttpStatusCode.OK and not HttpStatusCode.PartialContent)
+                throw new OpenListException(OpenListErrorKind.ServerError, $"下载失败 HTTP {(int)resp.StatusCode}", (int)resp.StatusCode);
+
+            var isResumed = resp.StatusCode == HttpStatusCode.PartialContent && existingOffset > 0;
+            var mode = isResumed ? FileMode.OpenOrCreate : FileMode.Create;
+            long written = isResumed ? existingOffset : 0;
+            var totalExpected = item.Size > 0 ? item.Size : Math.Max(0, (resp.Content.Headers.ContentLength ?? 0) + written);
+
+            await using (var remoteStream = await resp.Content.ReadAsStreamAsync(ct))
+            await using (var fs = new FileStream(tempPath, mode, FileAccess.Write, FileShare.None, 256 * 1024, useAsync: true))
+            {
+                if (isResumed) fs.Seek(0, SeekOrigin.End);
+                var buffer = new byte[256 * 1024];
+                var start = DateTimeOffset.UtcNow;
+                var lastEmit = start;
+                int read;
+                while ((read = await remoteStream.ReadAsync(buffer, ct)) > 0)
                 {
-                    var elapsed = Math.Max(0.01, (now - start).TotalSeconds);
-                    progress?.Invoke(written, totalExpected, (written - (isResumed ? existingOffset : 0)) / elapsed);
-                    lastEmit = now;
+                    if (throttle is not null)
+                        await throttle.ConsumeAsync(read, ct);
+                    await fs.WriteAsync(buffer.AsMemory(0, read), ct);
+                    written += read;
+
+                    var now = DateTimeOffset.UtcNow;
+                    if ((now - lastEmit).TotalMilliseconds >= 150)
+                    {
+                        var elapsed = Math.Max(0.01, (now - start).TotalSeconds);
+                        progress?.Invoke(written, totalExpected, (written - (isResumed ? existingOffset : 0)) / elapsed);
+                        lastEmit = now;
+                    }
+                }
+                await fs.FlushAsync(ct);
+            }
+
+            if (verifyChecksum && item.PreferredHash is { } hash)
+            {
+                var ok = await ChecksumVerifier.VerifyAsync(tempPath, hash.Algorithm, hash.Value, ct);
+                if (!ok)
+                {
+                    try { File.Delete(tempPath); } catch { }
+                    throw new OpenListException(OpenListErrorKind.ChecksumMismatch, $"下载校验失败 ({hash.Algorithm})");
                 }
             }
-            await fs.FlushAsync(ct);
-        }
 
-        if (verifyChecksum && item.PreferredHash is { } hash)
-        {
-            var ok = await ChecksumVerifier.VerifyAsync(tempPath, hash.Algorithm, hash.Value, ct);
-            if (!ok)
-            {
-                try { File.Delete(tempPath); } catch { }
-                throw new OpenListException(OpenListErrorKind.ChecksumMismatch, $"下载校验失败 ({hash.Algorithm})");
-            }
+            File.Move(tempPath, destinationFilePath, overwrite: true);
+            progress?.Invoke(written, totalExpected, 0);
+            return item;
         }
-
-        File.Move(tempPath, destinationFilePath, overwrite: true);
-        progress?.Invoke(written, totalExpected, 0);
-        return item;
     }
 
     /// <summary>
@@ -521,50 +533,122 @@ public sealed class OpenListClient : IDisposable
             : offset + destination.Length - 1;
 
         var uri = ResolveDownloadUri(item);
+        var resp = await SendDownloadRequestAsync(_http, uri, offset, end, ct);
+        if (ShouldFallbackToProxy(uri, resp.StatusCode))
+        {
+            var originalCode = (int)resp.StatusCode;
+            resp.Dispose();
+            RememberMountRequiresProxy(item.Path);
+            var proxyUri = BuildProxyStreamUri(item.Path, item.Sign);
+            DiagnosticLogger.Shared.Info("OpenListSDK",
+                $"Range read returned HTTP {originalCode} for '{item.Path}' (provider='{item.Provider}'); retrying via OpenList /p/ proxy");
+            resp = await SendDownloadRequestAsync(_http, proxyUri, offset, end, ct);
+        }
+
+        using (resp)
+        {
+            if (!resp.IsSuccessStatusCode)
+                throw new OpenListException(OpenListErrorKind.ServerError, $"分片读取失败 HTTP {(int)resp.StatusCode}", (int)resp.StatusCode);
+
+            await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+            var totalRead = 0;
+            while (totalRead < destination.Length)
+            {
+                var n = await stream.ReadAsync(destination[totalRead..], ct);
+                if (n == 0) break;
+                totalRead += n;
+            }
+            return totalRead;
+        }
+    }
+
+    private async Task<HttpResponseMessage> SendDownloadRequestAsync(
+        HttpClient client,
+        Uri uri,
+        long rangeStart,
+        long? rangeEnd,
+        CancellationToken ct)
+    {
         using var req = new HttpRequestMessage(HttpMethod.Get, uri);
         if (uri.Host.Equals(BaseUri.Host, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(_authToken))
             req.Headers.TryAddWithoutValidation("Authorization", _authToken);
-        req.Headers.Range = new RangeHeaderValue(offset, end);
-
-        using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
-        if (!resp.IsSuccessStatusCode)
-            throw new OpenListException(OpenListErrorKind.ServerError, $"分片读取失败 HTTP {(int)resp.StatusCode}", (int)resp.StatusCode);
-
-        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
-        var totalRead = 0;
-        while (totalRead < destination.Length)
-        {
-            var n = await stream.ReadAsync(destination[totalRead..], ct);
-            if (n == 0) break;
-            totalRead += n;
-        }
-        return totalRead;
+        if (rangeStart > 0 || rangeEnd.HasValue)
+            req.Headers.Range = new RangeHeaderValue(rangeStart, rangeEnd);
+        return await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
     }
+
+    public bool ShouldPreferProxyStream(RemoteFileItem item)
+    {
+        if (MountRequiresProxy(item.Path))
+            return true;
+        var provider = item.Provider ?? "";
+        if (provider.Equals("Quark", StringComparison.OrdinalIgnoreCase)
+            || provider.Equals("QuarkOrUC", StringComparison.OrdinalIgnoreCase)
+            || provider.Equals("UC", StringComparison.OrdinalIgnoreCase)
+            || provider.StartsWith("BaiduNetdisk", StringComparison.OrdinalIgnoreCase)
+            || provider.StartsWith("115", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    public bool ShouldFallbackToProxy(Uri attemptedUri, HttpStatusCode statusCode)
+    {
+        if (statusCode is not (HttpStatusCode.PreconditionFailed or HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized or HttpStatusCode.Gone))
+            return false;
+        // Only fall back if we haven't already hit this OpenList server's /p/ proxy endpoint
+        var isAlreadyLocalProxy = attemptedUri.Host.Equals(BaseUri.Host, StringComparison.OrdinalIgnoreCase)
+            && attemptedUri.Port == BaseUri.Port
+            && attemptedUri.AbsolutePath.StartsWith("/p/", StringComparison.Ordinal);
+        return !isAlreadyLocalProxy;
+    }
+
+    public void RememberMountRequiresProxy(string remotePath)
+    {
+        var mount = ExtractTopMount(remotePath);
+        if (!string.IsNullOrEmpty(mount) && _proxyRequiredMounts.Count < 128)
+            _proxyRequiredMounts[mount] = true;
+    }
+
+    private bool MountRequiresProxy(string remotePath)
+    {
+        var mount = ExtractTopMount(remotePath);
+        return !string.IsNullOrEmpty(mount) && _proxyRequiredMounts.ContainsKey(mount);
+    }
+
+    private static string ExtractTopMount(string remotePath)
+    {
+        var norm = OpenListPath.Normalize(remotePath);
+        var idx = norm.IndexOf('/', 1);
+        return idx > 1 ? norm[..idx] : norm;
+    }
+
+    private static string EncodeUrlPath(string normPath)
+        => string.Join("/", normPath.Split('/').Select(Uri.EscapeDataString));
 
     public Uri ResolveDownloadUri(RemoteFileItem item)
     {
+        if (ShouldPreferProxyStream(item))
+            return BuildProxyStreamUri(item.Path, item.Sign);
+
         if (!string.IsNullOrWhiteSpace(item.RawUrl) && Uri.TryCreate(item.RawUrl, UriKind.Absolute, out var rawUri))
             return rawUri;
 
         var norm = OpenListPath.Normalize(item.Path);
-        var ub = new UriBuilder(BaseUri)
-        {
-            Path = "/d" + norm
-        };
+        var rel = "/d" + EncodeUrlPath(norm);
         if (!string.IsNullOrEmpty(item.Sign))
-            ub.Query = "sign=" + Uri.EscapeDataString(item.Sign);
-        return ub.Uri;
+            rel += "?sign=" + Uri.EscapeDataString(item.Sign);
+        return new Uri(BaseUri, rel);
     }
 
     public Uri BuildProxyStreamUri(string remotePath, string? sign = null)
     {
         var norm = OpenListPath.Normalize(remotePath);
-        var ub = new UriBuilder(BaseUri) { Path = "/p" + norm };
-        var query = "force=1&d=1";
+        var rel = "/p" + EncodeUrlPath(norm) + "?force=1&d=1";
         if (!string.IsNullOrEmpty(sign))
-            query += "&sign=" + Uri.EscapeDataString(sign);
-        ub.Query = query;
-        return ub.Uri;
+            rel += "&sign=" + Uri.EscapeDataString(sign);
+        return new Uri(BaseUri, rel);
     }
 
     // MARK: - Admin Storage Convenience

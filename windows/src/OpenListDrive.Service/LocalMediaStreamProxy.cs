@@ -76,31 +76,45 @@ public sealed class LocalMediaStreamProxy : IDisposable
             using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
             var method = ctx.Request.HttpMethod.Equals("HEAD", StringComparison.OrdinalIgnoreCase)
                 ? HttpMethod.Head : HttpMethod.Get;
-            using var req = new HttpRequestMessage(method, targetUri);
-
-            if (targetUri.Host.Equals(client.BaseUri.Host, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(client.CurrentToken))
-                req.Headers.TryAddWithoutValidation("Authorization", client.CurrentToken);
-
             var rangeHeader = ctx.Request.Headers["Range"];
-            if (!string.IsNullOrWhiteSpace(rangeHeader))
-                req.Headers.TryAddWithoutValidation("Range", rangeHeader);
 
-            using var upstream = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
-            ctx.Response.StatusCode = (int)upstream.StatusCode;
-            ctx.Response.ContentType = GuessMimeType(fullItem.Name);
-            ctx.Response.AddHeader("Accept-Ranges", "bytes");
-
-            if (upstream.Content.Headers.ContentRange is { } cr)
-                ctx.Response.AddHeader("Content-Range", cr.ToString());
-            if (upstream.Content.Headers.ContentLength is long cl)
-                ctx.Response.ContentLength64 = cl;
-
-            if (method == HttpMethod.Get)
+            async Task<HttpResponseMessage> SendUpstreamAsync(Uri uri)
             {
-                await using var stream = await upstream.Content.ReadAsStreamAsync(ct);
-                await stream.CopyToAsync(ctx.Response.OutputStream, 128 * 1024, ct);
+                using var req = new HttpRequestMessage(method, uri);
+                if (uri.Host.Equals(client.BaseUri.Host, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(client.CurrentToken))
+                    req.Headers.TryAddWithoutValidation("Authorization", client.CurrentToken);
+                if (!string.IsNullOrWhiteSpace(rangeHeader))
+                    req.Headers.TryAddWithoutValidation("Range", rangeHeader);
+                return await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
             }
-            ctx.Response.OutputStream.Close();
+
+            var upstream = await SendUpstreamAsync(targetUri);
+            if (client.ShouldFallbackToProxy(targetUri, upstream.StatusCode))
+            {
+                upstream.Dispose();
+                client.RememberMountRequiresProxy(fullItem.Path);
+                var proxyUri = client.BuildProxyStreamUri(fullItem.Path, fullItem.Sign);
+                upstream = await SendUpstreamAsync(proxyUri);
+            }
+
+            using (upstream)
+            {
+                ctx.Response.StatusCode = (int)upstream.StatusCode;
+                ctx.Response.ContentType = GuessMimeType(fullItem.Name);
+                ctx.Response.AddHeader("Accept-Ranges", "bytes");
+
+                if (upstream.Content.Headers.ContentRange is { } cr)
+                    ctx.Response.AddHeader("Content-Range", cr.ToString());
+                if (upstream.Content.Headers.ContentLength is long cl)
+                    ctx.Response.ContentLength64 = cl;
+
+                if (method == HttpMethod.Get)
+                {
+                    await using var stream = await upstream.Content.ReadAsStreamAsync(ct);
+                    await stream.CopyToAsync(ctx.Response.OutputStream, 128 * 1024, ct);
+                }
+                ctx.Response.OutputStream.Close();
+            }
         }
         catch
         {

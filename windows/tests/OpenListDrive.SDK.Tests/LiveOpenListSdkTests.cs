@@ -203,6 +203,75 @@ public sealed class LiveOpenListSdkTests : IClassFixture<LiveOpenListWindowsFixt
         Assert.Equal("ABCDEFGHIJ", slice);
     }
 
+    [Fact]
+    public async Task QuarkHttp412Fallback_ReadRangeAndMediaProxy_RecoverViaOpenListForceProxy()
+    {
+        var samplePath = Path.Combine(_fx.TempRoot, "quark-412-sample.bin");
+        var bytes = Encoding.UTF8.GetBytes("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
+        await File.WriteAllBytesAsync(samplePath, bytes);
+        var uploaded = await _fx.Client.UploadFileStreamAsync(samplePath, "/LiveDrive/quark-412-sample.bin");
+
+        // 1. Quark driver items proactively resolve to OpenList /p/<path>?force=1&d=1
+        using var testClient = new OpenListClient(_fx.Client.BaseUri, _fx.Client.CurrentToken);
+        var quarkItem = uploaded with { Provider = "Quark", RawUrl = "https://dl-pc.quark.cn/fake-direct" };
+        Assert.True(testClient.ShouldPreferProxyStream(quarkItem));
+        var resolvedQuark = testClient.ResolveDownloadUri(quarkItem);
+        Assert.StartsWith("/p/", resolvedQuark.AbsolutePath);
+        Assert.Contains("force=1", resolvedQuark.Query);
+
+        // 2. Any external raw_url returning HTTP 412 (simulating Quark/UC CDN rejecting missing Cookie/Referer/UA)
+        //    MUST transparently fall back to live openlist.exe /p/?force=1&d=1 for both Range reads and media proxy!
+        var stubPort = FindFreeGatewayPort();
+        using var stub = new HttpListener();
+        stub.Prefixes.Add($"http://127.0.0.1:{stubPort}/");
+        stub.Start();
+        using var cts = new CancellationTokenSource();
+        var stubLoop = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested && stub.IsListening)
+            {
+                try
+                {
+                    var ctx = await stub.GetContextAsync();
+                    ctx.Response.StatusCode = (int)HttpStatusCode.PreconditionFailed; // HTTP 412
+                    ctx.Response.Close();
+                }
+                catch { break; }
+            }
+        });
+
+        try
+        {
+            var failingRawItem = uploaded with
+            {
+                Provider = "ThirdPartyHeaderLockedCDN",
+                RawUrl = $"http://127.0.0.1:{stubPort}/reject-412"
+            };
+
+            var buf = new byte[10];
+            var read = await testClient.ReadRangeAsync(failingRawItem, offset: 10, buf);
+            Assert.Equal(10, read);
+            Assert.Equal("ABCDEFGHIJ", Encoding.UTF8.GetString(buf));
+
+            // Also verify LocalMediaStreamProxy recovers cleanly on HTTP 412
+            using var freshClient = new OpenListClient(_fx.Client.BaseUri, _fx.Client.CurrentToken);
+            using var mediaProxy = new LocalMediaStreamProxy();
+            var streamUri = mediaProxy.RegisterPlaybackUri(freshClient, failingRawItem);
+            using var http = new HttpClient();
+            using var req = new HttpRequestMessage(HttpMethod.Get, streamUri);
+            req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(36, 45);
+            using var resp = await http.SendAsync(req);
+            Assert.Equal(HttpStatusCode.PartialContent, resp.StatusCode);
+            Assert.Equal("abcdefghij", await resp.Content.ReadAsStringAsync());
+        }
+        finally
+        {
+            cts.Cancel();
+            stub.Stop();
+            try { await stubLoop; } catch { }
+        }
+    }
+
     private static int FindFreeGatewayPort()
     {
         using var l = new TcpListener(IPAddress.Loopback, 0);

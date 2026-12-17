@@ -563,22 +563,14 @@ public actor OpenListClient {
             throw OpenListError.serverError(code: 400, message: "不能直接下载目录: \(remotePath)")
         }
 
+        let proxyURL = try buildProxyStreamURL(remotePath: remotePath, sign: item.sign)
+        let preferProxy = Self.requiresDriverProxy(provider: item.provider)
+
         let downloadURL: URL
-        if let raw = item.rawURL, !raw.isEmpty, let u = URL(string: raw) {
+        if !preferProxy, let raw = item.rawURL, !raw.isEmpty, let u = URL(string: raw) {
             downloadURL = u
         } else {
-            guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
-                throw OpenListError.invalidURL(remotePath)
-            }
-            components.path = "/d" + OpenListPath.normalize(remotePath)
-            if !item.sign.isEmpty {
-                components.queryItems = [URLQueryItem(name: "sign", value: item.sign)]
-                components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
-            }
-            guard let constructed = components.url else {
-                throw OpenListError.invalidURL(remotePath)
-            }
-            downloadURL = constructed
+            downloadURL = proxyURL
         }
 
         let fm = FileManager.default
@@ -596,22 +588,40 @@ public actor OpenListClient {
             existingOffset = sz
         }
 
-        var request = URLRequest(url: downloadURL)
-        request.httpMethod = "GET"
-        if downloadURL.host == baseURL.host, let token = authToken, !token.isEmpty {
-            request.setValue(token, forHTTPHeaderField: "Authorization")
-        }
-        if existingOffset > 0 {
-            request.setValue("bytes=\(existingOffset)-", forHTTPHeaderField: "Range")
+        func makeDownloadRequest(url: URL) -> URLRequest {
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            if url.host == baseURL.host, let token = authToken, !token.isEmpty {
+                req.setValue(token, forHTTPHeaderField: "Authorization")
+            }
+            if existingOffset > 0 {
+                req.setValue("bytes=\(existingOffset)-", forHTTPHeaderField: "Range")
+            }
+            return req
         }
 
-        let (bytesStream, response): (URLSession.AsyncBytes, URLResponse)
+        var bytesStream: URLSession.AsyncBytes
+        var response: URLResponse
         do {
-            (bytesStream, response) = try await session.bytes(for: request)
+            (bytesStream, response) = try await session.bytes(for: makeDownloadRequest(url: downloadURL))
         } catch is CancellationError {
             throw OpenListError.cancelled
         } catch {
             throw OpenListError.networkError(error.localizedDescription)
+        }
+
+        // Automatic fallback to OpenList's /p/<path>?force=1&d=1 proxy when direct CDN rejects
+        // missing driver headers (e.g., Quark/UC HTTP 412 Precondition Failed, Baidu/115 HTTP 403).
+        if let initialHTTP = response as? HTTPURLResponse,
+           [401, 403, 410, 412].contains(initialHTTP.statusCode),
+           downloadURL != proxyURL {
+            do {
+                (bytesStream, response) = try await session.bytes(for: makeDownloadRequest(url: proxyURL))
+            } catch is CancellationError {
+                throw OpenListError.cancelled
+            } catch {
+                throw OpenListError.networkError(error.localizedDescription)
+            }
         }
 
         guard let http = response as? HTTPURLResponse else {
@@ -716,6 +726,33 @@ public actor OpenListClient {
         let elapsed = max(0.001, Date().timeIntervalSince(startTime))
         progressHandler?(writtenBytes, totalExpected, Double(writtenBytes - existingOffset) / elapsed)
         return item
+    }
+
+    public func buildProxyStreamURL(remotePath: String, sign: String = "") throws -> URL {
+        let norm = OpenListPath.normalize(remotePath)
+        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            throw OpenListError.invalidURL(remotePath)
+        }
+        components.path = "/p" + norm
+        var items = [
+            URLQueryItem(name: "force", value: "1"),
+            URLQueryItem(name: "d", value: "1")
+        ]
+        if !sign.isEmpty {
+            items.append(URLQueryItem(name: "sign", value: sign))
+        }
+        components.queryItems = items
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        guard let url = components.url else {
+            throw OpenListError.invalidURL(remotePath)
+        }
+        return url
+    }
+
+    private static func requiresDriverProxy(provider: String?) -> Bool {
+        guard let p = provider?.lowercased(), !p.isEmpty else { return false }
+        return p == "quark" || p == "quarkoruc" || p == "uc"
+            || p.hasPrefix("baidunetdisk") || p.hasPrefix("115")
     }
 
     // MARK: - Internal HTTP Helpers

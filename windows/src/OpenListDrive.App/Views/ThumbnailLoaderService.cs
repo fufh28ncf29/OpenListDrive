@@ -72,6 +72,12 @@ internal sealed class ThumbnailLoaderService
                         : item;
                     var dlUri = client.ResolveDownloadUri(full);
                     bytes = await TryDownloadBytesAsync(client, dlUri, maxBytes: 12 * 1024 * 1024, ct);
+                    if (bytes is null || bytes.Length < 64)
+                    {
+                        var proxyUri = client.BuildProxyStreamUri(full.Path, full.Sign);
+                        if (proxyUri != dlUri)
+                            bytes = await TryDownloadBytesAsync(client, proxyUri, maxBytes: 12 * 1024 * 1024, ct);
+                    }
                 }
                 else if (!string.IsNullOrWhiteSpace(item.Thumb) && Uri.TryCreate(item.Thumb, UriKind.Absolute, out var fallbackThumb))
                 {

@@ -34,17 +34,28 @@ export async function listing(site,path,refresh=false) {
     }
 }
 // Let OpenList enforce driver policies. Never forward the site credential to a CDN.
+// Drivers like Quark/UC/Baidu/115 require OpenList's internal Cookie/Referer/UA headers
+// on download URLs (otherwise CDN responds HTTP 412/403); route those via /p/?force=1&d=1.
+const needsProxy=provider=>/^(quark$|quarkoruc$|uc$|baidunetdisk|115)/i.test(provider||'')
 export async function stream(site,path,range,signal,head=false) {
+    const encoded=checked(path).split('/').map(encodeURIComponent).join('/')
+    const siteOrigin=new URL(site.url).origin
     for(let retry=0;retry<2;retry++) {
         const info=await api(site,'get',{path:checked(path),password:'',refresh:!!retry},null,signal)
-        let target=new URL('/d'+path.split('/').map(encodeURIComponent).join('/'),site.url)
-        if(info.sign)target.searchParams.set('sign',info.sign)
-        if(info.raw_url && !retry)target=new URL(info.raw_url,site.url)
+        const proxyTarget=new URL('/p'+encoded,site.url)
+        proxyTarget.searchParams.set('force','1')
+        proxyTarget.searchParams.set('d','1')
+        if(info.sign)proxyTarget.searchParams.set('sign',info.sign)
+        let target=proxyTarget
+        if(!retry && info.raw_url && !needsProxy(info.provider)) {
+            const raw=new URL(info.raw_url,site.url)
+            target=raw
+        }
         if(!['https:','http:'].includes(target.protocol)) throw Error('不支持的播放协议')
         const headers=range?{Range:range}:{}
-        if(target.origin===new URL(site.url).origin && site.token) headers.Authorization=site.token
+        if(target.origin===siteOrigin && site.token) headers.Authorization=site.token
         const response=await fetch(target,{method:head?'HEAD':'GET',headers,signal})
-        if(retry||![401,403,404,410].includes(response.status)) return response
+        if(retry||![401,403,404,410,412].includes(response.status)) return response
         await response.body?.cancel()
     }
 }
