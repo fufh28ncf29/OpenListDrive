@@ -64,3 +64,7 @@ with tempfile.TemporaryDirectory() as tmp:
     if mac or arch=='x64':
         run(exe,'--no-config','--version',timeout=30)
     print("Verified Cinema runtime",binary,exe)
+    if mac or arch=='x64':
+        server = root/'Vendor'/('openlist/openlist' if mac else 'openlist-win/openlist.exe')
+        if server.exists():
+            run(dest/binary,root/'scripts/verify-cinema.mjs',dest,server,timeout=90)

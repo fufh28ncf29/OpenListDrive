@@ -37,18 +37,18 @@ export async function gateway(site,paths) {
         close:()=>{server.close(); server.closeAllConnections()}}
 }
 
-export async function play(site,row,save) {
+export async function play(site,row,save,headless=false) {
     const dir=import.meta.dirname
     const exe=join(dir,readFileSync(join(dir,'player-path.txt'),'utf8').trim())
     if(!existsSync(exe))throw Error('未找到内置 mpv')
     const {urls,close}=await gateway(site,[row.path,...row.m.subs])
     try {
         const args=['--no-config','--no-terminal','--osc=yes','--force-window=yes','--hwdec=auto-safe',
-            '--input-default-bindings=yes','--sub-auto=no','--ytdl=no','--load-unsafe-playlists=no',
+            '--input-default-bindings=yes','--sub-auto=no','--ytdl=no',...(headless?['--vo=null','--ao=null','--force-window=no','--speed=4']:[]),
             '--slang=zh,chi,zho,chs,eng','--alang=zh,chi,zho,jpn,eng','--cache=yes',
             '--script='+join(dir,'watch.lua'),'--start='+Math.max(0,row.done?0:row.position-2),
             ...urls.slice(1).map(url=>'--sub-file='+url),'--',urls[0]]
-        const child=spawn(exe,args,{windowsHide:true,cwd:dir,stdio:['ignore','pipe','ignore']})
+        const child=spawn(exe,args,{windowsHide:true,cwd:dir,stdio:['ignore','pipe',headless?'inherit':'ignore']})
         let pending='',seen=false
         child.stdout.setEncoding('utf8')
         child.stdout.on('data',chunk=>{
