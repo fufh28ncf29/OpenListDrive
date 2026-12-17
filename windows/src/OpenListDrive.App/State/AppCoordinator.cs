@@ -50,6 +50,7 @@ public sealed class AppCoordinator
 
     // File browser + Local Index + Progressive loading
     public string CurrentPath { get; private set; } = "/";
+    public string? CinemaPath { get; set; }
     public Stack<string> BackStack { get; } = new();
     public Stack<string> ForwardStack { get; } = new();
     public IReadOnlyList<RemoteFileItem> DirectoryItems { get; private set; } = [];

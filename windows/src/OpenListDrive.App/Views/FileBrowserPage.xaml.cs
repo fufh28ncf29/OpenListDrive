@@ -351,6 +351,18 @@ public sealed partial class FileBrowserPage : Page
 
     private void ShowSidecarsCheck_Changed(object sender, RoutedEventArgs e) => RefreshUi(forceRebuild: true);
 
+    private void Cinema_Click(object sender, RoutedEventArgs e)
+    {
+        var items = GetSelectedItems();
+        if (_coordinator.SelectedSite?.IsWebDav != false || items.Count != 1 || !items[0].IsDir)
+        {
+            _coordinator.PostError("请选择一个 OpenList 影视文件夹");
+            return;
+        }
+        _coordinator.CinemaPath = items[0].Path;
+        App.MainAppWindow?.NavigateToTag("cinema");
+    }
+
     private void BuildLocalIndex_Click(object sender, RoutedEventArgs e)
     {
         if (_coordinator.IsBuildingLocalIndex) _coordinator.StopLocalDirectoryIndexing();
