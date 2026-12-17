@@ -20,6 +20,7 @@ export class Scanner {
         this.db=new DatabaseSync(join(this.dir,'catalog.sqlite'))
         this.db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS roots (id TEXT PRIMARY KEY,site TEXT,path TEXT,stamp TEXT);
+            CREATE TABLE IF NOT EXISTS series (root TEXT,path TEXT,stamp TEXT,data TEXT,PRIMARY KEY(root,path));
             CREATE TABLE IF NOT EXISTS queue (root TEXT,path TEXT,PRIMARY KEY(root,path));
             CREATE TABLE IF NOT EXISTS sources (
               id TEXT PRIMARY KEY,root TEXT,path TEXT,stamp TEXT,signature TEXT,meta TEXT,
@@ -54,6 +55,7 @@ export class Scanner {
             throw Error('该目录与已有媒体库重叠，请先移除重叠目录')
         this.tx(()=>{
             this.run('INSERT INTO roots VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET stamp=excluded.stamp',id,site,path,crypto.randomUUID())
+            this.run('DELETE FROM series WHERE root=?',id)
             this.run('DELETE FROM queue WHERE root=?',id)
             this.run('INSERT INTO queue VALUES (?,?)',id,path)
         })
@@ -63,7 +65,10 @@ export class Scanner {
         const name=stem(f.name),find=a=>a.map(n=>files.find(x=>same(x.name,n)&&!x.is_dir)).find(Boolean)
         const local=find([name+'-poster.jpg',name+'-poster.png',name+'-thumb.jpg',name+'.jpg','poster.jpg','folder.jpg','cover.jpg'])
         const info=find([name+'.nfo',...(files.filter(x=>video.test(x.name)).length===1?['movie.nfo']:[])])
-        const show=find(['tvshow.nfo'])
+        const parent=p.dirname(path)
+        const show=find(['tvshow.nfo']) || (/^(?:season[ ._-]*\d+|s\d+|第\d+季)$/i.test(p.basename(path)) &&
+            inside(parent,this.active.path) ? this.rows('SELECT data FROM series WHERE root=? AND path=? AND stamp=?',this.active.id,parent,this.active.stamp)
+              .map(r=>JSON.parse(r.data))[0] : undefined)
         const subs=files.filter(x=>!x.is_dir&&/\.(srt|ass|ssa|vtt)$/i.test(x.name)&&x.name.toLowerCase().startsWith(name.toLowerCase()+'.')).map(x=>p.join(path,x.name))
         const full=p.join(path,f.name)
         const signature=hash(encode([f,info,show,local].map(x=>x&&fingerprint(x)))+encode(subs))
@@ -72,7 +77,7 @@ export class Scanner {
         if(old?.signature===signature && (prev.manual||!this.q.token||prev.image) && (!(local||prev.image)||existsSync(prev.poster)))return {signature,m:prev}
         const text=async x=>{
             if(!x)return ''
-            const resource=p.join(path,x.name)
+            const resource=p.join(x.parent||path,x.name)
             if(!this.cache.has(resource))this.cache.set(resource,(await small(await stream(site,resource,null,AbortSignal.timeout(15000)),1048576)).toString())
             return this.cache.get(resource)
         }
@@ -91,7 +96,7 @@ export class Scanner {
                 m={...m,title:x.title,year:x.year,tmdb:x.tmdb,image:x.image||'',plot:m.plot||x.plot,rating:m.rating||x.rating}
             } catch(e){this.warnings.push(e.message);if(prev)m=prev}
         }
-        m.subs=subs
+        m.subs=subs.slice(0,32)
         m.size=f.size
         m.modified=f.modified||''
         if(local) {
@@ -129,6 +134,9 @@ export class Scanner {
             if(!dir)break
             const {files}=await listing(site,dir,true)
             const children=files.filter(f=>f.is_dir)
+            const show=files.find(f=>!f.is_dir&&same(f.name,'tvshow.nfo'))
+            if(show)this.run('INSERT OR REPLACE INTO series VALUES (?,?,?,?)',id,dir,root.stamp,
+                encode({name:show.name,parent:dir,size:show.size,modified:show.modified}))
             for(const f of files.filter(f=>!f.is_dir&&video.test(f.name)&&!/^sample\b/i.test(f.name))) {
                 const path=p.join(dir,f.name)
                 if(this.rows('SELECT 1 FROM sources WHERE root=? AND path=? AND stamp=?',id,path,root.stamp).length)continue

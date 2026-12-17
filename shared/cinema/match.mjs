@@ -19,10 +19,11 @@ export function identify(path,xml='',show='') {
         const text = x.match(new RegExp('<'+k+'(?:\\s[^>]*)?>([\\s\\S]*?)</'+k+'>','i'))?.[1] || ''
         return text.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g,'$1').replaceAll('&lt;','<').replaceAll('&gt;','>').replaceAll('&amp;','&').trim()
     }
-    const episode = Number(field(xml,'episode') || se?.[2] || se?.[4] || se?.[6] || ep?.[1] || rule?.episode || 0)
+    const nfoMovie=/<movie[\s>]/i.test(xml)
+    const episode = nfoMovie?0:Number(field(xml,'episode') || se?.[2] || se?.[4] || se?.[6] || (!year||series ? ep?.[1] : null) || (year?null:rule?.episode) || 0)
     const season = Number(field(xml,'season') || se?.[1] || se?.[3] || se?.[5] || series?.[1] || series?.[2] || 1)
     const tv = episode>0 || /<episodedetails/i.test(xml)
-    const title = tv ? field(xml,'showtitle') || field(show,'title') || clean(se ? file.slice(0,se.index) : (rule?.episode ? rule.title : '')) || clean(folder)
+    const title = tv ? field(xml,'showtitle') || field(show,'title') || clean(se ? file.slice(0,se.index) : (rule?.episode ? rule.title : (ep?.index ? file.slice(0,ep.index) : ''))) || clean(folder)
                      : field(xml,'title') || clean(rule?.title||file)
     const n = tv ? show : xml
     const tmdb = field(n,'tmdbid') || n.match(/<uniqueid[^>]*type=["']tmdb["'][^>]*>(\d+)/i)?.[1] ||

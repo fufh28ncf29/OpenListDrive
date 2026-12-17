@@ -7,12 +7,12 @@ export function checked(path) {
     return p.resolve('/',path)
 }
 export const inside=(path,root)=>root==='/'||path===root||path.startsWith(root+'/')
-export async function api(site,method,args,bytes) {
+export async function api(site,method,args,bytes,signal) {
     const headers={Authorization:site.token || ''}
     if(bytes) Object.assign(headers,{'File-Path':encodeURIComponent(checked(args.path)),'As-Task':'false','Content-Type':'application/octet-stream'})
     else headers['Content-Type']='application/json'
     const res=await fetch(new URL('/api/fs/'+method,site.url),{method:bytes?'PUT':'POST',headers,
-        body:bytes||JSON.stringify(args),redirect:'error',signal:AbortSignal.timeout(90000)})
+        body:bytes||JSON.stringify(args),redirect:'error',signal:signal||AbortSignal.timeout(90000)})
     if(!res.ok) throw Error('OpenList HTTP '+res.status)
     const data=await res.json()
     if(data.code!==200) throw Error('OpenList '+method+' 失败，状态码 '+data.code+'。请检查连接、权限或路径')
@@ -36,7 +36,7 @@ export async function listing(site,path,refresh=false) {
 // Let OpenList enforce driver policies. Never forward the site credential to a CDN.
 export async function stream(site,path,range,signal,head=false) {
     for(let retry=0;retry<2;retry++) {
-        const info=await api(site,'get',{path:checked(path),password:'',refresh:!!retry})
+        const info=await api(site,'get',{path:checked(path),password:'',refresh:!!retry},null,signal)
         let target=new URL('/d'+path.split('/').map(encodeURIComponent).join('/'),site.url)
         if(info.sign)target.searchParams.set('sign',info.sign)
         if(info.raw_url && !retry)target=new URL(info.raw_url,site.url)

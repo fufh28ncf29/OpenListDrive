@@ -2,11 +2,35 @@ import {posix as p} from 'node:path'
 import {readFileSync,existsSync} from 'node:fs'
 import {Scanner,same,jpeg,siteKey} from './scan.mjs'
 import {stem,label,key,preferredName,nfo} from './match.mjs'
-import {api,inside,checked,listing,tmdb} from './network.mjs'
+import {api,inside,checked,listing,tmdb,stream} from './network.mjs'
 import {play} from './player.mjs'
 const encode=JSON.stringify
 const pretty=n=>n>1073741824?(n/1073741824).toFixed(1)+' GB':Math.round(n/1048576)+' MB'
 export class Cinema extends Scanner {
+    // Keep manual source selection. Resolve a replacement only when the selected
+    // version is unreachable; do not stitch bytes from different encodes together.
+    async playable(row) {
+        const options=[row]
+        if(row.m.tmdb||row.m.year) {
+            const others=this.rows('SELECT s.id,s.meta,r.site FROM sources s JOIN roots r ON r.id=s.root WHERE s.id<>?',row.id)
+                .filter(r=>this.sites.has(r.site))
+                .map(r=>({id:r.id,m:JSON.parse(r.meta)}))
+                .filter(r=>key(r.m)===key(row.m)&&label(r.m)===label(row.m))
+                .sort((a,b)=>b.m.size-a.m.size)
+            options.push(...others.map(r=>this.find(r.id)))
+        }
+        if(options.length===1)return row
+        for(const item of options) {
+            try{
+                const response=await stream(item.site,item.path,'bytes=0-0',AbortSignal.timeout(8000))
+                await response.body?.cancel()
+                if(!response.ok)continue
+                if(item.id!==row.id)this.warnings.push('原来源不可用，已切换到 '+item.site.name)
+                return item
+            }catch{ /* try the next indexed version */ }
+        }
+        throw Error('所有已连接来源均无法读取，请检查站点登录状态或重新扫描')
+    }
     list(message='',next='',plan='') {
         const q=this.q
         const buckets=new Map(), roots=this.roots().map(r=>({id:r.id,title:this.sites.get(r.site).name+'  ·  '+r.path,
@@ -43,7 +67,7 @@ export class Cinema extends Scanner {
             for(const row of q.group?rows:[rows[0]]) {
                 const {m,site}=row
                 const expand=!q.group&&(rows.length>1||m.type==='tv')
-                const source=[site.name,pretty(m.size),row.path.match(/\b(2160p|1080p|4k|720p|remux|hdr)\b/i)?.[1]].filter(Boolean).join(' · ')
+                const source=[site.name,pretty(m.size),row.path.match(/(?:^|[^a-z0-9])(2160p|1080p|4k|720p|remux|hdr)(?![a-z0-9])/i)?.[1]].filter(Boolean).join(' · ')
                 const info=[m.year,expand&&episodes.size?episodes.size+' 季 '+versions.size+' 集':label(m),expand?dup?'多 '+dup+' 个版本':'':source,
                     row.done?'已看':row.played?Math.floor(row.position/60)+' 分钟':'',row.fav?'♥':''].filter(Boolean).join(' · ')
                 const detail=[m.title+' '+label(m)+' '+(m.subtitle||''),m.tmdb?'TMDB '+m.tmdb+(m.rating?'   ★ '+m.rating:''):'未关联 TMDB',
@@ -61,7 +85,7 @@ export class Cinema extends Scanner {
         const changes=[],listingCache=new Map(),targets=new Set()
         for(const row of rows) {
             const {site,path,m}=row,dir=p.dirname(path)
-            if(!inside(path,checked(site.root||'/'))||site.protected.some(r=>inside(path,checked(r))))throw Error('目录已设置为只读')
+            if(!inside(path,checked(site.root||'/'))||site.protected.some(r=>inside(path.normalize('NFC').toLowerCase(),checked(r).normalize('NFC').toLowerCase())))throw Error('目录已设置为只读')
             const k=siteKey(site)+dir
             if(!listingCache.has(k))listingCache.set(k,await listing(site,dir,true))
             const {files,write}=listingCache.get(k)
@@ -85,6 +109,10 @@ export class Cinema extends Scanner {
         let completed=0
         for(const {site,path,target,name,row} of changes) {
             try {
+                const fresh=await listing(site,p.dirname(path),true)
+                const source=fresh.files.find(f=>f.name===p.basename(path))
+                if(!fresh.write || !source || source.size!==row.m.size || (source.modified||'')!==row.m.modified ||
+                    fresh.files.some(f=>same(f.name,name)))throw Error('目录已变化或出现同名文件')
                 if(mode==='rename'){
                     await api(site,'rename',{path,name})
                     this.run('UPDATE sources SET path=?,signature=? WHERE id=?',target,'',row.id)
@@ -120,6 +148,7 @@ export class Cinema extends Scanner {
             if(!this.roots().some(r=>r.id===q.id))throw Error('找不到媒体库')
             this.tx(()=>{
                 this.run('DELETE FROM sources WHERE root=?',q.id)
+                this.run('DELETE FROM series WHERE root=?',q.id)
                 this.run('DELETE FROM queue WHERE root=?',q.id)
                 this.run('DELETE FROM roots WHERE id=?',q.id)
             })
@@ -144,7 +173,7 @@ export class Cinema extends Scanner {
             break
         }
         case 'play':{
-            const row=this.find(q.id)
+            const row=await this.playable(this.find(q.id))
             await play(row.site,row,(pos,duration,end)=>{
                 this.run('UPDATE sources SET played=?,position=?,duration=?,done=? WHERE id=?',
                     Date.now(),pos,duration,Number(end||duration>0&&pos/duration>=0.95),row.id)
