@@ -58,6 +58,8 @@ else
   echo "WARNING: Vendor/openlist/openlist not found; building without bundled OpenList core." >&2
 fi
 
+python3 "$ROOT_DIR/scripts/package-cinema.py" "$APP_BUNDLE/Contents/Resources" "$ARCH"
+
 echo "==> [5/6] Signing bundle (identity: ${SIGN_IDENTITY})..."
 SIGN_OPTS=(--force --sign "$SIGN_IDENTITY")
 if [[ "$SIGN_IDENTITY" != "-" ]]; then

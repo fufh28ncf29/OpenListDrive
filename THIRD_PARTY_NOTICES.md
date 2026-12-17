@@ -61,3 +61,34 @@ officially affiliated with, endorsed by, or sponsored by OpenListTeam, Apple Inc
 Dropbox, Microsoft, or any cloud storage provider mentioned in documentation or
 driver lists. All product names, logos, and brands are property of their
 respective owners.
+
+## Cinema
+The unmodified filename rules in shared/cinema/rules.json come from
+https://github.com/LandonLi/openlist_scraper/blob/v1.4.3/resources/default_rules.json
+MIT License
+
+Copyright (c) 2025 LandonLi
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Cinema uses an isolated Node.js runtime (nodejs.org, LICENSE distributed alongside it)
+and an independent mpv process (v0.42.0, https://github.com/mpv-player/mpv/releases/tag/v0.42.0).
+The mpv distribution retains its accompanying notices. Source and build instructions:
+https://github.com/mpv-player/mpv/tree/v0.42.0 and https://github.com/mpv-player/mpv/tree/v0.42.0/.github/workflows
+This product uses the TMDB API but is not endorsed or certified by TMDB.

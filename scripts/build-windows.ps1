@@ -72,6 +72,9 @@ dotnet publish (Join-Path $RepoRoot "windows\src\OpenListDrive.App\OpenListDrive
     -p:WindowsAppSDKSelfContained=true `
     -o $AppOutDir
 
+python "$RepoRoot/scripts/package-cinema.py" "$AppOutDir" "$Arch"
+if ($LASTEXITCODE -ne 0) { throw "Cinema verification failed" }
+
 Copy-Item $OpenListExe (Join-Path $AppOutDir "openlist.exe") -Force
 Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $AppOutDir "LICENSE") -Force
 Copy-Item (Join-Path $RepoRoot "THIRD_PARTY_NOTICES.md") (Join-Path $AppOutDir "THIRD_PARTY_NOTICES.md") -Force
@@ -95,6 +98,8 @@ if (-not $SkipInstaller -and $Arch -eq "x64") {
         Write-Warning "Inno Setup (ISCC.exe) not found; skipped Setup.exe creation (Portable ZIP is ready)."
     }
 }
+
+if (-not $SkipInstaller -and $Arch -eq "x64" -and -not (Test-Path "$DistDir/OpenListDrive-$Version-$Rid-Setup.exe")) { throw "Missing Setup.exe" }
 
 $SumsFile = Join-Path $DistDir "SHA256SUMS.txt"
 Get-ChildItem $DistDir -File | Where-Object { $_.Extension -in ".exe", ".zip" } | ForEach-Object {
