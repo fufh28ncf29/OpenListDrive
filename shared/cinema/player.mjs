@@ -45,7 +45,9 @@ export async function play(site,row,save,headless=false) {
     try {
         const args=['--config-dir='+join(dir,'ui'),'--no-terminal','--osc=no',
             '--force-media-title='+row.m.title.replace(/[\r\n]/g,' ').slice(0,200),'--autofit=85%x85%','--force-window=yes','--hwdec=auto-safe',
-            '--input-default-bindings=yes','--sub-auto=no','--ytdl=no',...(headless?['--vo=null','--ao=null','--force-window=no','--speed=4']:[]),
+            '--input-default-bindings=yes','--sub-auto=no','--ytdl=no',
+            ...(process.platform==='win32'&&!headless?['--border=no','--snap-window=yes']:[]),
+            ...(headless?['--vo=null','--ao=null','--force-window=no','--speed=4']:[]),
             '--slang=zh,chi,zho,chs,eng','--alang=zh,chi,zho,jpn,eng','--cache=yes',
             '--script='+join(dir,'watch.lua'),'--start='+Math.max(0,row.done?0:row.position-2),
             ...urls.slice(1).map(url=>'--sub-file='+url),'--',urls[0]]

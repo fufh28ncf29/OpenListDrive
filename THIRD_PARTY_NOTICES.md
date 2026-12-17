@@ -101,3 +101,7 @@ https://github.com/jellyfin/jellyfin-ffmpeg/releases/tag/v8.1.3-2
 The mpv interface uses uosc 5.13.0 by tomasklaen and contributors, distributed with
 its Lua source and fonts (LGPL 2.1, see Cinema/ui/LGPLv2.1.txt). OpenListDrive
 supplies its own script options. https://github.com/tomasklaen/uosc/tree/5.13.0
+
+Timeline hover thumbnails in mpv use thumbfast by po5 and contributors, distributed
+with its unmodified Lua source (MPL 2.0, see Cinema/ui/MPL-2.0-thumbfast.txt).
+https://github.com/po5/thumbfast/tree/330d25ff55c749046051370a2afe5cd045e8f9fe

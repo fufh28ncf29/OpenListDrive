@@ -71,6 +71,7 @@ export class Cinema extends Scanner {
                 const source=[site.name,pretty(m.size),row.path.match(/(?:^|[^a-z0-9])(2160p|1080p|4k|720p|remux|hdr)(?![a-z0-9])/i)?.[1]].filter(Boolean).join(' · ')
                 const personal=m.type==='personal',seconds=m.seconds||row.duration
                 const resolution=m.width&&m.height?m.width+' × '+m.height:''
+                const quality=m.width>=3800||m.height>=2000?'4K':m.width>=2500||m.height>=1400?'2K':m.width>=1900||m.height>=1000?'1080P':m.width>=1200||m.height>=700?'720P':(row.path.match(/(?:^|[^a-z0-9])(2160p|1080p|4k|720p|remux|hdr)(?![a-z0-9])/i)?.[1]||'').toUpperCase()
                 const technical=[resolution,m.fps&&m.fps+' fps',m.codec?.toUpperCase(),m.audio?.toUpperCase(),m.channels&&m.channels+' 声道'].filter(Boolean).join(' · ')
                 const info=personal?[m.date||m.year||m.modified?.slice(0,10),resolution||site.name,pretty(m.size)].filter(Boolean).join(' · '):[m.year,expand&&episodes.size?episodes.size+' 季 '+versions.size+' 集':label(m),expand?dup?'多 '+dup+' 个版本':'':source,
                     row.done?'已看':row.played?Math.floor(row.position/60)+' 分钟':'',row.fav?'♥':''].filter(Boolean).join(' · ')
@@ -78,7 +79,20 @@ export class Cinema extends Scanner {
                     gaps.length?'可能缺集 '+gaps.slice(0,20).join('、'):'',m.plot,source,row.path].filter(Boolean).join('\n')
                 items.push({title:q.group?[label(m),m.title,m.subtitle].filter(Boolean).join(' '):m.title,
                     personal,time:clock(seconds),favorite:!!row.fav,progress:row.done?100:seconds?Math.min(100,Math.round(row.position/seconds*100)):0,
-                    id:row.id,poster:m.poster||'',info,detail,group:expand?group:'',sort:m.season*100000+m.episode})
+                    id:row.id,poster:m.poster||'',info,detail,group:expand?group:'',sort:m.season*100000+m.episode,
+                    badge:quality||(expand&&m.type==='tv'?episodes.size+'季':dup?dup+1+'版本':''),
+                    codec:m.codec?m.codec.toUpperCase():'',
+                    audio:[m.audio?.toUpperCase(),m.channels?m.channels+'声道':''].filter(Boolean).join(' · '),
+                    fps:m.fps?m.fps+' fps':'',
+                    resolution,
+                    date:m.date||m.year||m.modified?.slice(0,10)||'',
+                    recorded:m.recorded||'',
+                    plot:m.plot||'',
+                    site:site.name,
+                    siteId:site.id,
+                    path:row.path,
+                    size:pretty(m.size),
+                    played:row.played||0})
             }
         }
         if(q.group)items.sort((a,b)=>a.sort-b.sort)

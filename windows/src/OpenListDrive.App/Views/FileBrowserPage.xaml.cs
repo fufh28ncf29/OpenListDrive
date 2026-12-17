@@ -384,6 +384,36 @@ public sealed partial class FileBrowserPage : Page
     private async void OpenSelectedContext_Click(object sender, RoutedEventArgs e)
         => await OpenSelectedTileAsync();
 
+    private async void PlayWithMpvContext_Click(object sender, RoutedEventArgs e)
+    {
+        var tile = GetPrimarySelectedTile();
+        if (tile is null || tile.Item.IsDir || (!tile.IsVideo && !tile.IsAudio))
+        {
+            _coordinator.PostError("请选择一个视频或音频文件");
+            return;
+        }
+        if (_coordinator.SelectedSite is not { } site || _coordinator.GetClient(site.Id) is not { } client)
+        {
+            _coordinator.PostError("请先连接 OpenList 站点");
+            return;
+        }
+        try
+        {
+            var full = await client.GetItemAsync(tile.Item.Path);
+            var streamUri = _coordinator.MediaStreamProxy.RegisterPlaybackUri(client, full);
+            var subs = CinemaPlayerLauncher.CollectSiblingSubtitleUris(client, tile.Item, _coordinator.DirectoryItems);
+            if (!CinemaPlayerLauncher.TryLaunchMpv(streamUri, tile.Item.Name, subs))
+            {
+                var win = new VideoPlayerWindow(client, tile.Item, _coordinator.DirectoryItems, item => _ = DownloadItemsAsync([item]));
+                win.Activate();
+            }
+        }
+        catch (Exception ex)
+        {
+            _coordinator.PostError($"启动影院播放失败：{ex.Message}");
+        }
+    }
+
     private async Task OpenSelectedTileAsync()
     {
         var tile = GetPrimarySelectedTile();
@@ -411,14 +441,24 @@ public sealed partial class FileBrowserPage : Page
                 }
             }
 
-            // 3. Video or Audio -> Streaming Preview (NEVER downloads by default!)
+            // 3. Video or Audio -> Sleek standalone Theater Window (or bundled mpv for MKV/HEVC/TS containers)
             if (tile.IsVideo || tile.IsAudio)
             {
-                var dlg = new VideoPlayerDialog(client, tile.Item, item => _ = DownloadItemsAsync([item]))
+                if (tile.IsVideo && CinemaPlayerLauncher.ShouldPreferMpv(tile.Item.Name) && CinemaPlayerLauncher.IsBundledMpvAvailable)
                 {
-                    XamlRoot = XamlRoot
-                };
-                await dlg.ShowAsync();
+                    try
+                    {
+                        var full = await client.GetItemAsync(tile.Item.Path);
+                        var streamUri = _coordinator.MediaStreamProxy.RegisterPlaybackUri(client, full);
+                        var subs = CinemaPlayerLauncher.CollectSiblingSubtitleUris(client, tile.Item, _coordinator.DirectoryItems);
+                        if (CinemaPlayerLauncher.TryLaunchMpv(streamUri, tile.Item.Name, subs))
+                            return;
+                    }
+                    catch { /* fallback to WinUI theater window */ }
+                }
+
+                var playerWindow = new VideoPlayerWindow(client, tile.Item, _coordinator.DirectoryItems, item => _ = DownloadItemsAsync([item]));
+                playerWindow.Activate();
                 return;
             }
         }

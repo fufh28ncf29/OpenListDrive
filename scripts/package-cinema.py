@@ -74,6 +74,14 @@ with tempfile.TemporaryDirectory() as tmp:
              'dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551')
     (ui/'script-opts').mkdir(exist_ok=True)
     shutil.copy2(root/'shared/cinema/uosc.conf',ui/'script-opts/uosc.conf')
+    tf_sha = '330d25ff55c749046051370a2afe5cd045e8f9fe'
+    download(f'https://raw.githubusercontent.com/po5/thumbfast/{tf_sha}/thumbfast.lua',
+             ui/'scripts/thumbfast.lua',
+             'ff7ce48f324044af84d3e351bdba3b26507260d0057368e532175db142b99d99')
+    download(f'https://raw.githubusercontent.com/po5/thumbfast/{tf_sha}/LICENSE',
+             ui/'MPL-2.0-thumbfast.txt',
+             '3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04')
+    shutil.copy2(root/'shared/cinema/thumbfast.conf',ui/'script-opts/thumbfast.conf')
     shutil.copy2(root/'THIRD_PARTY_NOTICES.md',dest)
     if mac or arch=='x64':
         run(dest/binary, '--version')
