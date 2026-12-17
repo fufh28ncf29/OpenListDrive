@@ -694,6 +694,9 @@ struct FileBrowserView: View {
     private func itemContextMenu(_ item: RemoteFileItem) -> some View {
         if item.isDir {
             Button("打开目录") { openItem(item) }
+            if coordinator.selectedSite?.isWebDAV == false {
+                Button("添加到媒体库…") { coordinator.cinemaPath = item.path; coordinator.selectedSection = .cinema }
+            }
             Button("递归下载整个文件夹到…") { pickSaveAndDownload(item) }
             Button("递归下载到默认下载目录") { Task { await coordinator.downloadItemToDefaultFolder(item) } }
         } else {

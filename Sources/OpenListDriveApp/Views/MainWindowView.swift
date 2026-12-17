@@ -82,6 +82,7 @@ struct MainWindowView: View {
             Section("云盘空间") {
                 Label("全部文件", systemImage: "folder.fill")
                     .tag(SidebarSection.files)
+                Label("媒体中心", systemImage: "film.stack.fill").tag(SidebarSection.cinema)
                 Label("收藏夹", systemImage: "star.fill")
                     .tag(SidebarSection.favorites)
                 Label("最近使用", systemImage: "clock.fill")
@@ -271,6 +272,8 @@ struct MainWindowView: View {
     @ViewBuilder
     private var detailContent: some View {
         switch coordinator.selectedSection {
+        case .cinema:
+            CinemaView(coordinator: coordinator)
         case .files:
             FileBrowserView(coordinator: coordinator)
         case .favorites:
