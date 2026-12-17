@@ -30,7 +30,7 @@ test('multiple roots, durable jobs, non-destructive previews, range and auth bou
     const media='http://127.0.0.1:'+cdn.address().port
     const srv=createServer(async(req,res)=>{
         if(req.headers.authorization!=='abc'){res.writeHead(401).end();return}
-        if(req.url.startsWith('/d/')){res.writeHead(302,{location:media+'/ok'}).end();return}
+        if(req.url.startsWith('/d/')||req.url.startsWith('/p/')){res.writeHead(302,{location:media+'/ok'}).end();return}
         let body=''
         for await(const c of req)body+=c
         if(req.url.endsWith('/put')){puts++;res.end('{"code":200}');return}
