@@ -27,7 +27,10 @@ public enum ConflictResolver {
     public static func preserveLocalConflictCopy(at localURL: URL) throws -> URL {
         let dir = localURL.deletingLastPathComponent()
         let conflictName = makeConflictFileName(originalName: localURL.lastPathComponent)
-        let conflictURL = dir.appendingPathComponent(conflictName)
+        var conflictURL = dir.appendingPathComponent(conflictName)
+        if FileManager.default.fileExists(atPath: conflictURL.path) {
+            conflictURL = dir.appendingPathComponent(UUID().uuidString + "-" + conflictName)
+        }
         try FileManager.default.copyItem(at: localURL, to: conflictURL)
         return conflictURL
     }

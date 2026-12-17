@@ -210,7 +210,22 @@ public sealed class SyncEngine : IDisposable
             SetStatus(SyncEngineStatus.Syncing);
             await PersistTaskStatusAsync(task, "正在扫描本地与云端目录…", true, ct: ct);
 
+            // 3. Load baseline from SQLite
+            var trackedAll = await Database.FetchAllItemsAsync(task.SiteId, ct);
+            var baselineByRel = new Dictionary<string, IndexedFileRecord>(StringComparer.OrdinalIgnoreCase);
+            foreach (var rec in trackedAll.Where(r => !r.IsDir))
+            {
+                var rel = OpenListPath.RelativePath(rec.RemotePath, task.RemoteFolderPath);
+                if (rel is not null && !IgnoreRuleMatcher.ShouldIgnore(rel, task.IgnorePatterns) && MatchesSelective(rel, task.SelectiveSubpaths)) baselineByRel[rel] = rec;
+            }
+
             var localRoot = WindowsNtfsPathGuard.ToExtendedPath(task.LocalFolderPath);
+            if (baselineByRel.Count > 0 && !Directory.Exists(localRoot))
+            {
+                await PersistTaskStatusAsync(task, "同步根目录已离线，已暂停同步以保护云端文件", false, ct: ct);
+                SetStatus(SyncEngineStatus.Error);
+                return new(0, 0, 0, 0, 0, 1, false, false, DateTimeOffset.UtcNow);
+            }
             Directory.CreateDirectory(localRoot);
 
             // 1. Collect remote tree (auto-create missing remote root when not DownloadOnly!)
@@ -221,12 +236,12 @@ public sealed class SyncEngine : IDisposable
             }
             catch (OpenListException ex) when (ex.IsConfirmedNotFound)
             {
-                if (task.Direction != SyncDirection.DownloadOnly)
+                if (task.Direction != SyncDirection.DownloadOnly && baselineByRel.Count == 0)
                 {
                     try
                     {
                         await EnsureRemoteDirectoryChainAsync(client, task.RemoteFolderPath, ct);
-                        remoteEntries = new(StringComparer.OrdinalIgnoreCase);
+                        remoteEntries = await CollectRemoteTreeAsync(client, task.RemoteFolderPath, task.SelectiveSubpaths, task.IgnorePatterns, true, ct);
                     }
                     catch (Exception mkEx)
                     {
@@ -239,7 +254,7 @@ public sealed class SyncEngine : IDisposable
                 }
                 else
                 {
-                    var msg = $"云端目录「{task.RemoteFolderPath}」不存在，无法执行单向下载";
+                    var msg = $"云端目录「{task.RemoteFolderPath}」不可用，已中止本轮同步以保护本地文件";
                     await PersistTaskStatusAsync(task, msg, false, ct: ct);
                     SetStatus(SyncEngineStatus.Error);
                     return new(0, 0, 0, 0, 0, 1, false, false, DateTimeOffset.UtcNow);
@@ -264,15 +279,6 @@ public sealed class SyncEngine : IDisposable
 
             // 2. Scan local NTFS tree
             var localFiles = CollectLocalTree(localRoot, task.SelectiveSubpaths, task.IgnorePatterns);
-
-            // 3. Load baseline from SQLite
-            var trackedAll = await Database.FetchAllItemsAsync(task.SiteId, ct);
-            var baselineByRel = new Dictionary<string, IndexedFileRecord>(StringComparer.OrdinalIgnoreCase);
-            foreach (var rec in trackedAll.Where(r => !r.IsDir))
-            {
-                var rel = OpenListPath.RelativePath(rec.RemotePath, task.RemoteFolderPath);
-                if (rel is not null) baselineByRel[rel] = rec;
-            }
 
             // 4. Evaluate Mass-Delete Guard BEFORE any deletion!
             var allRels = new HashSet<string>(localFiles.Keys, StringComparer.OrdinalIgnoreCase);
@@ -451,7 +457,9 @@ public sealed class SyncEngine : IDisposable
                         else if (task.Direction is SyncDirection.Bidirectional or SyncDirection.DownloadOnly)
                         {
                             MarkSelfWrite(loc.FullPath);
-                            File.Delete(loc.FullPath);
+                            var archive = Path.Combine(Container.RootDirectory, "Recovered", task.Id.ToString(), Guid.NewGuid().ToString());
+                            Directory.CreateDirectory(archive);
+                            File.Move(loc.FullPath, Path.Combine(archive, Path.GetFileName(loc.FullPath)));
                             await Database.DeleteItemAsync(bas.Id, ct);
                             delLocal++;
                         }
@@ -551,7 +559,7 @@ public sealed class SyncEngine : IDisposable
                 var fi = new FileInfo(file);
                 result[rel] = new LocalFileEntry(file, fi.Length, new DateTimeOffset(fi.LastWriteTimeUtc, TimeSpan.Zero));
             }
-            catch { }
+            catch (Exception ex) { throw new IOException("本地扫描不完整，拒绝传播删除", ex); }
         }
         return result;
     }

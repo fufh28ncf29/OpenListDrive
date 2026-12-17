@@ -244,7 +244,24 @@ public actor SyncEngine {
         setStatus(.syncing)
         await persistTaskStatus(task, statusText: "正在扫描本地与云端目录…", isRunning: true)
 
+        // 3. Load tracked baseline index for this task's remote prefix
+        let trackedAll = try await database.fetchAllItems(siteID: task.siteID)
+        var baselineByRelPath: [String: IndexedFileRecord] = [:]
+        for rec in trackedAll where !rec.isDir {
+            if let rel = relativePath(of: rec.remotePath, under: task.remoteFolderPath),
+               !IgnoreRuleMatcher.shouldIgnore(path: rel, patterns: task.ignorePatterns),
+               matchesSelectiveSubpaths(rel, selectiveSubpaths: task.selectiveSubpaths) {
+                baselineByRelPath[rel] = rec
+            }
+        }
+
         let localRoot = URL(fileURLWithPath: task.localFolderPath, isDirectory: true)
+        if !baselineByRelPath.isEmpty && !FileManager.default.fileExists(atPath: localRoot.path) {
+            await persistTaskStatus(task, statusText: "同步根目录已离线，已暂停同步以保护云端文件", isRunning: false)
+            setStatus(.error)
+            return SyncCycleSummary(uploadedCount: 0, downloadedCount: 0, deletedLocalCount: 0, deletedRemoteCount: 0,
+                conflictCount: 0, skippedErrorCount: 1, blockedByMassDeleteGuard: false, blockedByAuthExpiry: false, completedAt: Date())
+        }
         do {
             try FileManager.default.createDirectory(at: localRoot, withIntermediateDirectories: true)
         } catch {
@@ -264,10 +281,11 @@ public actor SyncEngine {
                 refresh: forceRemoteRefresh
             )
         } catch OpenListError.notFound {
-            if task.direction != .downloadOnly {
+            if task.direction != .downloadOnly && baselineByRelPath.isEmpty {
                 do {
                     try await ensureRemoteDirectoryChain(client: client, remoteDir: task.remoteFolderPath)
-                    remoteEntries = [:]
+                    remoteEntries = try await collectRemoteTree(client: client, remoteRoot: task.remoteFolderPath,
+                        selectiveSubpaths: task.selectiveSubpaths, ignorePatterns: task.ignorePatterns, refresh: true)
                 } catch {
                     let msg = "云端目录「\(task.remoteFolderPath)」不存在且无法创建（请确认路径位于已挂载存储下）：\(error.localizedDescription)"
                     await persistTaskStatus(task, statusText: msg, isRunning: false)
@@ -287,7 +305,7 @@ public actor SyncEngine {
                     )
                 }
             } else {
-                let msg = "云端目录「\(task.remoteFolderPath)」不存在，无法执行单向下载"
+                let msg = "云端目录「\(task.remoteFolderPath)」不可用，已中止本轮同步以保护本地文件"
                 await persistTaskStatus(task, statusText: msg, isRunning: false)
                 setStatus(.error)
                 return SyncCycleSummary(
@@ -333,19 +351,18 @@ public actor SyncEngine {
         }
 
         // 2. Scan local directory tree
-        let localFiles = collectLocalTree(
-            localRoot: localRoot,
-            selectiveSubpaths: task.selectiveSubpaths,
-            ignorePatterns: task.ignorePatterns
-        )
+        let localFiles: [String: LocalFileEntry]
+        do {
+                localFiles = try collectLocalTree(
+                localRoot: localRoot,
+                selectiveSubpaths: task.selectiveSubpaths,
+                ignorePatterns: task.ignorePatterns
+            )
 
-        // 3. Load tracked baseline index for this task's remote prefix
-        let trackedAll = try await database.fetchAllItems(siteID: task.siteID)
-        var baselineByRelPath: [String: IndexedFileRecord] = [:]
-        for rec in trackedAll where !rec.isDir {
-            if let rel = relativePath(of: rec.remotePath, under: task.remoteFolderPath) {
-                baselineByRelPath[rel] = rec
-            }
+        } catch {
+            await persistTaskStatus(task, statusText: "本地扫描不完整，已中止同步：\(error.localizedDescription)", isRunning: false)
+            setStatus(.error)
+            throw error
         }
 
         // 4. Plan actions (and evaluate Mass-Delete Guard BEFORE performing any deletion!)
@@ -560,7 +577,9 @@ public actor SyncEngine {
                         }
                     } else if task.direction == .bidirectional || task.direction == .downloadOnly {
                         markSelfWrite(local.url)
-                        try fm.removeItem(at: local.url)
+                        let archive = container.rootURL.appendingPathComponent("Recovered/\(task.id)/\(UUID())")
+                        try fm.createDirectory(at: archive, withIntermediateDirectories: true)
+                        try fm.moveItem(at: local.url, to: archive.appendingPathComponent(local.url.lastPathComponent))
                         try await database.deleteItem(id: baseline.id)
                         deletedLocal += 1
                     }
@@ -702,20 +721,21 @@ public actor SyncEngine {
         localRoot: URL,
         selectiveSubpaths: [String],
         ignorePatterns: [String]
-    ) -> [String: LocalFileEntry] {
+    ) throws -> [String: LocalFileEntry] {
         var result: [String: LocalFileEntry] = [:]
         let fm = FileManager.default
+        let failures = NSLockingScanFlag()
         guard let enumerator = fm.enumerator(
             at: localRoot,
             includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
-            options: []
+            options: [], errorHandler: { _, _ in failures.mark(); return false }
         ) else {
-            return result
+            throw CocoaError(.fileReadUnknown)
         }
         let rootPath = localRoot.standardizedFileURL.path
         for case let fileURL as URL in enumerator {
-            guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
-                  vals.isRegularFile == true else { continue }
+            let vals = try fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey])
+            guard vals.isRegularFile == true else { continue }
             let full = fileURL.standardizedFileURL.path
             guard full.hasPrefix(rootPath) else { continue }
             var rel = String(full.dropFirst(rootPath.count))
@@ -729,7 +749,15 @@ public actor SyncEngine {
                 modified: vals.contentModificationDate ?? Date()
             )
         }
+        if failures.failed { throw CocoaError(.fileReadUnknown) }
         return result
+    }
+
+    private final class NSLockingScanFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        var failed: Bool { lock.withLock { value } }
+        func mark() { lock.withLock { value = true } }
     }
 
     private func collectRemoteTree(
