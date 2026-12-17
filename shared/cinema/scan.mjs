@@ -5,9 +5,9 @@ import {setTimeout as sleep} from 'node:timers/promises'
 import {identify,video,hash,stem,key} from './match.mjs'
 import {inside,checked,listing,stream,tmdb,small} from './network.mjs'
 
+import {same,fingerprint,sidecars,personalMeta,complete} from './personal.mjs'
+export {same}
 const encode=JSON.stringify
-export const same=(a,b)=>a.normalize('NFC').toLowerCase()===b.normalize('NFC').toLowerCase()
-const fingerprint=f=>[f.name,f.size,f.modified].join('|')
 export const jpeg=b=>b[0]===255&&b[1]===216
 export const siteKey=s=>hash(encode([s.id,new URL(s.url).origin,s.user,s.root]))
 export class Scanner {
@@ -20,6 +20,7 @@ export class Scanner {
         this.db=new DatabaseSync(join(this.dir,'catalog.sqlite'))
         this.db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS roots (id TEXT PRIMARY KEY,site TEXT,path TEXT,stamp TEXT);
+            CREATE TABLE IF NOT EXISTS preferences (root TEXT PRIMARY KEY,personal INTEGER,sync INTEGER);
             CREATE TABLE IF NOT EXISTS series (root TEXT,path TEXT,stamp TEXT,data TEXT,PRIMARY KEY(root,path));
             CREATE TABLE IF NOT EXISTS queue (root TEXT,path TEXT,PRIMARY KEY(root,path));
             CREATE TABLE IF NOT EXISTS sources (
@@ -28,6 +29,7 @@ export class Scanner {
               played INTEGER DEFAULT 0,added INTEGER,fav INTEGER DEFAULT 0,
               UNIQUE(root,path));
             CREATE INDEX IF NOT EXISTS byRoot ON sources(root,stamp);
+            CREATE TABLE IF NOT EXISTS scanWarnings (root TEXT,message TEXT,PRIMARY KEY(root,message));
             CREATE TABLE IF NOT EXISTS changes (at INTEGER,root TEXT,action TEXT,path TEXT,target TEXT);`)
         this.warnings=[]
         this.cache=new Map()
@@ -39,7 +41,7 @@ export class Scanner {
         try { f(); this.db.exec('COMMIT') }
         catch(e) {this.db.exec('ROLLBACK');throw e}
     }
-    roots(){return this.rows('SELECT * FROM roots').filter(r=>this.sites.has(r.site))}
+    roots(){return this.rows('SELECT r.*,coalesce(p.personal,0) personal,coalesce(p.sync,0) sync FROM roots r LEFT JOIN preferences p ON r.id=p.root').filter(r=>this.sites.has(r.site))}
     find(id){
         const row=this.rows('SELECT s.*,r.site FROM sources s JOIN roots r ON r.id=s.root WHERE s.id=?',id)[0]
         if(!row||!this.sites.has(row.site))throw Error('来源已断开，请重新选择')
@@ -55,26 +57,31 @@ export class Scanner {
             throw Error('该目录与已有媒体库重叠，请先移除重叠目录')
         this.tx(()=>{
             this.run('INSERT INTO roots VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET stamp=excluded.stamp',id,site,path,crypto.randomUUID())
+            const personal=this.q.kind!=='film'
+            this.run('INSERT OR REPLACE INTO preferences VALUES (?,?,?)',id,+personal,Number(personal&&this.q.sync===true))
+            this.run('DELETE FROM scanWarnings WHERE root=?',id)
             this.run('DELETE FROM series WHERE root=?',id)
             this.run('DELETE FROM queue WHERE root=?',id)
             this.run('INSERT INTO queue VALUES (?,?)',id,path)
         })
         return id
     }
-    async readMeta(site,path,files,f) {
+    async readMeta(site,path,files,f,write) {
         const name=stem(f.name),find=a=>a.map(n=>files.find(x=>same(x.name,n)&&!x.is_dir)).find(Boolean)
-        const local=find([name+'-poster.jpg',name+'-poster.png',name+'-thumb.jpg',name+'.jpg','poster.jpg','folder.jpg','cover.jpg'])
-        const info=find([name+'.nfo',...(files.filter(x=>video.test(x.name)).length===1?['movie.nfo']:[])])
+        const personal=!!this.active.personal
+        const sides=sidecars(files,f.name,personal)
+        const {local,info}=sides
         const parent=p.dirname(path)
-        const show=find(['tvshow.nfo']) || (/^(?:season[ ._-]*\d+|s\d+|第\d+季)$/i.test(p.basename(path)) &&
+        const show=personal?undefined:find(['tvshow.nfo']) || (/^(?:season[ ._-]*\d+|s\d+|第\d+季)$/i.test(p.basename(path)) &&
             inside(parent,this.active.path) ? this.rows('SELECT data FROM series WHERE root=? AND path=? AND stamp=?',this.active.id,parent,this.active.stamp)
               .map(r=>JSON.parse(r.data))[0] : undefined)
         const subs=files.filter(x=>!x.is_dir&&/\.(srt|ass|ssa|vtt)$/i.test(x.name)&&x.name.toLowerCase().startsWith(name.toLowerCase()+'.')).map(x=>p.join(path,x.name))
         const full=p.join(path,f.name)
-        const signature=hash(encode([f,info,show,local].map(x=>x&&fingerprint(x)))+encode(subs))
+        const signature=hash(encode([personal,this.active.sync,sides.ambiguous])+encode([f,info,show,local].map(x=>x&&fingerprint(x)))+encode(subs))
         const old=this.rows('SELECT * FROM sources WHERE root=? AND path=?',this.active.id,full)[0]
         const prev=old&&JSON.parse(old.meta)
-        if(old?.signature===signature && (prev.manual||!this.q.token||prev.image) && (!(local||prev.image)||existsSync(prev.poster)))return {signature,m:prev}
+        const online=!personal&&!local&&!info&&!show&&this.q.token
+        if(old?.signature===signature && (prev.manual||!online||prev.image) && (!(local||prev.image)||existsSync(prev.poster)))return {signature,m:prev}
         const text=async x=>{
             if(!x)return ''
             const resource=p.join(x.parent||path,x.name)
@@ -82,10 +89,11 @@ export class Scanner {
             return this.cache.get(resource)
         }
         let m
-        try {m=identify(full,await text(info),await text(show))}
-        catch {this.warnings.push('部分 NFO 无法读取');m=identify(full)}
-        if(prev?.manual)m=prev
-        else if(this.q.token){
+        let retry=false
+        try {m=personal?personalMeta(full,await text(info)):identify(full,await text(info),await text(show))}
+        catch {retry=true;this.warnings.push('部分 NFO 无法读取');m=personal?personalMeta(full,''):identify(full)}
+        if(prev?.manual&&!personal&&!info&&!show)m={...prev,poster:local?'':prev.poster}
+        else if(online){
             const k=key(m)
             try {
                 if(!this.cache.has(k)) {
@@ -94,7 +102,7 @@ export class Scanner {
                 }
                 const x=this.cache.get(k)
                 m={...m,title:x.title,year:x.year,tmdb:x.tmdb,image:x.image||'',plot:m.plot||x.plot,rating:m.rating||x.rating}
-            } catch(e){this.warnings.push(e.message);if(prev)m=prev}
+            } catch(e){this.warnings.push(e.message);if(prev&&prev.type!=='personal')m=prev}
         }
         m.subs=subs.slice(0,32)
         m.size=f.size
@@ -104,13 +112,18 @@ export class Scanner {
                 const dest=join(this.dir,hash(this.active.site+path+'/'+fingerprint(local))+p.extname(local.name).toLowerCase())
                 if(!existsSync(dest)){
                     const b=await small(await stream(site,p.join(path,local.name),null,AbortSignal.timeout(15000)),8*1024*1024)
-                    if(jpeg(b)||b.subarray(1,4).toString()==='PNG')writeFileSync(dest,b)
+                    if(jpeg(b)||b.subarray(1,4).toString()==='PNG'||b.subarray(8,12).toString()==='WEBP')writeFileSync(dest,b)
+                    else throw Error()
                 }
                 if(existsSync(dest))m.poster=dest
-            }catch{this.warnings.push('部分海报不可用')}
+            }catch{retry=true;this.warnings.push('部分海报不可用')}
         }
-        await this.cover(m)
-        return {signature,m}
+        if(personal){
+            const before=this.warnings.length
+            await complete(this,site,full,f,m,sides,write)
+            if(this.warnings.length!==before||this.active.sync&&(!info||!local))retry=true
+        }else if(!local&&!info&&!show)await this.cover(m)
+        return {signature:retry?'':signature,m}
     }
     async cover(m){
         if(!m.image||m.poster)return
@@ -132,15 +145,15 @@ export class Scanner {
         for(let i=0;i<15;i++) {
             const dir=this.rows('SELECT path FROM queue WHERE root=? ORDER BY rowid LIMIT 1',id)[0]?.path
             if(!dir)break
-            const {files}=await listing(site,dir,true)
+            const {files,write}=await listing(site,dir,true)
             const children=files.filter(f=>f.is_dir)
             const show=files.find(f=>!f.is_dir&&same(f.name,'tvshow.nfo'))
-            if(show)this.run('INSERT OR REPLACE INTO series VALUES (?,?,?,?)',id,dir,root.stamp,
+            if(!root.personal&&show)this.run('INSERT OR REPLACE INTO series VALUES (?,?,?,?)',id,dir,root.stamp,
                 encode({name:show.name,parent:dir,size:show.size,modified:show.modified}))
-            for(const f of files.filter(f=>!f.is_dir&&video.test(f.name)&&!/^sample\b/i.test(f.name))) {
+            for(const f of files.filter(f=>!f.is_dir&&video.test(f.name)&&(root.personal||!/^sample\b/i.test(f.name)))) {
                 const path=p.join(dir,f.name)
                 if(this.rows('SELECT 1 FROM sources WHERE root=? AND path=? AND stamp=?',id,path,root.stamp).length)continue
-                const {signature,m}=await this.readMeta(site,dir,files,f)
+                const {signature,m}=await this.readMeta(site,dir,files,f,write)
                 this.tx(()=>{
                     if(this.rows('SELECT stamp FROM roots WHERE id=?',id)[0]?.stamp!==root.stamp)throw Error('扫描任务已更新')
                     this.run(`INSERT INTO sources (id,root,path,stamp,signature,meta,added)

@@ -5,10 +5,12 @@ import OpenListCore
 import OpenListSDK
 
 private struct Film: Decodable, Identifiable, Sendable {
-    let id, title, info, detail, poster, group: String
+    let id, title, info, detail, poster, group, time: String
+    let personal, favorite: Bool
 }
 private struct LibraryRoot: Decodable, Identifiable, Sendable {
-    let id, title: String
+    let id, title, site, path: String
+    let personal, sync: Bool
     let count: Int
 }
 private struct Shelf: Decodable, Sendable {
@@ -47,6 +49,8 @@ struct CinemaView: View {
     @ViewState private var query = ""
     @ViewState private var path = ""
     @ViewState private var filter = "全部"
+    @ViewState private var personal = true
+    @ViewState private var syncMissing = true
     @ViewState private var token = ""
     @ViewState private var group = ""
     @ViewState private var offset = 0
@@ -79,11 +83,11 @@ struct CinemaView: View {
                 Text(status).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
             }
             if (shelf.items ?? []).isEmpty {
-                ContentUnavailableView("还没有匹配的影片", systemImage: "film.stack",
-                    description: Text("在「全部文件」中右键影视目录，或从「管理媒体库」添加目录。"))
+                ContentUnavailableView("暂无匹配的视频", systemImage: "film.stack",
+                    description: Text("在「全部文件」中右键视频目录，或从「管理媒体库」添加目录。"))
             } else {
                 ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 145, maximum: 200),spacing: 18)],spacing: 20) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 190, maximum: 270),spacing: 18)],spacing: 20) {
                         ForEach(shelf.items ?? []) { item in tile(item) }
                     }.padding(.vertical, 6)
                 }.disabled(busy)
@@ -126,17 +130,36 @@ struct CinemaView: View {
             HStack {
                 Text(coordinator.selectedSite?.name ?? "未连接").lineLimit(1)
                 TextField("OpenList 目录", text: $path)
-                Button("添加并扫描") { reset(); request("add") }.buttonStyle(.borderedProminent)
+                Button("保存并扫描") { reset(); request("add") }.buttonStyle(.borderedProminent)
             }
-            SecureField("可选 · TMDB API Key 或读取令牌，仅本次使用", text: $token)
-            Text("默认只读。填写密钥后会向 TMDB 查询片名。This product uses the TMDB API but is not endorsed or certified by TMDB.")
+            HStack {
+                Picker("类型",selection:$personal) {
+                    Text("个人视频").tag(true)
+                    Text("电影与剧集").tag(false)
+                }.pickerStyle(.segmented).frame(width: 265)
+                if personal {
+                    Toggle("自动补齐缺失的 NFO 和封面并写回网盘原目录",isOn:$syncMissing)
+                } else {
+                    SecureField("TMDB Key 或读取令牌（可选）",text:$token)
+                }
+            }
+            Text(personal ? "优先读取同名资料。已有文件会保留，关闭写回后仅在本机生成。" :
+                "填写密钥后仅查询没有本地资料的影片。This product uses the TMDB API but is not endorsed or certified by TMDB.")
                 .font(.caption).foregroundStyle(.secondary)
             ScrollView {
                 ForEach(shelf.roots ?? []) { root in
                     HStack {
+                        Text(root.personal ? (root.sync ? "个人 · 写回" : "个人 · 本地") : "影视").font(.caption).foregroundStyle(.secondary)
                         Text(root.title).lineLimit(1).truncationMode(.middle)
                         Spacer()
                         if root.count > 0 { Button("继续扫描 (\(root.count))") { request("scan", id: root.id) } }
+                        if root.site == coordinator.selectedSiteID?.uuidString {
+                            Button("设置") {
+                                path = root.path
+                                personal = root.personal
+                                syncMissing = root.sync
+                            }
+                        }
                         Button("重新扫描") { request("rescan", id: root.id) }
                         Button("移除") { removing = root }
                     }
@@ -152,9 +175,9 @@ struct CinemaView: View {
                 Text("分集与版本").font(.headline)
             } else {
                 Picker("",selection: $filter) {
-                    ForEach(["全部","电影","剧集","继续观看","历史","收藏","多版本","缺集","未匹配"],id: \.self) { Text($0) }
+                    ForEach(["全部","个人视频","电影","剧集","继续观看","历史","收藏","多版本","缺集","未匹配"],id: \.self) { Text($0) }
                 }.frame(width: 138).onChange(of: filter) { _,_ in reset(); request("list") }
-                TextField("搜索片名、年份、路径或来源", text: $query).onSubmit { reset(); request("list") }
+                TextField("搜索标题、年份、路径或来源", text: $query).onSubmit { reset(); request("list") }
                 Button("搜索") { reset(); request("list") }
             }
             Spacer()
@@ -185,7 +208,7 @@ struct CinemaView: View {
                     else { reset(); group = film.group; request("list") }
                 } label: {
                     RoundedRectangle(cornerRadius: 12).fill(Color.indigo.opacity(0.14))
-                        .aspectRatio(2/3, contentMode: .fit)
+                        .aspectRatio(film.personal ? 16.0/9.0 : 2.0/3.0, contentMode: .fit)
                         .overlay {
                             if !film.poster.isEmpty, let image = NSImage(contentsOfFile: film.poster) {
                                 Image(nsImage: image).resizable().scaledToFill()
@@ -197,6 +220,11 @@ struct CinemaView: View {
                             }
                         }.clipShape(RoundedRectangle(cornerRadius: 12))
                 }.buttonStyle(.plain)
+                if !film.time.isEmpty {
+                    Text(film.time).monospacedDigit().font(.caption).foregroundStyle(.white)
+                        .padding(4).background(.black.opacity(0.65),in: RoundedRectangle(cornerRadius: 5))
+                        .padding(8).frame(maxHeight: .infinity,alignment: .bottom)
+                }
                 if film.group.isEmpty {
                     Button {
                         if !pending.insert(film.id).inserted { pending.remove(film.id) }
@@ -206,7 +234,7 @@ struct CinemaView: View {
                     }.buttonStyle(.plain).padding(8).help("选择此版本进行批量整理")
                 }
             }
-            Text(film.title).font(.headline).lineLimit(1)
+            Text((film.favorite ? "♥ " : "") + film.title).font(.headline).lineLimit(1)
             Text(film.info).font(.caption).foregroundStyle(.secondary).lineLimit(2)
         }
     }
@@ -215,17 +243,19 @@ struct CinemaView: View {
         VStack(alignment: .leading,spacing: 16) {
             Text(film.title).font(.title2.bold())
             ScrollView { Text(film.detail).textSelection(.enabled).frame(maxWidth: .infinity,alignment: .leading) }
-            HStack {
-                TextField("更正片名或输入 TMDB ID",text:$correction)
-                Button("锁定匹配") {
-                    detail = nil
-                    reset()
-                    request("match",id:film.id,value:correction)
-                }.disabled(correction.isEmpty)
+            if !film.personal {
+                HStack {
+                    TextField("更正片名或输入 TMDB ID",text:$correction)
+                    Button("锁定匹配") {
+                        detail = nil
+                        reset()
+                        request("match",id:film.id,value:correction)
+                    }.disabled(correction.isEmpty)
+                }
             }
             HStack {
                 Button("关闭") { detail = nil }
-                Button("切换收藏") { detail = nil; request("fav",id:film.id) }
+                Button(film.favorite ? "取消收藏" : "收藏") { detail = nil; request("fav",id:film.id) }
                 Spacer()
                 Button("播放 / 续播",systemImage:"play.fill") {
                     detail = nil
@@ -260,7 +290,8 @@ struct CinemaView: View {
                     }
                     let request: [String:Any] = ["op":command,"id":target,"value":value,"confirm":confirm,
                         "sites":sites,"site":coordinator.selectedSiteID?.uuidString ?? "","db":coordinator.container.rootURL.path,
-                        "token":token,"path":path,"query":query,"filter":filter,"group":group,"offset":offset,"ids":pending.sorted()]
+                        "kind":personal ? "personal" : "film","sync":personal && syncMissing,
+                        "token":personal ? "" : token,"path":path,"query":query,"filter":filter,"group":group,"offset":offset,"ids":pending.sorted()]
                     let bytes = try JSONSerialization.data(withJSONObject: request)
                     let result = try await Task.detached { try CinemaWorker.send(bytes) }.value
                     if let error = result.error {

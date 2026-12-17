@@ -5,13 +5,14 @@ import {stem,label,key,preferredName,nfo} from './match.mjs'
 import {api,inside,checked,listing,tmdb,stream} from './network.mjs'
 import {play} from './player.mjs'
 const encode=JSON.stringify
+const clock=s=>s?[...(s>=3600?[Math.floor(s/3600)]:[]),Math.floor(s/60)%60,Math.floor(s%60)].map(n=>String(n).padStart(2,'0')).join(':'):''
 const pretty=n=>n>1073741824?(n/1073741824).toFixed(1)+' GB':Math.round(n/1048576)+' MB'
 export class Cinema extends Scanner {
     // Keep manual source selection. Resolve a replacement only when the selected
     // version is unreachable; do not stitch bytes from different encodes together.
     async playable(row) {
         const options=[row]
-        if(row.m.tmdb||row.m.year) {
+        if(row.m.type!=='personal'&&(row.m.tmdb||row.m.year)) {
             const others=this.rows('SELECT s.id,s.meta,r.site FROM sources s JOIN roots r ON r.id=s.root WHERE s.id<>?',row.id)
                 .filter(r=>this.sites.has(r.site))
                 .map(r=>({id:r.id,m:JSON.parse(r.meta)}))
@@ -33,19 +34,19 @@ export class Cinema extends Scanner {
     }
     list(message='',next='',plan='') {
         const q=this.q
-        const buckets=new Map(), roots=this.roots().map(r=>({id:r.id,title:this.sites.get(r.site).name+'  ·  '+r.path,
+        const buckets=new Map(), roots=this.roots().map(r=>({id:r.id,personal:!!r.personal,sync:!!r.sync,path:r.path,site:this.sites.get(r.site).id,title:this.sites.get(r.site).name+'  ·  '+r.path,
             count:this.rows('SELECT count(*) n FROM queue WHERE root=?',r.id)[0].n}))
         const items=[]
         for(const row of this.rows(`SELECT s.*,r.site FROM sources s JOIN roots r ON r.id=s.root
             ORDER BY played DESC,added DESC`)){
             const site=this.sites.get(row.site)
             if(!site)continue
-            const m=JSON.parse(row.meta),group=key(m)
+            const m=JSON.parse(row.meta),personal=m.type==='personal',group=personal?'personal:'+row.id:key(m)
             if(q.group && q.group!==group)continue
             if(!q.group){
                 if(q.query && ![row.path,site.name,m.title,m.year,m.plot].join(' ').toLowerCase().includes(q.query.toLowerCase().trim()))continue
-                if(q.filter==='电影'&&m.type!=='movie'||q.filter==='剧集'&&m.type!=='tv'||q.filter==='收藏'&&!row.fav||
-                  q.filter==='继续观看'&&(!row.played||row.done)||q.filter==='历史'&&!row.played||q.filter==='未匹配'&&m.tmdb)continue
+                if(q.filter==='个人视频'&&!personal||q.filter==='电影'&&m.type!=='movie'||q.filter==='剧集'&&m.type!=='tv'||q.filter==='收藏'&&!row.fav||
+                  q.filter==='继续观看'&&(!row.played||row.done)||q.filter==='历史'&&!row.played||q.filter==='未匹配'&&(personal||m.tmdb))continue
             }
             if(!buckets.has(group))buckets.set(group,[])
             buckets.get(group).push({...row,m,site})
@@ -68,11 +69,15 @@ export class Cinema extends Scanner {
                 const {m,site}=row
                 const expand=!q.group&&(rows.length>1||m.type==='tv')
                 const source=[site.name,pretty(m.size),row.path.match(/(?:^|[^a-z0-9])(2160p|1080p|4k|720p|remux|hdr)(?![a-z0-9])/i)?.[1]].filter(Boolean).join(' · ')
-                const info=[m.year,expand&&episodes.size?episodes.size+' 季 '+versions.size+' 集':label(m),expand?dup?'多 '+dup+' 个版本':'':source,
+                const personal=m.type==='personal',seconds=m.seconds||row.duration
+                const resolution=m.width&&m.height?m.width+' × '+m.height:''
+                const technical=[resolution,m.fps&&m.fps+' fps',m.codec?.toUpperCase(),m.audio?.toUpperCase(),m.channels&&m.channels+' 声道'].filter(Boolean).join(' · ')
+                const info=personal?[m.date||m.year||m.modified?.slice(0,10),resolution||site.name,pretty(m.size)].filter(Boolean).join(' · '):[m.year,expand&&episodes.size?episodes.size+' 季 '+versions.size+' 集':label(m),expand?dup?'多 '+dup+' 个版本':'':source,
                     row.done?'已看':row.played?Math.floor(row.position/60)+' 分钟':'',row.fav?'♥':''].filter(Boolean).join(' · ')
-                const detail=[m.title+' '+label(m)+' '+(m.subtitle||''),m.tmdb?'TMDB '+m.tmdb+(m.rating?'   ★ '+m.rating:''):'未关联 TMDB',
+                const detail=personal?[m.recorded?'录制时间  '+m.recorded:m.date||m.year,technical,clock(seconds),m.plot,site.name+' · '+pretty(m.size),row.path].filter(Boolean).join('\n'):[m.title+' '+label(m)+' '+(m.subtitle||''),m.tmdb?'TMDB '+m.tmdb+(m.rating?'   ★ '+m.rating:''):'未关联 TMDB',
                     gaps.length?'可能缺集 '+gaps.slice(0,20).join('、'):'',m.plot,source,row.path].filter(Boolean).join('\n')
                 items.push({title:q.group?[label(m),m.title,m.subtitle].filter(Boolean).join(' '):m.title,
+                    personal,time:clock(seconds),favorite:!!row.fav,progress:row.done?100:seconds?Math.min(100,Math.round(row.position/seconds*100)):0,
                     id:row.id,poster:m.poster||'',info,detail,group:expand?group:'',sort:m.season*100000+m.episode})
             }
         }
@@ -94,7 +99,7 @@ export class Cinema extends Scanner {
             if(!current||current.size!==m.size||(current.modified||'')!==m.modified)throw Error('源文件已变化，请重新扫描')
             const name=mode==='rename'?preferredName(m,path):stem(path)+(mode==='nfo'?'.nfo':'-poster.jpg')
             if(mode==='rename'&&name===p.basename(path))continue
-            if(mode==='rename'&&files.some(f=>f!==current&&f.name.toLowerCase().startsWith(stem(path).toLowerCase())&&/\.(ass|srt|ssa|vtt|nfo|jpg|png|jpeg)$/i.test(f.name)))
+            if(mode==='rename'&&files.some(f=>f!==current&&f.name.toLowerCase().startsWith(stem(path).toLowerCase())&&/\.(ass|srt|ssa|vtt|nfo|jpg|png|jpeg|webp)$/i.test(f.name)))
                 throw Error('存在配套文件，请保留原名或先单独整理配套文件')
             const target=p.join(dir,name)
             if(files.some(f=>same(f.name,name))||targets.has(k+'/'+name.toLowerCase()))throw Error('重名，已阻止覆盖 '+target)
@@ -133,6 +138,8 @@ export class Cinema extends Scanner {
             await this.scan(id)
             const count=this.rows('SELECT count(*) n FROM queue WHERE root=?',id)[0].n
             if(count)next=id
+            for(const warning of new Set(this.warnings))this.run('INSERT OR IGNORE INTO scanWarnings VALUES (?,?)',id,warning)
+            this.warnings=this.rows('SELECT message FROM scanWarnings WHERE root=?',id).map(r=>r.message)
             message=count?'待扫描 '+count+' 个目录':'扫描完成'
             break
         }
@@ -141,7 +148,7 @@ export class Cinema extends Scanner {
             if(!root)throw Error('找不到媒体库')
             this.site=this.sites.get(root.site)
             q.path=root.path
-            this.q={...q,op:'add'}
+            this.q={...q,op:'add',kind:root.personal?'personal':'film',sync:!!root.sync}
             return this.execute()
         }
         case 'remove':
@@ -150,6 +157,8 @@ export class Cinema extends Scanner {
                 this.run('DELETE FROM sources WHERE root=?',q.id)
                 this.run('DELETE FROM series WHERE root=?',q.id)
                 this.run('DELETE FROM queue WHERE root=?',q.id)
+                this.run('DELETE FROM scanWarnings WHERE root=?',q.id)
+                this.run('DELETE FROM preferences WHERE root=?',q.id)
                 this.run('DELETE FROM roots WHERE id=?',q.id)
             })
             message='已移除本地索引，网盘文件未改动'
@@ -160,6 +169,7 @@ export class Cinema extends Scanner {
             break
         case 'match':{
             const row=this.find(q.id)
+            if(row.m.type==='personal')throw Error('个人视频不使用在线匹配')
             const value=q.value.trim()
             if(!value)throw Error('请输入片名或 TMDB ID')
             let m={...row.m,poster:'',image:'',plot:'',rating:'',year:'',tmdb:''}

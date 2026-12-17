@@ -41,17 +41,13 @@ try {
         return result.data
     }
     const {token}=await post('auth/login',{username:'admin',password})
-    // A short PCM stream inside a video-named fixture exercises actual mpv probing and EOF.
-    const dataLen=8000*2*3,buf=Buffer.alloc(44+dataLen)
-    buf.write('RIFF');buf.writeUInt32LE(36+dataLen,4);buf.write('WAVEfmt ',8);buf.writeUInt32LE(16,16)
-    buf.writeUInt16LE(1,20);buf.writeUInt16LE(1,22);buf.writeUInt32LE(8000,24)
-    buf.writeUInt32LE(16000,28);buf.writeUInt16LE(2,32);buf.writeUInt16LE(16,34)
-    buf.write('data',36);buf.writeUInt32LE(dataLen,40)
-    writeFileSync(join(mount,'测试片.2024.mp4'),buf)
+    execFileSync(join(home,'ffmpeg',process.platform==='win32'?'ffmpeg.exe':'ffmpeg'),
+        ['-v','error','-f','lavfi','-i','testsrc2=size=320x180:rate=12','-t','3','-c:v','mpeg4',
+        '-metadata','creation_time=2024-06-18T12:30:00Z',join(mount,'测试片.2024.mp4')],{timeout:20000})
     await post('admin/storage/create',{mount_path:'/Media',driver:'Local',cache_expiration:0,
         addition:JSON.stringify({root_folder_path:mount})},token)
     const site={id:'test',url,token,root:'/',user:'admin',name:'test',protected:[]}
-    const q={sites:[site],site:'test',db:tmp,op:'add',path:'/Media'}
+    const q={sites:[site],site:'test',db:tmp,op:'add',path:'/Media',sync:true}
     app=new Cinema(q)
     const result=await app.execute()
     assert.equal(result.total,1)
@@ -62,10 +58,17 @@ try {
     await play(site,row,(pos,duration,eof)=>{ if(eof)ended=true },true)
     assert.ok(ended,'Expected mpv EOF via Lua')
     console.log('Verified packaged mpv playback and progress via private proxy')
-    const preview=await app.organize([row],'nfo','')
-    await app.organize([row],'nfo',preview)
-    assert.ok(existsSync(join(mount,'测试片.2024.nfo')))
-    console.log('Verified explicit NFO upload on test mount')
+    const info=join(mount,'测试片.2024.nfo'),poster=join(mount,'测试片.2024-poster.jpg')
+    assert.ok(existsSync(info)&&existsSync(poster),result.message)
+    assert.match(readFileSync(info,'utf8'),/<width>320<\/width>/)
+    assert.equal(readFileSync(poster).readUInt16BE(),0xffd8)
+    writeFileSync(info,'<movie><title>保留我的标题</title></movie>')
+    app.q={...q,op:'rescan',id:result.roots[0].id}
+    const again=await app.execute()
+    assert.equal(again.items[0].id,id)
+    assert.equal(again.items[0].title,'保留我的标题')
+    assert.equal(readFileSync(info,'utf8'),'<movie><title>保留我的标题</title></movie>')
+    console.log('Verified FFprobe, FFmpeg JPEG, OpenList sidecar upload and preserved NFO')
 } finally {
     app?.db.close()
     if(server.exitCode===null){const closed=once(server,'exit');server.kill();await closed}

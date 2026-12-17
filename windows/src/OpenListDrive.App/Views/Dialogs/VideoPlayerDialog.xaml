@@ -2,7 +2,8 @@
     x:Class="OpenListDrive.App.Views.Dialogs.VideoPlayerDialog"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    Title="在线流式预览"
+    RequestedTheme="Dark"
+    Background="#10151D"
     CloseButtonText="关闭"
     DefaultButton="Close"
     FullSizeDesired="False"
@@ -13,31 +14,42 @@
         <x:Double x:Key="ContentDialogMaxHeight">860</x:Double>
     </ContentDialog.Resources>
 
-    <Grid MinWidth="820" MaxWidth="1080" Height="600" HorizontalAlignment="Stretch" RowSpacing="10">
+    <Grid x:Name="Stage" Width="1024" Height="620" HorizontalAlignment="Stretch" RowSpacing="16">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <Grid Grid.Row="0">
+        <Grid ColumnSpacing="14">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
-            <StackPanel>
-                <TextBlock x:Name="TitleText" Style="{ThemeResource BodyStrongTextBlockStyle}" TextTrimming="CharacterEllipsis" />
-                <TextBlock x:Name="MetaText" FontSize="12" Opacity="0.7" TextTrimming="CharacterEllipsis" />
+            <Border Background="#213638" CornerRadius="12" Height="42" Width="42">
+                <FontIcon Glyph="&#xE714;" FontSize="20" Foreground="#7DE6D5"/>
+            </Border>
+            <StackPanel Grid.Column="1" Spacing="3" VerticalAlignment="Center">
+                <TextBlock x:Name="TitleText" FontSize="18" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                <TextBlock x:Name="MetaText" FontSize="12" Foreground="#A3B1C4" TextTrimming="CharacterEllipsis"/>
             </StackPanel>
-            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                <Button Content="外部播放器打开" Click="OpenExternalPlayer_Click" ToolTipService.ToolTip="如遇到 MKV/HEVC/DTS 编码无法内嵌解码，可用本地系统播放器/VLC/PotPlayer 直接流式播放" />
-                <Button Content="下载到本地" Click="DownloadVideo_Click" />
+            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                <Button Click="OpenExternalPlayer_Click" ToolTipService.ToolTip="使用系统播放器打开" AutomationProperties.Name="外部播放器打开">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <FontIcon Glyph="&#xE8A7;" FontSize="14"/>
+                        <TextBlock Text="外部播放器"/>
+                    </StackPanel>
+                </Button>
+                <Button Click="DownloadVideo_Click" ToolTipService.ToolTip="下载到本地" AutomationProperties.Name="下载到本地">
+                    <FontIcon Glyph="&#xE896;" FontSize="16"/>
+                </Button>
             </StackPanel>
         </Grid>
 
         <Border Grid.Row="1"
                 Background="Black"
-                CornerRadius="8"
+                CornerRadius="14"
                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                 BorderThickness="1">
             <Grid>
@@ -46,8 +58,15 @@
                                     AutoPlay="True"
                                     Stretch="Uniform"
                                     HorizontalAlignment="Stretch"
-                                    VerticalAlignment="Stretch" />
-                <ProgressRing x:Name="BufferingRing" IsActive="True" Width="44" Height="44" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    VerticalAlignment="Stretch">
+                    <MediaPlayerElement.TransportControls>
+                        <MediaTransportControls IsCompact="False" IsFullWindowButtonVisible="True"
+                            IsPlaybackRateButtonVisible="True" IsPlaybackRateEnabled="True"
+                            IsSkipBackwardButtonVisible="True" IsSkipBackwardEnabled="True"
+                            IsSkipForwardButtonVisible="True" IsSkipForwardEnabled="True"/>
+                    </MediaPlayerElement.TransportControls>
+                </MediaPlayerElement>
+                <ProgressRing x:Name="BufferingRing" IsActive="True" Foreground="#7DE6D5" Width="44" Height="44" HorizontalAlignment="Center" VerticalAlignment="Center" />
                 <TextBlock x:Name="StatusText"
                            Visibility="Collapsed"
                            Foreground="White"
@@ -58,9 +77,10 @@
             </Grid>
         </Border>
 
-        <TextBlock Grid.Row="2"
-                   FontSize="12"
-                   Opacity="0.68"
-                   Text="通过本机 127.0.0.1 HTTP Range 流式代理实时播放，支持拖动进度条，无需等待完整下载。" />
+        <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="8">
+            <FontIcon Glyph="&#xE753;" FontSize="14" Foreground="#7DE6D5"/>
+            <TextBlock Text="云端播放" FontSize="12" Foreground="#C1CCD9"/>
+            <TextBlock Text="·  可拖动进度条，选择倍速或全屏" FontSize="12" Foreground="#8E9BAD"/>
+        </StackPanel>
     </Grid>
 </ContentDialog>

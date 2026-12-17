@@ -42,7 +42,7 @@ test('multiple roots, durable jobs, non-destructive previews, range and auth bou
     })
     srv.listen(0,'127.0.0.1');await once(srv,'listening')
     const site={id:'a',url:'http://127.0.0.1:'+srv.address().port,root:'/',token:'abc',name:'Cloud',protected:[]}
-    const input={db,sites:[site],site:'a',path:'/A',op:'add'}
+    const input={db,sites:[site],site:'a',path:'/A',op:'add',kind:'film'}
     const app=new Cinema(input)
     t.after(()=>{app.db.close();srv.close();cdn.close();rmSync(db,{recursive:true,force:true})})
     const run=fields=>{app.q={...input,...fields};return app.execute()}

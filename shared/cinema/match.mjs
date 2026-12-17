@@ -3,10 +3,14 @@ import { posix as p } from 'node:path'
 import { createHash } from 'node:crypto'
 const rules = JSON.parse(readFileSync(new URL('rules.json', import.meta.url))).map(r => new RegExp(r.pattern,'i'))
 export const hash = s => createHash('sha256').update(s).digest('hex')
-export const video = /\.(mkv|mp4|m4v|avi|ts|mov|m2ts|webm|wmv|mpg|mpeg|flv|rmvb)$/i
+export const video = /\.(mkv|mp4|m4v|avi|ts|mov|m2ts|webm|wmv|mpg|mpeg|flv|rmvb|mts|3gp|3g2|mxf)$/i
 export const stem = s => p.basename(s,p.extname(s))
 export const norm = s => s.toLowerCase().replace(/[\s._:·\-()（）]/g,'')
 const clean = s => s.replace(/^\[[^\]]+\]\s*/,'').split(/(?:[ ._[(\-])(?:19\d{2}|20\d{2}|2160p|1080[pi]|720p|4k|uhd|blu.?ray|web.?dl|remux|x26[45]|hdr|hevc|tmdb)\b/i)[0].replace(/[._]+/g,' ').replace(/[\s\[(\-]+$/,'').trim()
+export const field = (x,k) => {
+    const text = x.match(new RegExp('<'+k+'(?:\\s[^>]*)?>([\\s\\S]*?)</'+k+'>','i'))?.[1] || ''
+        return text.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g,'$1').replaceAll('&lt;','<').replaceAll('&gt;','>').replaceAll('&quot;','"').replaceAll('&apos;',"'").replaceAll('&amp;','&').trim()
+    }
 export function identify(path,xml='',show='') {
     const file = stem(path), parent = p.basename(p.dirname(path))
     const series = parent.match(/^(?:S(?:eason)?[ ._-]*0*(\d{1,2})|第(\d+)季)(?:\D|$)/i)
@@ -15,10 +19,6 @@ export function identify(path,xml='',show='') {
     const ep = file.match(/^(?:E(?:P)?|第)?(\d{1,3})(?:集|话|$|[ ._-])/i) || file.match(/第(\d{1,4})[集话]/)
     const rule = rules.map(r=>r.exec(file)?.groups).find(Boolean)
     const year = file.match(/(?:^|[\s.(\[])(19\d\d|20\d\d)(?!\d)/)?.[1]
-    const field = (x,k) => {
-        const text = x.match(new RegExp('<'+k+'(?:\\s[^>]*)?>([\\s\\S]*?)</'+k+'>','i'))?.[1] || ''
-        return text.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g,'$1').replaceAll('&lt;','<').replaceAll('&gt;','>').replaceAll('&amp;','&').trim()
-    }
     const nfoMovie=/<movie[\s>]/i.test(xml)
     const episode = nfoMovie?0:Number(field(xml,'episode') || se?.[2] || se?.[4] || se?.[6] || (!year||series ? ep?.[1] : null) || (year?null:rule?.episode) || 0)
     const season = Number(field(xml,'season') || se?.[1] || se?.[3] || se?.[5] || series?.[1] || series?.[2] || 1)
@@ -36,10 +36,18 @@ export function key(m) {
     return m.type+':'+(m.tmdb ? 'tmdb-'+m.tmdb : norm(m.title)+':'+m.year)
 }
 export function label(m) {
-    return m.type==='movie'?'':`S${String(m.season).padStart(2,'0')}E${String(m.episode).padStart(2,'0')}`
+    return m.type!=='tv'?'':`S${String(m.season).padStart(2,'0')}E${String(m.episode).padStart(2,'0')}`
 }
+const tagRaw=(name,xml)=>xml?'<'+name+'>'+xml+'</'+name+'>':''
 export function nfo(m) {
-    const tag=(k,v)=>v!==''?`<${k}>${String(v).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')}</${k}>`:''
+    const tag=(k,v)=>v!=null&&v!==''?`<${k}>${String(v).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g,'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')}</${k}>`:''
+    if(m.type==='personal'){
+        const video=tag('codec',m.codec)+tag('width',m.width)+tag('height',m.height)+tag('durationinseconds',m.seconds)+tag('framerate',m.fps)
+        const audio=tag('codec',m.audio)+tag('channels',m.channels)
+        return '<?xml version="1.0" encoding="utf-8"?>\n<movie>\n'+tag('title',m.title)+tag('plot',m.plot)+
+            tag('year',m.year)+tag('premiered',m.date)+tag('recordedat',m.recorded)+
+            '<fileinfo><streamdetails>'+tagRaw('video',video)+tagRaw('audio',audio)+'</streamdetails></fileinfo>\n</movie>\n'
+    }
     const tv=m.type==='tv',root=tv?'episodedetails':'movie'
     return `<?xml version="1.0" encoding="utf-8"?>\n<${root}>`+
         tag('title',m.subtitle||m.title)+(tv?tag('showtitle',m.title)+tag('season',m.season)+tag('episode',m.episode):tag('tmdbid',m.tmdb))+

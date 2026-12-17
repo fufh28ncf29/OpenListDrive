@@ -2,7 +2,7 @@
     x:Class="OpenListDrive.App.Views.CinemaPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-    <Grid Padding="22,16" RowSpacing="12">
+    <Grid Padding="28,20" RowSpacing="14">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
@@ -12,11 +12,19 @@
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
         <Grid>
-            <TextBlock Text="媒体中心" Style="{ThemeResource TitleTextBlockStyle}"/>
+            <StackPanel Spacing="3">
+                <TextBlock Text="媒体库" Style="{ThemeResource TitleTextBlockStyle}"/>
+                <TextBlock x:Name="Summary" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="12"/>
+            </StackPanel>
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="12">
                 <ProgressRing x:Name="Working" IsActive="False" Width="22" Height="22"/>
                 <Button x:Name="PauseBtn" Content="暂停扫描" Visibility="Collapsed" Click="Pause_Click"/>
-                <ToggleButton x:Name="Manage" Content="管理媒体库" Click="Manage_Click"/>
+                <ToggleButton x:Name="Manage" Click="Manage_Click">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <FontIcon Glyph="&#xE8B7;" FontSize="16"/>
+                        <TextBlock Text="管理媒体库"/>
+                    </StackPanel>
+                </ToggleButton>
             </StackPanel>
         </Grid>
         <Border Grid.Row="1" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" Padding="12"
@@ -24,16 +32,26 @@
             <StackPanel Spacing="8">
                 <Grid ColumnSpacing="8">
                     <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="240"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
-                    <TextBox x:Name="Folder" PlaceholderText="当前 OpenList 站点的影视目录"/>
-                    <PasswordBox Grid.Column="1" x:Name="Token" PlaceholderText="选填 TMDB Key 或读取令牌"/>
-                    <Button Grid.Column="2" Content="添加并扫描" Click="Add_Click" Style="{ThemeResource AccentButtonStyle}"/>
+                    <ComboBox x:Name="Kind" Width="138" SelectedIndex="0" SelectionChanged="Kind_Changed">
+                        <ComboBoxItem Content="个人视频"/>
+                        <ComboBoxItem Content="电影与剧集"/>
+                    </ComboBox>
+                    <TextBox Grid.Column="1" x:Name="Folder" PlaceholderText="当前站点的视频目录"/>
+                    <Button Grid.Column="2" Content="保存并扫描" Click="Add_Click" Style="{ThemeResource AccentButtonStyle}"/>
                 </Grid>
-                <TextBlock Text="默认只读。填写密钥后会向 TMDB 查询片名。This product uses the TMDB API but is not endorsed or certified by TMDB."
-                           Style="{ThemeResource CaptionTextBlockStyle}" TextWrapping="Wrap" Opacity="0.8"/>
+                <StackPanel x:Name="PersonalOptions">
+                    <CheckBox x:Name="SyncMissing" IsChecked="True" Content="自动补齐缺失的 NFO 和封面并写回网盘原目录"/>
+                    <TextBlock Text="优先读取同名资料。已有文件会保留，关闭写回后仅在本机生成。" FontSize="12" Opacity="0.72" TextWrapping="Wrap"/>
+                </StackPanel>
+                <StackPanel x:Name="FilmOptions" Visibility="Collapsed" Spacing="6">
+                    <PasswordBox x:Name="Token" PlaceholderText="TMDB Key 或读取令牌（可选）"/>
+                    <TextBlock Text="填写密钥后仅查询没有本地资料的影片。This product uses the TMDB API but is not endorsed or certified by TMDB."
+                               FontSize="12" Opacity="0.72" TextWrapping="Wrap"/>
+                </StackPanel>
                 <ScrollViewer MaxHeight="108"><StackPanel x:Name="Folders" Spacing="4"/></ScrollViewer>
             </StackPanel>
         </Border>
@@ -46,8 +64,8 @@
             </Grid.ColumnDefinitions>
             <ComboBox x:Name="Category" Width="126" SelectionChanged="Category_Changed"/>
             <Button x:Name="ReturnBtn" Content="返回片库" Visibility="Collapsed" Click="Back_Click"/>
-            <AutoSuggestBox Grid.Column="1" x:Name="Query" QueryIcon="Find" PlaceholderText="搜索片名、年份、路径或来源" QuerySubmitted="Query_Submitted"/>
-            <Button Grid.Column="2" Content="刷新" Click="Refresh_Click"/>
+            <AutoSuggestBox Grid.Column="1" x:Name="Query" QueryIcon="Find" PlaceholderText="搜索标题、年份、路径或来源" QuerySubmitted="Query_Submitted"/>
+            <Button Grid.Column="2" ToolTipService.ToolTip="刷新媒体库" AutomationProperties.Name="刷新媒体库" Click="Refresh_Click"><FontIcon Glyph="&#xE72C;" FontSize="16"/></Button>
             <Button Grid.Column="3" x:Name="Organize" Content="整理 (0)" IsEnabled="False">
                 <Button.Flyout>
                     <MenuFlyout>
@@ -58,14 +76,28 @@
                 </Button.Flyout>
             </Button>
         </Grid>
-        <TextBlock Grid.Row="3" x:Name="Notice" TextWrapping="Wrap" IsTextSelectionEnabled="True" Opacity="0.8"/>
+        <TextBlock Grid.Row="3" x:Name="Notice" FontSize="12" TextWrapping="Wrap" IsTextSelectionEnabled="True" Opacity="0.8"/>
         <Grid Grid.Row="4">
-            <TextBlock x:Name="EmptyLabel" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center" TextAlignment="Center"
-                       Text="暂无匹配的影片。请在文件页右键影视目录，或在「管理媒体库」中添加。" TextWrapping="Wrap"/>
-            <GridView x:Name="Wall" SelectionMode="None" IsItemClickEnabled="False" HorizontalAlignment="Stretch"/>
+            <StackPanel x:Name="EmptyLabel" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="10">
+                <Border CornerRadius="28" Height="56" Width="56" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                    <FontIcon Glyph="&#xE714;" FontSize="26" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
+                </Border>
+                <TextBlock Text="这里还没有视频" Style="{ThemeResource SubtitleTextBlockStyle}" HorizontalAlignment="Center"/>
+                <TextBlock Opacity="0.72" Text="换个关键词，或从「管理媒体库」添加视频目录。" TextWrapping="Wrap"/>
+            </StackPanel>
+            <GridView x:Name="Wall" SelectionMode="None" IsItemClickEnabled="False" SizeChanged="Wall_SizeChanged"
+                      HorizontalAlignment="Stretch" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                <GridView.ItemContainerStyle>
+                    <Style TargetType="GridViewItem">
+                        <Setter Property="Margin" Value="0"/>
+                        <Setter Property="Padding" Value="0"/>
+                        <Setter Property="CornerRadius" Value="12"/>
+                    </Style>
+                </GridView.ItemContainerStyle>
+            </GridView>
         </Grid>
         <Grid Grid.Row="5" x:Name="Paging">
-            <TextBlock x:Name="Summary" VerticalAlignment="Center"/>
+            <TextBlock x:Name="PageNumber" VerticalAlignment="Center" Opacity="0.72"/>
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="6">
                 <Button x:Name="Prev" Content="上一页" Click="Prev_Click"/>
                 <Button x:Name="Next" Content="下一页" Click="Next_Click"/>

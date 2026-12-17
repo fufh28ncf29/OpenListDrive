@@ -43,7 +43,8 @@ export async function play(site,row,save,headless=false) {
     if(!existsSync(exe))throw Error('未找到内置 mpv')
     const {urls,close}=await gateway(site,[row.path,...row.m.subs])
     try {
-        const args=['--no-config','--no-terminal','--osc=yes','--force-window=yes','--hwdec=auto-safe',
+        const args=['--config-dir='+join(dir,'ui'),'--no-terminal','--osc=no',
+            '--force-media-title='+row.m.title.replace(/[\r\n]/g,' ').slice(0,200),'--autofit=85%x85%','--force-window=yes','--hwdec=auto-safe',
             '--input-default-bindings=yes','--sub-auto=no','--ytdl=no',...(headless?['--vo=null','--ao=null','--force-window=no','--speed=4']:[]),
             '--slang=zh,chi,zho,chs,eng','--alang=zh,chi,zho,jpn,eng','--cache=yes',
             '--script='+join(dir,'watch.lua'),'--start='+Math.max(0,row.done?0:row.position-2),

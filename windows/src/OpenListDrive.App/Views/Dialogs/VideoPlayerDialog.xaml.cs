@@ -28,7 +28,22 @@ public sealed partial class VideoPlayerDialog : ContentDialog
         InitializeComponent();
         TitleText.Text = item.Name;
         MetaText.Text = $"{UiHelpers.FormatBytes(item.Size)}  •  {item.Path}";
-        Loaded += (_, _) => _ = StartStreamingAsync();
+        Loaded += (_, _) =>
+        {
+            FitStage();
+            XamlRoot.Changed += OnRootChanged;
+            _ = StartStreamingAsync();
+        };
+        Unloaded += (_, _) => { if (XamlRoot != null) XamlRoot.Changed -= OnRootChanged; };
+    }
+
+    private void OnRootChanged(XamlRoot sender, XamlRootChangedEventArgs args) => FitStage();
+
+    private void FitStage()
+    {
+        if (XamlRoot == null) return;
+        Stage.Width = Math.Clamp(XamlRoot.Size.Width - 124, 310, 1080);
+        Stage.Height = Math.Clamp(Math.Min(XamlRoot.Size.Height - 190, Stage.Width * 9 / 16 + 94), 200, 720);
     }
 
     private async Task StartStreamingAsync()
@@ -51,7 +66,7 @@ public sealed partial class VideoPlayerDialog : ContentDialog
             _player.MediaFailed += (_, args) => DispatcherQueue.TryEnqueue(() =>
             {
                 BufferingRing.IsActive = false;
-                StatusText.Text = $"内置播放器暂不支持此视频封装/编码（{args.Error}）。请点击右上角「外部播放器打开」使用系统播放器 / PotPlayer / VLC 直接流式播放。";
+                StatusText.Text = $"内置播放器暂不支持此视频封装/编码（{args.Error}）。请点击右上角「外部播放器」使用系统播放器 / PotPlayer / VLC 直接流式播放。";
                 StatusText.Visibility = Visibility.Visible;
             });
             PlayerElement.SetMediaPlayer(_player);

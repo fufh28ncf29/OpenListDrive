@@ -92,3 +92,12 @@ and an independent mpv process (v0.42.0, https://github.com/mpv-player/mpv/relea
 The mpv distribution retains its accompanying notices. Source and build instructions:
 https://github.com/mpv-player/mpv/tree/v0.42.0 and https://github.com/mpv-player/mpv/tree/v0.42.0/.github/workflows
 This product uses the TMDB API but is not endorsed or certified by TMDB.
+
+Cinema bundles independent FFmpeg / FFprobe executables from Jellyfin FFmpeg 8.1.3-2
+(GPL build, see Cinema/ffmpeg/GPLv3.txt). Corresponding source and build scripts:
+https://github.com/jellyfin/jellyfin-ffmpeg/tree/v8.1.3-2
+https://github.com/jellyfin/jellyfin-ffmpeg/releases/tag/v8.1.3-2
+
+The mpv interface uses uosc 5.13.0 by tomasklaen and contributors, distributed with
+its Lua source and fonts (LGPL 2.1, see Cinema/ui/LGPLv2.1.txt). OpenListDrive
+supplies its own script options. https://github.com/tomasklaen/uosc/tree/5.13.0
