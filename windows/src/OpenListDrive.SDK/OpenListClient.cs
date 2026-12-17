@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using OpenListDrive.Core.Logging;
 using OpenListDrive.Core.Models;
 using OpenListDrive.Core.Paths;
@@ -19,10 +20,37 @@ public delegate void TransferProgressCallback(long completedBytes, long totalByt
 /// - 180-second extended timeout + progressive streaming pagination for huge cloud folders
 /// - Strict error classification & TLS validation enabled by default
 /// </summary>
+public sealed class OpenRangeStreamResult : IAsyncDisposable, IDisposable
+{
+    private readonly HttpResponseMessage _response;
+    public Stream Stream { get; }
+    public long? ContentLength => _response.Content.Headers.ContentLength;
+    public HttpStatusCode StatusCode => _response.StatusCode;
+
+    public OpenRangeStreamResult(HttpResponseMessage response, Stream stream)
+    {
+        _response = response;
+        Stream = stream;
+    }
+
+    public void Dispose()
+    {
+        Stream.Dispose();
+        _response.Dispose();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await Stream.DisposeAsync();
+        _response.Dispose();
+    }
+}
+
 public sealed class OpenListClient : IDisposable
 {
     private readonly HttpClient _http;
     private readonly HttpClient _longListHttp;
+    private readonly HttpClient _streamHttp;
     private readonly ConcurrentDictionary<string, bool> _proxyRequiredMounts = new(StringComparer.OrdinalIgnoreCase);
     private string? _authToken;
     private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNameCaseInsensitive = true };
@@ -49,6 +77,11 @@ public sealed class OpenListClient : IDisposable
         {
             BaseAddress = baseUri,
             Timeout = TimeSpan.FromSeconds(180) // Extended timeout for huge upstream cloud folders
+        };
+        _streamHttp = new HttpClient(BuildHandler(proxyMode, proxyHost, proxyPort))
+        {
+            BaseAddress = baseUri,
+            Timeout = Timeout.InfiniteTimeSpan // Long-lived streaming downloads & CFAPI hydration pipelines
         };
     }
 
@@ -84,6 +117,7 @@ public sealed class OpenListClient : IDisposable
     {
         _http.Dispose();
         _longListHttp.Dispose();
+        _streamHttp.Dispose();
     }
 
     public void SetToken(string? token) => _authToken = token;
@@ -562,6 +596,61 @@ public sealed class OpenListClient : IDisposable
         }
     }
 
+    /// <summary>
+    /// Opens a single persistent streaming HTTP Range connection (`[offset, offset + length - 1]`)
+    /// with automatic `/p/?force=1&amp;d=1` fallback on 412/403/401/410.
+    /// Used by the upgraded Windows CFAPI 2 MB double-buffered hydration pipeline so large files
+    /// stream at full network speed instead of serial 256 KB round-trips.
+    /// </summary>
+    public async Task<OpenRangeStreamResult> OpenRangeStreamAsync(
+        RemoteFileItem item,
+        long offset,
+        long length,
+        CancellationToken ct = default)
+    {
+        long? rangeEnd = null;
+        if (length > 0)
+        {
+            var requestedEnd = offset + length - 1;
+            rangeEnd = item.Size > 0 ? Math.Min(item.Size - 1, requestedEnd) : requestedEnd;
+        }
+
+        var uri = ResolveDownloadUri(item);
+        var resp = await SendDownloadRequestAsync(_streamHttp, uri, offset, rangeEnd, ct);
+        if (ShouldFallbackToProxy(uri, resp.StatusCode))
+        {
+            var originalCode = (int)resp.StatusCode;
+            resp.Dispose();
+            RememberMountRequiresProxy(item.Path);
+            var proxyUri = BuildProxyStreamUri(item.Path, item.Sign);
+            DiagnosticLogger.Shared.Info("OpenListSDK",
+                $"Streaming range returned HTTP {originalCode} for '{item.Path}' (provider='{item.Provider}'); retrying via OpenList /p/ proxy");
+            resp = await SendDownloadRequestAsync(_streamHttp, proxyUri, offset, rangeEnd, ct);
+        }
+
+        if (!resp.IsSuccessStatusCode)
+        {
+            var code = (int)resp.StatusCode;
+            resp.Dispose();
+            if (code == 401)
+                throw new OpenListException(OpenListErrorKind.AuthExpired, "流式读取鉴权失败 (HTTP 401)", 401);
+            if (code == 404)
+                throw new OpenListException(OpenListErrorKind.NotFound, "流式读取对象不存在 (HTTP 404)", 404);
+            throw new OpenListException(OpenListErrorKind.ServerError, $"流式分片读取失败 HTTP {code}", code);
+        }
+
+        try
+        {
+            var stream = await resp.Content.ReadAsStreamAsync(ct);
+            return new OpenRangeStreamResult(resp, stream);
+        }
+        catch
+        {
+            resp.Dispose();
+            throw;
+        }
+    }
+
     private async Task<HttpResponseMessage> SendDownloadRequestAsync(
         HttpClient client,
         Uri uri,
@@ -679,10 +768,46 @@ public sealed class OpenListClient : IDisposable
                     WebProxy: elem.TryGetProperty("web_proxy", out var wp) && wp.ValueKind == JsonValueKind.True,
                     EnableSign: elem.TryGetProperty("enable_sign", out var es) && es.ValueKind == JsonValueKind.True,
                     TotalSpaceBytes: totalSpace,
-                    FreeSpaceBytes: freeSpace));
+                    FreeSpaceBytes: freeSpace,
+                    WebDavPolicy: elem.TryGetProperty("webdav_policy", out var wdp) ? wdp.GetString() ?? "" : ""));
             }
         }
         return list;
+    }
+
+    /// <summary>
+    /// Updates an existing OpenList storage's `webdav_policy` (e.g. from `302_redirect` to `native_proxy`)
+    /// without disturbing any other driver/addition fields.
+    /// </summary>
+    public async Task UpdateStorageWebDavPolicyAsync(
+        int storageId,
+        string webDavPolicy,
+        bool? enableWebProxy = null,
+        CancellationToken ct = default)
+    {
+        var raw = await RequestJsonAsync<JsonElement>(
+            HttpMethod.Get,
+            $"/api/admin/storage/get?id={storageId}",
+            null,
+            requiresAuth: true,
+            ct: ct);
+
+        var obj = JsonNode.Parse(raw.GetRawText()) as JsonObject
+            ?? throw new OpenListException(OpenListErrorKind.DecodingError, $"无法解析存储 #{storageId} 的配置对象");
+
+        obj["webdav_policy"] = webDavPolicy;
+        if (enableWebProxy.HasValue)
+            obj["web_proxy"] = enableWebProxy.Value;
+
+        await RequestOptionalJsonAsync<JsonElement>(
+            HttpMethod.Post,
+            "/api/admin/storage/update",
+            obj.ToJsonString(),
+            requiresAuth: true,
+            ct: ct);
+
+        DiagnosticLogger.Shared.Info("OpenListSDK",
+            $"Updated storage #{storageId} webdav_policy -> '{webDavPolicy}' (web_proxy={enableWebProxy?.ToString() ?? "unchanged"})");
     }
 
     public async Task<int> CreateLocalStorageAsync(string mountPath, string rootFolderPath, CancellationToken ct = default)

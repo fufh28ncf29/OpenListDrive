@@ -126,10 +126,30 @@ public sealed record StorageMountInfo(
     bool WebProxy = false,
     bool EnableSign = false,
     long? TotalSpaceBytes = null,
-    long? FreeSpaceBytes = null)
+    long? FreeSpaceBytes = null,
+    string WebDavPolicy = "")
 {
     public bool IsHealthy => !Disabled && string.Equals(Status, "work", StringComparison.OrdinalIgnoreCase);
     public long? UsedSpaceBytes => (TotalSpaceBytes is long t && FreeSpaceBytes is long f && t >= f) ? t - f : null;
+
+    /// <summary>
+    /// Drivers whose direct CDN 302 URLs reject WebDAV clients (like rclone) missing Cookie/Referer/UA headers
+    /// unless OpenList proxies WebDAV traffic via `native_proxy`.
+    /// </summary>
+    public bool RequiresWebDavNativeProxy
+    {
+        get
+        {
+            if (Disabled) return false;
+            var d = Driver ?? "";
+            var needsProxy = d.Equals("Quark", StringComparison.OrdinalIgnoreCase)
+                || d.Equals("QuarkOrUC", StringComparison.OrdinalIgnoreCase)
+                || d.Equals("UC", StringComparison.OrdinalIgnoreCase)
+                || d.StartsWith("BaiduNetdisk", StringComparison.OrdinalIgnoreCase)
+                || d.StartsWith("115", StringComparison.OrdinalIgnoreCase);
+            return needsProxy && !string.Equals(WebDavPolicy, "native_proxy", StringComparison.OrdinalIgnoreCase);
+        }
+    }
 }
 
 public sealed record UserAccountInfo(

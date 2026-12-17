@@ -63,7 +63,20 @@ public sealed class CloudSyncRootConfig
 }
 
 /// <summary>
-/// Configuration for an independent WinFsp virtual disk mount (e.g. O:, P:, Q:, R:, X:).
+/// Auto-tuning performance preset for the integrated rclone VFS virtual disk engine.
+/// </summary>
+public enum RcloneMountPreset
+{
+    /// <summary>Balanced full VFS cache with adaptive read-ahead and multi-thread streaming (recommended default).</summary>
+    Streaming,
+    /// <summary>Minimal local disk usage (`vfs-cache-mode writes`) for small SSDs.</summary>
+    LightCache,
+    /// <summary>Aggressive read-ahead, larger chunks, and higher concurrency for 4K remux / bulk transfers.</summary>
+    HighThroughput
+}
+
+/// <summary>
+/// Configuration for an independent WinFsp / rclone virtual disk mount (e.g. O:, P:, Q:, R:, X:).
 /// Strictly mutually exclusive with CFAPI sync roots and folder sync tasks on the same path.
 /// </summary>
 public sealed class VirtualDriveMountConfig
@@ -78,4 +91,8 @@ public sealed class VirtualDriveMountConfig
     public bool EnableWriteCache { get; set; } = true;
     public long MaxCacheMegabytes { get; set; } = 4096;
     public bool AutoReconnect { get; set; } = true;
+    public RcloneMountPreset RclonePreset { get; set; } = RcloneMountPreset.Streaming;
+    public bool UseNetworkMode { get; set; } = true;
+    public bool PreferRclone { get; set; } = true;
+    public string? CustomCacheDir { get; set; }
 }

@@ -86,7 +86,12 @@ public final class AppCoordinator {
     public var downloadSpeedBps: Double = 0
     public var cacheUsageBytes: Int64 = 0
 
-    // Native Finder WebDAV Mounts (Zero Developer-Signing Required!)
+    // Native Finder WebDAV & Auto-Tuned rclone Mounts (Zero Developer-Signing Required!)
+    public let rcloneMountManager = RcloneMountManager()
+    public var activeRcloneMounts: [ActiveRcloneMacMount] = []
+    public var isRcloneAvailable: Bool = RcloneMountManager.locateRcloneBinary() != nil
+    public var rcloneVersion: String? = RcloneMountManager.detectVersion()
+    public var isFUSETAvailable: Bool = RcloneMountManager.isFUSETAvailable()
     public var mountedWebDAVVolumes: [MountedWebDAVVolume] = []
     public var lanIPAddress: String? = WebDAVMountManager.localLANIPAddress()
 
@@ -1131,6 +1136,125 @@ public final class AppCoordinator {
     public func refreshMountedWebDAVVolumes() {
         mountedWebDAVVolumes = WebDAVMountManager.listMountedWebDAVVolumes()
         lanIPAddress = WebDAVMountManager.localLANIPAddress()
+        isRcloneAvailable = RcloneMountManager.locateRcloneBinary() != nil
+        rcloneVersion = RcloneMountManager.detectVersion()
+        isFUSETAvailable = RcloneMountManager.isFUSETAvailable()
+        Task {
+            activeRcloneMounts = await rcloneMountManager.activeMounts()
+        }
+    }
+
+    /// Detects enabled Quark/UC/Baidu/115 storages covered by `mountRemoteRoot` whose `webdav_policy` is not yet `native_proxy`.
+    public func storagesRequiringWebDAVProxy(siteID: UUID, mountRemoteRoot: String = "/") async -> [StorageMountInfo] {
+        guard let site = sites.first(where: { $0.id == siteID }), !site.isWebDAV else { return [] }
+        var storages = storagesBySite[siteID] ?? []
+        if let client = clients[siteID] {
+            if let fresh = try? await client.listStorages() {
+                storages = fresh
+                storagesBySite[siteID] = fresh
+            }
+        }
+        let normRoot = OpenListPath.normalize(mountRemoteRoot)
+        return storages
+            .filter(\.requiresWebDAVNativeProxy)
+            .filter { s in
+                if normRoot == "/" { return true }
+                let mp = OpenListPath.normalize(s.mountPath)
+                return mp.caseInsensitiveCompare(normRoot) == .orderedSame
+                    || mp.lowercased().hasPrefix(normRoot.lowercased() + "/")
+                    || normRoot.lowercased().hasPrefix(mp.lowercased() + "/")
+            }
+    }
+
+    public func switchStoragesToWebDAVNativeProxy(siteID: UUID, storages: [StorageMountInfo]) async throws -> Int {
+        guard let client = clients[siteID] else {
+            throw OpenListError.networkError("目标站点尚未连接")
+        }
+        var updated = 0
+        for storage in storages {
+            try await client.updateStorageWebDAVPolicy(id: storage.id, webdavPolicy: "native_proxy", enableWebProxy: true)
+            updated += 1
+        }
+        if let fresh = try? await client.listStorages() {
+            storagesBySite[siteID] = fresh
+        }
+        return updated
+    }
+
+    /// Prompts the user with a native macOS dialog offering 1-click switch to `native_proxy` when
+    /// Quark/UC/Baidu/115 storages still use `302_redirect`. Returns false only if the user cancelled.
+    private func confirmAndFixWebDAVPolicyIfNeeded(site: SiteProfile, remoteRootPath: String) async -> Bool {
+        let flagged = await storagesRequiringWebDAVProxy(siteID: site.id, mountRemoteRoot: remoteRootPath)
+        guard !flagged.isEmpty else { return true }
+
+        let listText = flagged.map { s in
+            let cur = s.webdavPolicy.isEmpty ? "302_redirect" : s.webdavPolicy
+            return "• \(s.mountPath)（\(s.driver)，当前：\(cur)）"
+        }.joined(separator: "\n")
+
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "建议优化网盘 WebDAV 代理策略"
+        alert.informativeText = """
+        检测到以下已启用网盘的 OpenList WebDAV 策略仍为直链重定向（302_redirect）：
+
+        \(listText)
+
+        夸克 / UC / 百度 / 115 网盘直链要求附带 Cookie / Referer 请求头，rclone 通过 WebDAV 跟随 302 跳转会触发 HTTP 412 / 403 报错。建议一键切换为「本地代理（native_proxy）」，确保挂载读写与视频播放稳定满速。
+        """
+        alert.addButton(withTitle: "一键切换为本地代理并挂载")
+        alert.addButton(withTitle: "保持原配置继续挂载")
+        alert.addButton(withTitle: "取消")
+
+        let response = alert.runModal()
+        if response == .alertThirdButtonReturn {
+            return false
+        }
+        if response == .alertFirstButtonReturn {
+            do {
+                let count = try await switchStoragesToWebDAVNativeProxy(siteID: site.id, storages: flagged)
+                bannerInfo = "已将 \(count) 个网盘自动切换为本地代理 (native_proxy)，正在挂载…"
+            } catch {
+                bannerError = "自动切换 WebDAV 策略失败（仍将继续挂载）：\(error.localizedDescription)"
+            }
+        }
+        return true
+    }
+
+    public func mountSiteWithRclone(_ site: SiteProfile, remoteRootPath: String = "/", readOnly: Bool = false) async {
+        guard await confirmAndFixWebDAVPolicyIfNeeded(site: site, remoteRootPath: remoteRootPath) else {
+            return
+        }
+        let creds = try? credentialStore.load(for: site.id)
+        let cacheBase = container.rootURL.appendingPathComponent("Cache", isDirectory: true)
+        do {
+            let mounted = try await rcloneMountManager.mount(
+                site: site,
+                password: creds?.password ?? "",
+                remoteRootPath: remoteRootPath,
+                preset: settings.rcloneMountPreset,
+                engine: settings.rcloneMacEngine,
+                readOnly: readOnly,
+                cacheBaseDir: cacheBase,
+                logsDir: container.logsDirectoryURL
+            )
+            activeRcloneMounts = await rcloneMountManager.activeMounts()
+            bannerInfo = "已通过 rclone 极速挂载「\(site.name)」至 \(mounted.mountPoint)（\(mounted.plan.summaryLine)）"
+            NSWorkspace.shared.open(URL(fileURLWithPath: mounted.mountPoint))
+        } catch {
+            bannerError = error.localizedDescription
+        }
+    }
+
+    public func unmountRcloneMount(_ mount: ActiveRcloneMacMount) async {
+        await rcloneMountManager.unmount(mountID: mount.id)
+        activeRcloneMounts = await rcloneMountManager.activeMounts()
+        bannerInfo = "已安全卸载 rclone 挂载卷：\(mount.siteName)"
+    }
+
+    public func unmountAllRcloneMounts() async {
+        await rcloneMountManager.unmountAll()
+        activeRcloneMounts = []
     }
 
     public func mountSiteInFinderWebDAV(_ site: SiteProfile) async {
@@ -1164,6 +1288,10 @@ public final class AppCoordinator {
 
     public func openPrimaryDriveInFinder() {
         refreshMountedWebDAVVolumes()
+        if let firstRclone = activeRcloneMounts.first {
+            NSWorkspace.shared.open(URL(fileURLWithPath: firstRclone.mountPoint))
+            return
+        }
         if let firstVol = mountedWebDAVVolumes.first {
             NSWorkspace.shared.open(URL(fileURLWithPath: firstVol.mountPoint))
             return

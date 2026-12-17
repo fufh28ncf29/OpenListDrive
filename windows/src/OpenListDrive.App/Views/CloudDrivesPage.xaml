@@ -10,7 +10,7 @@
                      IsClosable="False"
                      Severity="Informational"
                      Title="两种互补的 Windows 原生集成模式（自动互斥防冲突）"
-                     Message="1) 资源管理器云盘同步根目录（Cloud Files API）：支持在线占位符、按需下载、始终保留离线与释放空间；2) 独立虚拟磁盘盘符（O:/P:/Q:/R:/X:）：通过官方已签名 WinFsp 驱动实现高性能流式读取与视频拖动。系统会自动阻止同一目录被多套机制同时接管。" />
+                     Message="1) 资源管理器云盘同步根目录（Cloud Files API）：已升级单连接流 + 2 MB 双缓冲水合流水线，支持在线占位符与按需下载；2) 独立虚拟磁盘盘符（O:/P:/Q:/R:/X:）：集成自动调优 rclone VFS + 官方 WinFsp 驱动，支持多线程流式读取、预读缓存、视频极速拖动与后台异步写回。系统会自动阻止同一目录被多套机制同时接管。" />
 
             <!-- Section 1: Cloud Files API Sync Roots -->
             <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
@@ -65,8 +65,9 @@
                 <StackPanel Spacing="12">
                     <Grid>
                         <StackPanel>
-                            <TextBlock Text="独立虚拟磁盘盘符挂载 (WinFsp)" Style="{ThemeResource SubtitleTextBlockStyle}" />
-                            <TextBlock x:Name="WinFspStatusText" FontSize="12" Opacity="0.78" />
+                            <TextBlock Text="独立虚拟磁盘盘符挂载 (rclone 自动调优 + WinFsp)" Style="{ThemeResource SubtitleTextBlockStyle}" />
+                            <TextBlock x:Name="WinFspStatusText" FontSize="12" Opacity="0.78" TextWrapping="Wrap" />
+                            <TextBlock x:Name="RcloneLiveStatsText" FontSize="12" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" Visibility="Collapsed" />
                         </StackPanel>
                         <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" VerticalAlignment="Center">
                             <Button x:Name="InstallWinFspBtn" Content="一键安装官方 WinFsp (winget)" Click="InstallWinFsp_Click" />

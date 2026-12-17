@@ -22,6 +22,7 @@ public sealed partial class MainWindow : Window
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
         AppWindow.Resize(new Windows.Graphics.SizeInt32(1240, 780));
+        TryApplyWindowIcon();
 
         _coordinator.StateChanged += () => DispatcherQueue.TryEnqueue(RefreshChromeState);
         _coordinator.BannerNotification += (msg, isError) => DispatcherQueue.TryEnqueue(() =>
@@ -34,6 +35,17 @@ public sealed partial class MainWindow : Window
 
         NavView.SelectedItem = NavView.MenuItems[0];
         ContentFrame.Navigate(typeof(FileBrowserPage));
+    }
+
+    private void TryApplyWindowIcon()
+    {
+        try
+        {
+            var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "OpenListDrive.ico");
+            if (File.Exists(iconPath))
+                AppWindow.SetIcon(iconPath);
+        }
+        catch { }
     }
 
     public void NavigateToTag(string tag)

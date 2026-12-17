@@ -133,6 +133,7 @@ public struct StorageMountInfo: Codable, Hashable, Identifiable, Sendable {
     public let enableSign: Bool
     public let totalSpaceBytes: Int64?
     public let freeSpaceBytes: Int64?
+    public let webdavPolicy: String
 
     public init(
         id: Int,
@@ -146,7 +147,8 @@ public struct StorageMountInfo: Codable, Hashable, Identifiable, Sendable {
         webProxy: Bool = false,
         enableSign: Bool = false,
         totalSpaceBytes: Int64? = nil,
-        freeSpaceBytes: Int64? = nil
+        freeSpaceBytes: Int64? = nil,
+        webdavPolicy: String = ""
     ) {
         self.id = id
         self.mountPath = OpenListPath.normalize(mountPath)
@@ -160,6 +162,7 @@ public struct StorageMountInfo: Codable, Hashable, Identifiable, Sendable {
         self.enableSign = enableSign
         self.totalSpaceBytes = totalSpaceBytes
         self.freeSpaceBytes = freeSpaceBytes
+        self.webdavPolicy = webdavPolicy
     }
 
     public var isHealthy: Bool {
@@ -169,6 +172,19 @@ public struct StorageMountInfo: Codable, Hashable, Identifiable, Sendable {
     public var usedSpaceBytes: Int64? {
         guard let total = totalSpaceBytes, let free = freeSpaceBytes, total >= free else { return nil }
         return total - free
+    }
+
+    /// True when this enabled storage uses a header-locked CDN driver (Quark/UC/Baidu/115)
+    /// whose `webdav_policy` is not yet `native_proxy`.
+    public var requiresWebDAVNativeProxy: Bool {
+        guard !disabled else { return false }
+        let d = driver.lowercased()
+        let needsProxy = d == "quark"
+            || d == "quarkoruc"
+            || d == "uc"
+            || d.hasPrefix("baidunetdisk")
+            || d.hasPrefix("115")
+        return needsProxy && webdavPolicy.lowercased() != "native_proxy"
     }
 }
 

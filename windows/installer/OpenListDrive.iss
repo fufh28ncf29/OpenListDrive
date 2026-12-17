@@ -39,6 +39,7 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 LicenseFile=..\..\LICENSE
+SetupIconFile=..\src\OpenListDrive.App\Assets\OpenListDrive.ico
 UninstallDisplayIcon={app}\OpenListDrive.exe
 CloseApplications=yes
 RestartApplications=no

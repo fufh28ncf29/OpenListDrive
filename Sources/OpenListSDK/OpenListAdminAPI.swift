@@ -155,6 +155,18 @@ public extension OpenListClient {
         _ = try await rawAdminRequest(method: "POST", path: "/api/admin/\(route)/\(action)?id=\(id)", bodyData: empty)
     }
 
+    /// Updates a storage's `webdav_policy` (e.g. `native_proxy`) without losing any driver configuration fields.
+    func updateStorageWebDAVPolicy(id: Int, webdavPolicy: String, enableWebProxy: Bool? = nil) async throws {
+        let detail = try await fetchAdminStorageDetail(id: id)
+        var dict = detail.dictionary()
+        dict["webdav_policy"] = webdavPolicy
+        if let enableWebProxy {
+            dict["web_proxy"] = enableWebProxy
+        }
+        let body = try JSONSerialization.data(withJSONObject: dict)
+        try await saveAdminRecord(route: "storage", jsonData: body, isCreating: false)
+    }
+
     private func rawAdminRequest(method: String, path: String, bodyData: Data?) async throws -> Any {
         guard let url = URL(string: path, relativeTo: baseURL) else {
             throw OpenListError.invalidURL(baseURL.absoluteString + path)

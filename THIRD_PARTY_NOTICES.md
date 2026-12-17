@@ -33,6 +33,21 @@ This repository contains **zero third-party Swift package dependencies** and
 
 ---
 
+## 1b. rclone (Bundled Standalone Virtual-Disk Engine in Release Artifacts)
+
+- **Component**: rclone (`rclone/rclone`) v1.76.1 (`darwin/arm64`, `windows/amd64`, `windows/arm64`)
+- **License**: MIT License
+- **Official Repository & Homepage**: https://github.com/rclone/rclone · https://rclone.org/
+- **Official Release**: https://github.com/rclone/rclone/releases/tag/v1.76.1
+- **Verified Archive SHA-256 Digests**:
+  - `rclone-v1.76.1-osx-arm64.zip`: `f8a11796fca19cf93e8f2ea9975c63ce976b48975af3f3ccf734441479eac292`
+  - `rclone-v1.76.1-windows-amd64.zip`: `dd427474e0cdb8bf1461c742340c893f153ec7bede92e5c1c80659248ec1dfa8`
+  - `rclone-v1.76.1-windows-arm64.zip`: `66b5f01604aa913284689a6b0c1111523c4d8317d47650232cf995a9fe50f805`
+- **Integration Boundary**:
+  - The unmodified official `rclone` binary is downloaded and SHA-256 verified during release/CI packaging (`Contents/Resources/Binaries/rclone` on macOS, `rclone.exe` on Windows) and runs as an isolated child process communicating with OpenList over localhost WebDAV + localhost RC HTTP API.
+
+---
+
 ## 2. Windows Edition NuGet & Optional System Dependencies
 
 - **Microsoft.WindowsAppSDK** (WinUI 3) & **Microsoft.Windows.SDK.BuildTools**: MIT / Microsoft Windows App SDK License — https://github.com/microsoft/WindowsAppSDK

@@ -118,7 +118,12 @@ public sealed class AppCoordinator
         TransferEngine = new TransferEngine(Database, Container);
         CloudSyncRootManager = new CloudSyncRootManager();
         CloudFilesProvider = new CloudFilesProvider(Database, GetClient);
-        VirtualDriveManager = new VirtualDriveManager(Database, Container, GetClient, id => Sites.FirstOrDefault(s => s.Id == id));
+        VirtualDriveManager = new VirtualDriveManager(
+            Database,
+            Container,
+            GetClient,
+            id => Sites.FirstOrDefault(s => s.Id == id),
+            id => CredentialVault.Load(id)?.Password);
         ShareService = new ShareService(Database, GetClient);
         MediaStreamProxy = new LocalMediaStreamProxy();
         ShellIpcBridge = new ShellIpcBridge();
@@ -191,8 +196,7 @@ public sealed class AppCoordinator
             {
                 var dstParent = OpenListPath.Parent(task.DestinationPath);
                 _memDirCache.TryRemove($"{dstSiteId:D}::{dstParent}", out _);
-                foreach (var mount in VirtualDriveManager.ActiveMounts.Where(m => m.Config.SiteId == dstSiteId))
-                    mount.FileSystem.InvalidateRemoteParent(task.DestinationPath);
+                VirtualDriveManager.NotifyRemotePathChanged(dstSiteId, task.DestinationPath);
 
                 if (SelectedSiteId == dstSiteId && OpenListPath.Normalize(CurrentPath) == dstParent)
                     _ = LoadDirectoryAsync(CurrentPath, recordHistory: false, refresh: true);
@@ -202,8 +206,7 @@ public sealed class AppCoordinator
             {
                 var srcParent = OpenListPath.Parent(task.SourcePath);
                 _memDirCache.TryRemove($"{srcSiteId:D}::{srcParent}", out _);
-                foreach (var mount in VirtualDriveManager.ActiveMounts.Where(m => m.Config.SiteId == srcSiteId))
-                    mount.FileSystem.InvalidateRemoteParent(task.SourcePath);
+                VirtualDriveManager.NotifyRemotePathChanged(srcSiteId, task.SourcePath);
 
                 if (SelectedSiteId == srcSiteId && OpenListPath.Normalize(CurrentPath) == srcParent)
                     _ = LoadDirectoryAsync(CurrentPath, recordHistory: false, refresh: true);
@@ -897,6 +900,74 @@ public sealed class AppCoordinator
         PostInfo($"已注销云盘同步根目录「{config.DisplayName}」（本地已下载文件已保留）");
     }
 
+    /// <summary>
+    /// Checks whether the target OpenList site has enabled Quark/UC/Baidu/115 storages covered by
+    /// <paramref name="mountRemoteRoot"/> whose `webdav_policy` is not yet `native_proxy`.
+    /// </summary>
+    public async Task<List<StorageMountInfo>> GetStoragesRequiringWebDavProxyAsync(Guid siteId, string mountRemoteRoot, CancellationToken ct = default)
+    {
+        var site = Sites.FirstOrDefault(s => s.Id == siteId);
+        if (site is null || site.IsWebDav)
+            return [];
+
+        List<StorageMountInfo> storages;
+        if (_clients.TryGetValue(siteId, out var client))
+        {
+            try
+            {
+                storages = await client.ListStoragesAsync(ct);
+                StoragesBySite[siteId] = storages;
+            }
+            catch
+            {
+                storages = StoragesBySite.TryGetValue(siteId, out var cached) ? cached : [];
+            }
+        }
+        else
+        {
+            storages = StoragesBySite.TryGetValue(siteId, out var cached) ? cached : [];
+        }
+
+        var normRoot = OpenListPath.Normalize(mountRemoteRoot);
+        return storages
+            .Where(s => s.RequiresWebDavNativeProxy)
+            .Where(s =>
+            {
+                if (normRoot == "/") return true;
+                var mp = OpenListPath.Normalize(s.MountPath);
+                return mp.Equals(normRoot, StringComparison.OrdinalIgnoreCase)
+                    || mp.StartsWith(normRoot + "/", StringComparison.OrdinalIgnoreCase)
+                    || normRoot.StartsWith(mp + "/", StringComparison.OrdinalIgnoreCase);
+            })
+            .ToList();
+    }
+
+    /// <summary>
+    /// Switches the specified OpenList storages to `webdav_policy = native_proxy` (and enables `web_proxy`)
+    /// so rclone WebDAV requests succeed without CDN HTTP 412/403 header errors.
+    /// </summary>
+    public async Task<int> SwitchStoragesToWebDavNativeProxyAsync(Guid siteId, IReadOnlyList<StorageMountInfo> storages, CancellationToken ct = default)
+    {
+        if (!_clients.TryGetValue(siteId, out var client))
+            throw new InvalidOperationException("目标站点尚未连接");
+
+        var updated = 0;
+        foreach (var storage in storages)
+        {
+            await client.UpdateStorageWebDavPolicyAsync(storage.Id, "native_proxy", enableWebProxy: true, ct);
+            updated++;
+        }
+
+        try
+        {
+            StoragesBySite[siteId] = await client.ListStoragesAsync(ct);
+        }
+        catch { }
+
+        RaiseStateChanged();
+        return updated;
+    }
+
     public async Task MountVirtualDriveAsync(VirtualDriveMountConfig config)
     {
         try
@@ -1096,6 +1167,7 @@ public sealed class AppCoordinator
         sb.AppendLine($"AppVersion: {AppUpdateManager.CurrentVersion} | KernelVersion: {InstalledKernelVersion}");
         sb.AppendLine($"LocalServiceState: {LocalServiceState} | SyncStatus: {SyncStatus} | CurrentPath: {CurrentPath}");
         sb.AppendLine($"WinFspAvailable: {VirtualDriveManager.IsWinFspAvailable} ({VirtualDriveManager.WinFspVersion ?? "none"})");
+        sb.AppendLine($"RcloneAvailable: {VirtualDriveManager.IsRcloneAvailable} ({VirtualDriveManager.RcloneVersion ?? "none"})");
         sb.AppendLine($"LocalIndex: {LocalIndexDirectoryCount} dirs / {LocalIndexItemCount} items");
         sb.AppendLine($"Sites ({Sites.Count}):");
         foreach (var s in Sites)

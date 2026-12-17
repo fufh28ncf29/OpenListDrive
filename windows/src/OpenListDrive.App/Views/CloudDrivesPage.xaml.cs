@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using OpenListDrive.App.State;
@@ -13,16 +14,26 @@ public sealed record VirtualDriveRowVm(VirtualDriveMountConfig Config, string Ti
 public sealed partial class CloudDrivesPage : Page
 {
     private readonly AppCoordinator _coordinator = App.Coordinator;
+    private readonly DispatcherTimer _statsTimer;
 
     public CloudDrivesPage()
     {
         InitializeComponent();
+        _statsTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+        _statsTimer.Tick += async (_, _) => await RefreshRcloneLiveStatsAsync();
+
         Loaded += (_, _) =>
         {
             _coordinator.StateChanged += OnStateChanged;
             RefreshUi();
+            _statsTimer.Start();
+            _ = RefreshRcloneLiveStatsAsync();
         };
-        Unloaded += (_, _) => _coordinator.StateChanged -= OnStateChanged;
+        Unloaded += (_, _) =>
+        {
+            _statsTimer.Stop();
+            _coordinator.StateChanged -= OnStateChanged;
+        };
     }
 
     private void OnStateChanged() => DispatcherQueue.TryEnqueue(RefreshUi);
@@ -30,10 +41,18 @@ public sealed partial class CloudDrivesPage : Page
     private void RefreshUi()
     {
         _coordinator.VirtualDriveManager.RefreshWinFspDetection();
-        WinFspStatusText.Text = _coordinator.VirtualDriveManager.IsWinFspAvailable
-            ? $"已检测到官方已签名 WinFsp 驱动 ({_coordinator.VirtualDriveManager.WinFspVersion ?? "已安装"}) — 支持在「此电脑」挂载真实独立盘符、随机读取与视频拖动"
-            : "尚未检测到官方已签名 WinFsp 驱动 — 请先点击右侧「一键安装官方 WinFsp (winget)」安装后即可挂载独立虚拟盘符";
-        InstallWinFspBtn.Visibility = _coordinator.VirtualDriveManager.IsWinFspAvailable ? Visibility.Collapsed : Visibility.Visible;
+        _coordinator.VirtualDriveManager.RefreshRcloneDetection();
+
+        var winFspOk = _coordinator.VirtualDriveManager.IsWinFspAvailable;
+        var rcloneOk = _coordinator.VirtualDriveManager.IsRcloneAvailable;
+        var rcloneDesc = rcloneOk
+            ? $"内置 {_coordinator.VirtualDriveManager.RcloneVersion ?? "rclone"} 极速引擎已就绪（按内存与磁盘空间自动调优）"
+            : "未检测到 rclone.exe（将自动回退至内置 WinFsp 原生引擎）";
+
+        WinFspStatusText.Text = winFspOk
+            ? $"WinFsp 驱动 ({_coordinator.VirtualDriveManager.WinFspVersion ?? "已安装"}) · {rcloneDesc}"
+            : $"尚未检测到官方已签名 WinFsp 驱动 — 请先点击右侧「一键安装官方 WinFsp (winget)」安装后即可挂载独立虚拟盘符 · {rcloneDesc}";
+        InstallWinFspBtn.Visibility = winFspOk ? Visibility.Collapsed : Visibility.Visible;
 
         var prevCloudId = (CloudRootsList.SelectedItem as CloudRootRowVm)?.Config.Id;
         var cloudRows = _coordinator.CloudSyncRoots.Select(r =>
@@ -43,7 +62,7 @@ public sealed partial class CloudDrivesPage : Page
                 r,
                 r.DisplayName,
                 $"本地：{r.LocalRootPath}  ⇄  云端：{r.RemoteRootPath}",
-                connected ? "已连接（CFAPI 运行中）" : "未连接");
+                connected ? "已连接（CFAPI 2 MB 流水线运行中）" : "未连接");
         }).ToList();
         CloudRootsList.ItemsSource = cloudRows;
         if (cloudRows.Count > 0)
@@ -55,10 +74,14 @@ public sealed partial class CloudDrivesPage : Page
             var mounted = _coordinator.VirtualDriveManager.IsMounted(m.Id);
             var active = _coordinator.VirtualDriveManager.ActiveMounts.FirstOrDefault(a => a.Config.Id == m.Id);
             var mode = m.ReadOnly ? "只读" : "读写缓存";
+            var presetLabel = FormatPresetLabel(m.RclonePreset);
+            var detail = active?.RclonePlan is { } plan
+                ? $"云端：{m.RemoteRootPath}  •  模式：{mode}  •  {plan.SummaryLine}"
+                : $"云端：{m.RemoteRootPath}  •  模式：{mode}  •  预设：{presetLabel}";
             return new VirtualDriveRowVm(
                 m,
                 $"{m.DriveLetter}:\\  ({m.VolumeLabel})",
-                $"云端目录：{m.RemoteRootPath}  •  模式：{mode}  •  缓存上限：{m.MaxCacheMegabytes} MB",
+                detail,
                 mounted ? (active?.StatusMessage ?? "已挂载") : "未挂载");
         }).ToList();
         VirtualDrivesList.ItemsSource = mountRows;
@@ -68,7 +91,101 @@ public sealed partial class CloudDrivesPage : Page
         WarmIndexBtn.Content = _coordinator.IsBuildingLocalIndex ? "停止本地索引" : "建立本地完整索引（极速提速虚拟盘）";
         IndexWarmStatusText.Text = _coordinator.IsBuildingLocalIndex
             ? _coordinator.LocalIndexProgressText
-            : $"当前本地 SQLite 完整索引：{_coordinator.LocalIndexDirectoryCount} 个目录 / {_coordinator.LocalIndexItemCount} 个文件（WinFsp 虚拟磁盘优先直接读取内存+本地索引，零网络迟滞）";
+            : $"当前本地 SQLite 完整索引：{_coordinator.LocalIndexDirectoryCount} 个目录 / {_coordinator.LocalIndexItemCount} 个文件";
+    }
+
+    private async Task RefreshRcloneLiveStatsAsync()
+    {
+        try
+        {
+            var rcloneMounts = _coordinator.VirtualDriveManager.ActiveMounts
+                .Where(m => m.Backend == VirtualMountBackend.RcloneWinFsp)
+                .ToList();
+            if (rcloneMounts.Count == 0)
+            {
+                RcloneLiveStatsText.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            var parts = new List<string>();
+            foreach (var m in rcloneMounts)
+            {
+                var stats = await _coordinator.VirtualDriveManager.GetLiveStatsAsync(m.Config.Id);
+                if (stats is null) continue;
+                var speed = UiHelpers.FormatSpeed(stats.SpeedBytesPerSec);
+                var queueText = stats.VfsPendingUploads > 0 ? $" · 待写回 {stats.VfsPendingUploads} 项" : "";
+                parts.Add($"{m.Config.DriveLetter}: 实时 {speed} · 活动流 {stats.ActiveTransfers}{queueText}");
+            }
+
+            if (parts.Count > 0)
+            {
+                RcloneLiveStatsText.Text = "rclone 实时状态：" + string.Join("   |   ", parts);
+                RcloneLiveStatsText.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                RcloneLiveStatsText.Visibility = Visibility.Collapsed;
+            }
+        }
+        catch { }
+    }
+
+    private static string FormatPresetLabel(RcloneMountPreset preset) => preset switch
+    {
+        RcloneMountPreset.LightCache => "轻量省空间",
+        RcloneMountPreset.HighThroughput => "高速大文件",
+        _ => "影音流畅（默认）"
+    };
+
+    private async Task<bool> ConfirmAndFixWebDavPolicyIfNeededAsync(VirtualDriveMountConfig config)
+    {
+        if (!_coordinator.VirtualDriveManager.IsRcloneAvailable || !config.PreferRclone)
+            return true;
+
+        var flagged = await _coordinator.GetStoragesRequiringWebDavProxyAsync(config.SiteId, config.RemoteRootPath);
+        if (flagged.Count == 0)
+            return true;
+
+        var sb = new StringBuilder();
+        sb.AppendLine("检测到以下已启用网盘的 OpenList WebDAV 策略仍为直链重定向（302_redirect）：");
+        sb.AppendLine();
+        foreach (var s in flagged)
+        {
+            var cur = string.IsNullOrWhiteSpace(s.WebDavPolicy) ? "302_redirect" : s.WebDavPolicy;
+            sb.AppendLine($"• {s.MountPath}（{s.Driver}，当前：{cur}）");
+        }
+        sb.AppendLine();
+        sb.Append("夸克 / UC / 百度 / 115 网盘直链要求附带 Cookie / Referer 请求头，rclone 通过 WebDAV 跟随 302 跳转会触发 HTTP 412 / 403 报错。建议一键将其切换为「本地代理（native_proxy）」，确保虚拟磁盘读写与视频播放稳定满速。");
+
+        var dlg = new ContentDialog
+        {
+            Title = "建议优化网盘 WebDAV 代理策略",
+            Content = new TextBlock { Text = sb.ToString(), TextWrapping = TextWrapping.Wrap, MaxWidth = 440 },
+            PrimaryButtonText = "一键切换为本地代理并挂载",
+            SecondaryButtonText = "保持原配置继续挂载",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = XamlRoot
+        };
+
+        var result = await dlg.ShowAsync();
+        if (result == ContentDialogResult.None)
+            return false;
+
+        if (result == ContentDialogResult.Primary)
+        {
+            try
+            {
+                var updated = await _coordinator.SwitchStoragesToWebDavNativeProxyAsync(config.SiteId, flagged);
+                _coordinator.PostInfo($"已将 {updated} 个网盘的 WebDAV 策略自动切换为本地代理 (native_proxy)，正在挂载虚拟磁盘…");
+            }
+            catch (Exception ex)
+            {
+                _coordinator.PostError($"自动切换 WebDAV 策略失败（仍可继续尝试挂载）：{ex.Message}");
+            }
+        }
+
+        return true;
     }
 
     private async void AddCloudSyncRoot_Click(object sender, RoutedEventArgs e)
@@ -175,19 +292,34 @@ public sealed partial class CloudDrivesPage : Page
             SelectedIndex = drives.Count > 1 ? 1 : 0,
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
+        var presetCombo = new ComboBox
+        {
+            Header = "rclone 自动调优预设（按本机内存与磁盘剩余空间自适应）",
+            ItemsSource = new[]
+            {
+                "影音流畅（默认 · Full VFS 缓存 + 多线程预读）",
+                "轻量省空间（Writes 缓存 · 极低本地磁盘占用）",
+                "高速大文件（激进预读 + 更大分片 · 适合 4K 原盘）"
+            },
+            SelectedIndex = 0,
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        var networkModeCheck = new CheckBox { Content = "启用网络驱动器模式 (--network-mode，兼容性更佳)", IsChecked = true };
         var readOnlyCheck = new CheckBox { Content = "只读挂载（保护云端重要资料）" };
         var autoMountCheck = new CheckBox { Content = "登录后自动挂载", IsChecked = true };
 
-        var panel = new StackPanel { Spacing = 10, Width = 440 };
+        var panel = new StackPanel { Spacing = 10, Width = 460 };
         panel.Children.Add(letterCombo);
         panel.Children.Add(labelBox);
         panel.Children.Add(driveCombo);
+        panel.Children.Add(presetCombo);
+        panel.Children.Add(networkModeCheck);
         panel.Children.Add(readOnlyCheck);
         panel.Children.Add(autoMountCheck);
 
         var dlg = new ContentDialog
         {
-            Title = "挂载独立虚拟磁盘 (WinFsp)",
+            Title = "挂载独立虚拟磁盘 (rclone + WinFsp)",
             Content = panel,
             PrimaryButtonText = "立即挂载",
             CloseButtonText = "取消",
@@ -199,6 +331,13 @@ public sealed partial class CloudDrivesPage : Page
         var chosenLetter = (letterCombo.SelectedItem as string)?[0] ?? 'O';
         var chosenRemote = (driveCombo.SelectedIndex >= 0 && driveCombo.SelectedIndex < drives.Count)
             ? drives[driveCombo.SelectedIndex].MountPath : "/";
+        var chosenPreset = presetCombo.SelectedIndex switch
+        {
+            1 => RcloneMountPreset.LightCache,
+            2 => RcloneMountPreset.HighThroughput,
+            _ => RcloneMountPreset.Streaming
+        };
+
         var cfg = new VirtualDriveMountConfig
         {
             SiteId = site.Id,
@@ -206,9 +345,17 @@ public sealed partial class CloudDrivesPage : Page
             VolumeLabel = string.IsNullOrWhiteSpace(labelBox.Text) ? "OpenList Drive" : labelBox.Text.Trim(),
             RemoteRootPath = chosenRemote,
             ReadOnly = readOnlyCheck.IsChecked == true,
-            AutoMountOnLaunch = autoMountCheck.IsChecked == true
+            AutoMountOnLaunch = autoMountCheck.IsChecked == true,
+            RclonePreset = chosenPreset,
+            UseNetworkMode = networkModeCheck.IsChecked == true,
+            PreferRclone = true
         };
+
+        if (!await ConfirmAndFixWebDavPolicyIfNeededAsync(cfg))
+            return;
+
         await _coordinator.MountVirtualDriveAsync(cfg);
+        _ = RefreshRcloneLiveStatsAsync();
     }
 
     private void OpenSelectedVirtualDrive_Click(object sender, RoutedEventArgs e)
@@ -233,8 +380,11 @@ public sealed partial class CloudDrivesPage : Page
     {
         var row = VirtualDrivesList.SelectedItem as VirtualDriveRowVm
             ?? (VirtualDrivesList.ItemsSource as IEnumerable<VirtualDriveRowVm>)?.FirstOrDefault();
-        if (row is not null)
-            await _coordinator.MountVirtualDriveAsync(row.Config);
+        if (row is null) return;
+        if (!await ConfirmAndFixWebDavPolicyIfNeededAsync(row.Config))
+            return;
+        await _coordinator.MountVirtualDriveAsync(row.Config);
+        _ = RefreshRcloneLiveStatsAsync();
     }
 
     private async void UnmountSelectedVirtualDrive_Click(object sender, RoutedEventArgs e)
@@ -242,7 +392,10 @@ public sealed partial class CloudDrivesPage : Page
         var row = VirtualDrivesList.SelectedItem as VirtualDriveRowVm
             ?? (VirtualDrivesList.ItemsSource as IEnumerable<VirtualDriveRowVm>)?.FirstOrDefault();
         if (row is not null)
+        {
             await _coordinator.UnmountVirtualDriveAsync(row.Config.Id);
+            _ = RefreshRcloneLiveStatsAsync();
+        }
     }
 
     private void BuildFullIndexForVirtualDrive_Click(object sender, RoutedEventArgs e)
@@ -260,9 +413,10 @@ public sealed partial class CloudDrivesPage : Page
     private void RefreshWinFsp_Click(object sender, RoutedEventArgs e)
     {
         _coordinator.VirtualDriveManager.RefreshWinFspDetection();
+        _coordinator.VirtualDriveManager.RefreshRcloneDetection();
         RefreshUi();
         _coordinator.PostInfo(_coordinator.VirtualDriveManager.IsWinFspAvailable
-            ? $"已检测到 WinFsp 驱动 ({_coordinator.VirtualDriveManager.WinFspVersion ?? "可用"})"
+            ? $"已检测到 WinFsp ({_coordinator.VirtualDriveManager.WinFspVersion ?? "可用"}) · {(_coordinator.VirtualDriveManager.IsRcloneAvailable ? _coordinator.VirtualDriveManager.RcloneVersion ?? "rclone 就绪" : "内置引擎")}"
             : "尚未检测到 WinFsp 驱动，安装完成后请再次点击刷新");
     }
 

@@ -1,6 +1,8 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Channels;
 using Microsoft.Win32.SafeHandles;
 using OpenListDrive.Core.Logging;
 using OpenListDrive.Core.Models;
@@ -485,60 +487,125 @@ public sealed class CloudFilesProvider : IDisposable
                         reqLength);
                 }
 
-                const int chunkSize = 256 * 1024; // 4096-byte aligned!
-                var buffer = new byte[chunkSize];
-                long transferred = 0;
-                var startAt = DateTimeOffset.UtcNow;
-
-                while (transferred < reqLength)
-                {
-                    var toRead = (int)Math.Min(chunkSize, reqLength - transferred);
-                    // Fill full 4096-byte-aligned chunk (or exact EOF) so Windows CFAPI never rejects partial HTTP reads with 0x8007018E!
-                    var filled = 0;
-                    while (filled < toRead)
+                // High-throughput single persistent HTTP Range stream + 2 MB (4096-byte aligned)
+                // double-buffered Producer-Consumer pipeline so CFAPI hydration saturates network bandwidth
+                // without serial 256 KB round-trip stalls or per-chunk native allocations.
+                const int chunkSize = 2 * 1024 * 1024; // 2 MB, exact multiple of 4096 bytes
+                var channel = Channel.CreateBounded<(byte[] Buffer, int Length, long Offset)>(
+                    new BoundedChannelOptions(4)
                     {
-                        var got = await client.ReadRangeAsync(item, reqOffset + transferred + filled, buffer.AsMemory(filled, toRead - filled));
-                        if (got <= 0) break;
-                        filled += got;
-                    }
-                    if (filled <= 0) break;
+                        SingleWriter = true,
+                        SingleReader = true,
+                        FullMode = BoundedChannelFullMode.Wait
+                    });
 
-                    var nativeBuf = Marshal.AllocHGlobal(filled);
+                using var pipelineCts = new CancellationTokenSource();
+                var ct = pipelineCts.Token;
+                var producerTask = Task.Run(async () =>
+                {
                     try
                     {
-                        Marshal.Copy(buffer, 0, nativeBuf, filled);
-                        var opInfo = new CfApiNative.CF_OPERATION_INFO
+                        await using var rangeStream = await client.OpenRangeStreamAsync(item, reqOffset, reqLength, ct);
+                        long produced = 0;
+                        while (produced < reqLength && !ct.IsCancellationRequested)
                         {
-                            StructSize = (uint)Marshal.SizeOf<CfApiNative.CF_OPERATION_INFO>(),
-                            Type = CfApiNative.CF_OPERATION_TYPE.TRANSFER_DATA,
-                            ConnectionKey = connKey,
-                            TransferKey = txKey,
-                            RequestKey = reqKey
-                        };
-                        var opParams = new CfApiNative.CF_OPERATION_PARAMETERS
+                            var target = (int)Math.Min(chunkSize, reqLength - produced);
+                            var rented = ArrayPool<byte>.Shared.Rent(target);
+                            var filled = 0;
+                            try
+                            {
+                                while (filled < target)
+                                {
+                                    var n = await rangeStream.Stream.ReadAsync(rented.AsMemory(filled, target - filled), ct);
+                                    if (n <= 0) break;
+                                    filled += n;
+                                }
+                                if (filled <= 0)
+                                {
+                                    ArrayPool<byte>.Shared.Return(rented);
+                                    break;
+                                }
+                                await channel.Writer.WriteAsync((rented, filled, reqOffset + produced), ct);
+                                produced += filled;
+                            }
+                            catch
+                            {
+                                ArrayPool<byte>.Shared.Return(rented);
+                                throw;
+                            }
+                        }
+                        channel.Writer.TryComplete();
+                    }
+                    catch (Exception ex)
+                    {
+                        channel.Writer.TryComplete(ex);
+                    }
+                }, ct);
+
+                long transferred = 0;
+                var startAt = DateTimeOffset.UtcNow;
+                var lastProgressReportAt = DateTimeOffset.MinValue;
+                var nativeBuf = Marshal.AllocHGlobal(chunkSize);
+                try
+                {
+                    await foreach (var (chunkBuf, filled, chunkOffset) in channel.Reader.ReadAllAsync(ct))
+                    {
+                        try
                         {
-                            ParamSize = CfApiNative.TransferDataParamSize,
-                            CompletionStatus = CfApiNative.S_OK,
-                            Buffer = nativeBuf,
-                            Offset = reqOffset + transferred,
-                            Length = filled
-                        };
-                        var hr = CfApiNative.CfExecute(in opInfo, ref opParams);
-                        if (hr != CfApiNative.S_OK)
+                            Marshal.Copy(chunkBuf, 0, nativeBuf, filled);
+                            var opInfo = new CfApiNative.CF_OPERATION_INFO
+                            {
+                                StructSize = (uint)Marshal.SizeOf<CfApiNative.CF_OPERATION_INFO>(),
+                                Type = CfApiNative.CF_OPERATION_TYPE.TRANSFER_DATA,
+                                ConnectionKey = connKey,
+                                TransferKey = txKey,
+                                RequestKey = reqKey
+                            };
+                            var opParams = new CfApiNative.CF_OPERATION_PARAMETERS
+                            {
+                                ParamSize = CfApiNative.TransferDataParamSize,
+                                CompletionStatus = CfApiNative.S_OK,
+                                Buffer = nativeBuf,
+                                Offset = chunkOffset,
+                                Length = filled
+                            };
+                            var hr = CfApiNative.CfExecute(in opInfo, ref opParams);
+                            if (hr != CfApiNative.S_OK)
+                            {
+                                pipelineCts.Cancel();
+                                DiagnosticLogger.Shared.Error("CloudFiles", $"CfExecute(TRANSFER_DATA) HR=0x{hr:X8} for '{remotePath}' (offset={chunkOffset}, len={filled})");
+                                if (trackedTaskId != Guid.Empty && CompleteTrackedTransferAsync is not null)
+                                    await CompleteTrackedTransferAsync(trackedTaskId, false, $"下载中断 (0x{hr:X8})");
+                                return;
+                            }
+                        }
+                        finally
                         {
-                            DiagnosticLogger.Shared.Error("CloudFiles", $"CfExecute(TRANSFER_DATA) HR=0x{hr:X8} for '{remotePath}' (offset={reqOffset + transferred}, len={filled})");
-                            if (trackedTaskId != Guid.Empty && CompleteTrackedTransferAsync is not null)
-                                await CompleteTrackedTransferAsync(trackedTaskId, false, $"下载中断 (0x{hr:X8})");
-                            return;
+                            ArrayPool<byte>.Shared.Return(chunkBuf);
+                        }
+
+                        transferred += filled;
+                        var now = DateTimeOffset.UtcNow;
+                        if (transferred >= reqLength || (now - lastProgressReportAt).TotalMilliseconds >= 180)
+                        {
+                            lastProgressReportAt = now;
+                            var elapsed = Math.Max(0.05, (now - startAt).TotalSeconds);
+                            if (trackedTaskId != Guid.Empty)
+                                UpdateTrackedTransfer?.Invoke(trackedTaskId, transferred, reqLength, transferred / elapsed);
+                            _ = CfApiNative.CfReportProviderProgress(connKey, txKey, reqLength, transferred);
                         }
                     }
-                    finally { Marshal.FreeHGlobal(nativeBuf); }
 
-                    transferred += filled;
-                    var elapsed = Math.Max(0.05, (DateTimeOffset.UtcNow - startAt).TotalSeconds);
-                    if (trackedTaskId != Guid.Empty)
-                        UpdateTrackedTransfer?.Invoke(trackedTaskId, transferred, reqLength, transferred / elapsed);
-                    _ = CfApiNative.CfReportProviderProgress(connKey, txKey, reqLength, transferred);
+                    await producerTask;
+                }
+                finally
+                {
+                    pipelineCts.Cancel();
+                    // Drain any buffered chunks still sitting in the channel so ArrayPool buffers never leak
+                    while (channel.Reader.TryRead(out var leftover))
+                        ArrayPool<byte>.Shared.Return(leftover.Buffer);
+                    Marshal.FreeHGlobal(nativeBuf);
+                    try { await producerTask; } catch { }
                 }
 
                 if (trackedTaskId != Guid.Empty && CompleteTrackedTransferAsync is not null)

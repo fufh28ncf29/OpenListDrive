@@ -48,7 +48,7 @@ cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.ic
 [[ -f "$ROOT_DIR/THIRD_PARTY_NOTICES.md" ]] && cp "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$APP_BUNDLE/Contents/Resources/THIRD_PARTY_NOTICES.md"
 printf "APPL????" > "$APP_BUNDLE/Contents/PkgInfo"
 
-echo "==> [4/6] Embedding official OpenList Go Core binary..."
+echo "==> [4/6] Embedding official OpenList Go Core & rclone binaries..."
 OPENLIST_SRC="$ROOT_DIR/Vendor/openlist/openlist"
 if [[ -x "$OPENLIST_SRC" ]]; then
   cp "$OPENLIST_SRC" "$APP_BUNDLE/Contents/Resources/Binaries/openlist"
@@ -56,6 +56,15 @@ if [[ -x "$OPENLIST_SRC" ]]; then
   echo "    Embedded: $("$OPENLIST_SRC" version | grep '^Version:' || true)"
 else
   echo "WARNING: Vendor/openlist/openlist not found; building without bundled OpenList core." >&2
+fi
+
+RCLONE_SRC="$ROOT_DIR/Vendor/rclone/rclone"
+if [[ -x "$RCLONE_SRC" ]]; then
+  cp "$RCLONE_SRC" "$APP_BUNDLE/Contents/Resources/Binaries/rclone"
+  chmod +x "$APP_BUNDLE/Contents/Resources/Binaries/rclone"
+  echo "    Embedded: $("$RCLONE_SRC" version | head -n 1 || true)"
+else
+  echo "WARNING: Vendor/rclone/rclone not found; building without bundled rclone." >&2
 fi
 
 python3 "$ROOT_DIR/scripts/package-cinema.py" "$APP_BUNDLE/Contents/Resources" "$ARCH"
@@ -68,6 +77,9 @@ fi
 
 if [[ -x "$APP_BUNDLE/Contents/Resources/Binaries/openlist" ]]; then
   codesign "${SIGN_OPTS[@]}" "$APP_BUNDLE/Contents/Resources/Binaries/openlist"
+fi
+if [[ -x "$APP_BUNDLE/Contents/Resources/Binaries/rclone" ]]; then
+  codesign "${SIGN_OPTS[@]}" "$APP_BUNDLE/Contents/Resources/Binaries/rclone"
 fi
 
 codesign "${SIGN_OPTS[@]}" --entitlements "$APP_ENTITLEMENTS" "$APP_BUNDLE"

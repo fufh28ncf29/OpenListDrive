@@ -37,6 +37,17 @@ jobs:
           chmod +x Vendor/openlist/openlist
           ./Vendor/openlist/openlist version
 
+      - name: Download & Verify Official rclone v1.76.1 (osx-arm64)
+        run: |
+          mkdir -p Vendor/rclone
+          curl -fsSL --retry 3 "https://github.com/rclone/rclone/releases/download/v1.76.1/rclone-v1.76.1-osx-arm64.zip" -o Vendor/rclone/rclone-v1.76.1-osx-arm64.zip
+          echo "f8a11796fca19cf93e8f2ea9975c63ce976b48975af3f3ccf734441479eac292  Vendor/rclone/rclone-v1.76.1-osx-arm64.zip" | shasum -a 256 -c -
+          unzip -q -o Vendor/rclone/rclone-v1.76.1-osx-arm64.zip -d Vendor/rclone
+          cp Vendor/rclone/rclone-v1.76.1-osx-arm64/rclone Vendor/rclone/rclone
+          chmod +x Vendor/rclone/rclone
+          rm -rf Vendor/rclone/rclone-v1.76.1-osx-arm64 Vendor/rclone/rclone-v1.76.1-osx-arm64.zip
+          ./Vendor/rclone/rclone version | head -n 2
+
       - name: Run Live Integration & Unit Test Suites
         run: |
           OPENLIST_REQUIRE_LIVE=1 swift test --enable-swift-testing --disable-xctest

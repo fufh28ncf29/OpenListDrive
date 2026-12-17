@@ -45,6 +45,8 @@ public sealed class SystemTrayController : IDisposable
     private readonly Action? _onOpenTaskCenter;
 
     private IntPtr _hwnd;
+    private IntPtr _trayIcon;
+    private bool _ownsTrayIcon;
     private WndProcDelegate? _wndProc;
     private bool _iconAdded;
 
@@ -95,9 +97,46 @@ public sealed class SystemTrayController : IDisposable
         Shell_NotifyIconW(NIM_MODIFY, ref nid);
     }
 
+    private IntPtr ResolveTrayIcon()
+    {
+        if (_trayIcon != IntPtr.Zero)
+            return _trayIcon;
+
+        var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "OpenListDrive.ico");
+        if (File.Exists(iconPath))
+        {
+            const uint IMAGE_ICON = 1;
+            const uint LR_LOADFROMFILE = 0x0010;
+            const uint LR_DEFAULTSIZE = 0x0040;
+            var loaded = LoadImageW(IntPtr.Zero, iconPath, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE);
+            if (loaded != IntPtr.Zero)
+            {
+                _trayIcon = loaded;
+                _ownsTrayIcon = true;
+                return _trayIcon;
+            }
+        }
+
+        var exePath = Environment.ProcessPath;
+        if (!string.IsNullOrEmpty(exePath))
+        {
+            var smallIcons = new IntPtr[1];
+            if (ExtractIconExW(exePath, 0, null, smallIcons, 1) > 0 && smallIcons[0] != IntPtr.Zero)
+            {
+                _trayIcon = smallIcons[0];
+                _ownsTrayIcon = true;
+                return _trayIcon;
+            }
+        }
+
+        _trayIcon = LoadIconW(IntPtr.Zero, new IntPtr(32512)); // IDI_APPLICATION fallback
+        _ownsTrayIcon = false;
+        return _trayIcon;
+    }
+
     private NOTIFYICONDATAW BuildNotifyIconData(string tip)
     {
-        var icon = LoadIconW(IntPtr.Zero, new IntPtr(32512)); // IDI_APPLICATION fallback
+        var icon = ResolveTrayIcon();
         return new NOTIFYICONDATAW
         {
             cbSize = (uint)Marshal.SizeOf<NOTIFYICONDATAW>(),
@@ -213,6 +252,12 @@ public sealed class SystemTrayController : IDisposable
             DestroyWindow(_hwnd);
             _hwnd = IntPtr.Zero;
         }
+        if (_ownsTrayIcon && _trayIcon != IntPtr.Zero)
+        {
+            DestroyIcon(_trayIcon);
+            _trayIcon = IntPtr.Zero;
+            _ownsTrayIcon = false;
+        }
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -252,6 +297,9 @@ public sealed class SystemTrayController : IDisposable
     [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr hwnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr DefWindowProcW(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr LoadIconW(IntPtr hInstance, IntPtr lpIconName);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr LoadImageW(IntPtr hInst, string name, uint type, int cx, int cy, uint fuLoad);
+    [DllImport("user32.dll")] private static extern bool DestroyIcon(IntPtr hIcon);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] private static extern uint ExtractIconExW(string lpszFile, int nIconIndex, IntPtr[]? phiconLarge, IntPtr[]? phiconSmall, uint nIcons);
     [DllImport("user32.dll")] private static extern IntPtr CreatePopupMenu();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool AppendMenuW(IntPtr hMenu, uint uFlags, uint uIDNewItem, string lpNewItem);
     [DllImport("user32.dll")] private static extern bool DestroyMenu(IntPtr hMenu);

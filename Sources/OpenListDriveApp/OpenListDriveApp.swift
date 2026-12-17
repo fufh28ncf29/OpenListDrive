@@ -38,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let engine = coordinator.syncEngine {
             Task { await engine.stopAllWatchers() }
         }
+        Task { await coordinator.unmountAllRcloneMounts() }
     }
 
     func showMainWindow() {
@@ -70,6 +71,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func quitCompletely() {
         Task {
             await coordinator.syncEngine?.stopAllWatchers()
+            await coordinator.unmountAllRcloneMounts()
             await coordinator.stopLocalOpenList()
             NSApp.terminate(nil)
         }
@@ -102,12 +104,18 @@ struct OpenListDriveApp: App {
                 }
                 .keyboardShortcut("f", modifiers: [.command, .shift])
 
-                Button("通过 WebDAV 挂载当前站点到访达") {
+                Button("使用 rclone 极速挂载当前站点到访达") {
+                    if let site = appDelegate.coordinator.selectedSite {
+                        Task { await appDelegate.coordinator.mountSiteWithRclone(site) }
+                    }
+                }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+
+                Button("通过原生 WebDAV 挂载当前站点到访达") {
                     if let site = appDelegate.coordinator.selectedSite {
                         Task { await appDelegate.coordinator.mountSiteInFinderWebDAV(site) }
                     }
                 }
-                .keyboardShortcut("m", modifiers: [.command, .shift])
 
                 Button("立即同步全部任务") {
                     Task { await appDelegate.coordinator.triggerManualSyncAll() }

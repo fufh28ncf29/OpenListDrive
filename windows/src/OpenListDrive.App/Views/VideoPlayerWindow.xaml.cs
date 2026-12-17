@@ -59,6 +59,7 @@ public sealed partial class VideoPlayerWindow : Window
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(PlayerTitleBar);
         AppWindow.Resize(new Windows.Graphics.SizeInt32(1180, 720));
+        TryApplyWindowIcon();
         StyleTitleBarButtons();
 
         SeekSlider.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => _isDraggingSeek = true), true);
@@ -86,6 +87,17 @@ public sealed partial class VideoPlayerWindow : Window
         Closed += VideoPlayerWindow_Closed;
         RootGrid.Loaded += (_, _) => PlayPauseBtn.Focus(FocusState.Programmatic);
         _ = StartStreamingAsync();
+    }
+
+    private void TryApplyWindowIcon()
+    {
+        try
+        {
+            var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "OpenListDrive.ico");
+            if (File.Exists(iconPath))
+                AppWindow.SetIcon(iconPath);
+        }
+        catch { }
     }
 
     private void StyleTitleBarButtons()

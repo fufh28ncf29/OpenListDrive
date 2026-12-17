@@ -192,6 +192,7 @@ public struct StorageDTO: Decodable {
     public let cache_expiration: Int?
     public let web_proxy: Bool?
     public let enable_sign: Bool?
+    public let webdav_policy: String?
     public let mount_details: StorageMountDetailsDTO?
 
     public func toDomain() -> StorageMountInfo {
@@ -207,7 +208,8 @@ public struct StorageDTO: Decodable {
             webProxy: web_proxy ?? false,
             enableSign: enable_sign ?? false,
             totalSpaceBytes: mount_details?.total_space,
-            freeSpaceBytes: mount_details?.free_space
+            freeSpaceBytes: mount_details?.free_space,
+            webdavPolicy: webdav_policy ?? ""
         )
     }
 }

@@ -149,7 +149,10 @@ struct SettingsView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("挂载到访达") { Task { await coordinator.mountSiteInFinderWebDAV(site) } }
+                        Button("rclone 极速挂载") { Task { await coordinator.mountSiteWithRclone(site) } }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        Button("WebDAV") { Task { await coordinator.mountSiteInFinderWebDAV(site) } }
                             .controlSize(.small)
                         Button("重连") { Task { await coordinator.connectSite(site) } }
                             .controlSize(.small)
@@ -309,21 +312,45 @@ struct SettingsView: View {
 
         case .finder:
             VStack(alignment: .leading, spacing: 14) {
-                Text("零开发者签名方案：通过 macOS 原生 WebDAV 挂载（OpenList 内置 `/dav` 服务）将全部网盘挂载到访达 `/Volumes`，并可配合「本地目录同步 (FSEvents)」实现任意文件夹双向离线同步，无需苹果开发者账号或 macFUSE。")
+                Text("零内核扩展方案：内置自动调优 rclone 极速挂载引擎（默认采用 `rclone nfsmount`，无需 macFUSE / 无需苹果开发者签名 / 无需修改系统安全策略），支持多线程分片预读、Full VFS 磁盘缓存与后台异步写回；并保留原生访达 WebDAV 作为备选方案。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
 
                 Form {
-                    Toggle("启动本机 OpenList 后自动挂载 WebDAV 到访达", isOn: $coordinator.settings.autoMountLocalWebDAV)
-                    Toggle("开启局域网 WebDAV / HTTP 共享 (监听 0.0.0.0)", isOn: $coordinator.settings.enableLANWebDAVSharing)
-                    if coordinator.settings.enableLANWebDAVSharing || coordinator.settings.localOpenListAllowLAN {
-                        let ip = coordinator.lanIPAddress ?? "本机局域网IP"
-                        LabeledContent("局域网 WebDAV 地址", value: "http://\(ip):\(coordinator.settings.localOpenListPort)/dav")
-                        Text("修改局域网共享开关后，请重启本地 OpenList 服务使其生效。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        LabeledContent("本机 WebDAV 地址", value: "http://127.0.0.1:\(coordinator.settings.localOpenListPort)/dav")
+                    Section("rclone 自动调优极速挂载（推荐）") {
+                        LabeledContent(
+                            "rclone 引擎状态",
+                            value: coordinator.isRcloneAvailable
+                                ? "\(coordinator.rcloneVersion ?? "rclone") 已就绪（按内存与磁盘空间自动调优）"
+                                : "未检测到内置或系统 rclone"
+                        )
+                        Picker("挂载模式", selection: $coordinator.settings.rcloneMacEngine) {
+                            Text(RcloneMacMountEngine.nfsmount.displayName).tag(RcloneMacMountEngine.nfsmount)
+                            Text(
+                                coordinator.isFUSETAvailable
+                                    ? RcloneMacMountEngine.fuseT.displayName
+                                    : "FUSE-T 挂载（未检测到 FUSE-T，将自动回退至 nfsmount）"
+                            ).tag(RcloneMacMountEngine.fuseT)
+                        }
+                        Picker("性能调优预设", selection: $coordinator.settings.rcloneMountPreset) {
+                            ForEach(RcloneMountPreset.allCases) { preset in
+                                Text(preset.displayName).tag(preset)
+                            }
+                        }
+                    }
+
+                    Section("原生 WebDAV 与局域网共享") {
+                        Toggle("启动本机 OpenList 后自动挂载 WebDAV 到访达", isOn: $coordinator.settings.autoMountLocalWebDAV)
+                        Toggle("开启局域网 WebDAV / HTTP 共享 (监听 0.0.0.0)", isOn: $coordinator.settings.enableLANWebDAVSharing)
+                        if coordinator.settings.enableLANWebDAVSharing || coordinator.settings.localOpenListAllowLAN {
+                            let ip = coordinator.lanIPAddress ?? "本机局域网IP"
+                            LabeledContent("局域网 WebDAV 地址", value: "http://\(ip):\(coordinator.settings.localOpenListPort)/dav")
+                            Text("修改局域网共享开关后，请重启本地 OpenList 服务使其生效。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            LabeledContent("本机 WebDAV 地址", value: "http://127.0.0.1:\(coordinator.settings.localOpenListPort)/dav")
+                        }
                     }
                 }
                 .formStyle(.grouped)
@@ -333,16 +360,51 @@ struct SettingsView: View {
 
                 HStack {
                     if let site = coordinator.selectedSite {
-                        Button("立即挂载「\(site.name)」到访达 (WebDAV)") {
-                            Task { await coordinator.mountSiteInFinderWebDAV(site) }
+                        Button("使用 rclone 极速挂载「\(site.name)」") {
+                            Task { await coordinator.mountSiteWithRclone(site) }
                         }
                         .buttonStyle(.borderedProminent)
+                        Button("原生 WebDAV 挂载") {
+                            Task { await coordinator.mountSiteInFinderWebDAV(site) }
+                        }
                     }
                     Button("刷新已挂载卷") { coordinator.refreshMountedWebDAVVolumes() }
                     Button("打开访达卷目录") { coordinator.openPrimaryDriveInFinder() }
                 }
 
-                GroupBox("当前已挂载的 WebDAV 访达卷 (\(coordinator.mountedWebDAVVolumes.count))") {
+                GroupBox("当前运行中的 rclone 极速挂载 (\(coordinator.activeRcloneMounts.count))") {
+                    if coordinator.activeRcloneMounts.isEmpty {
+                        Text("当前没有运行中的 rclone 挂载卷。点击上方「使用 rclone 极速挂载」即可按本机内存与磁盘自动调优挂载。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(8)
+                    } else {
+                        VStack(spacing: 8) {
+                            ForEach(coordinator.activeRcloneMounts) { m in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("\(m.siteName) (\(m.remoteRootPath))").font(.callout.weight(.medium))
+                                        Text("\(m.mountPoint) · \(m.plan.summaryLine)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Button("在访达打开") {
+                                        NSWorkspace.shared.open(URL(fileURLWithPath: m.mountPoint))
+                                    }
+                                    .controlSize(.small)
+                                    Button("安全卸载", role: .destructive) {
+                                        Task { await coordinator.unmountRcloneMount(m) }
+                                    }
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
+                        .padding(6)
+                    }
+                }
+
+                GroupBox("当前已挂载的原生 WebDAV 访达卷 (\(coordinator.mountedWebDAVVolumes.count))") {
                     if coordinator.mountedWebDAVVolumes.isEmpty {
                         Text("当前没有已挂载的 WebDAV 网络卷。")
                             .font(.caption)

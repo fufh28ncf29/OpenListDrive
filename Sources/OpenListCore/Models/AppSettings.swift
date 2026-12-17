@@ -30,6 +30,44 @@ public enum AppThemePreference: String, Codable, CaseIterable, Sendable {
     }
 }
 
+public enum RcloneMountPreset: String, Codable, CaseIterable, Identifiable, Sendable {
+    case streaming
+    case lightCache
+    case highThroughput
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .streaming: return "影音流畅（默认 · Full 缓存 + 多线程预读）"
+        case .lightCache: return "轻量省空间（Writes 缓存 · 极低磁盘占用）"
+        case .highThroughput: return "高速大文件（激进预读 + 大分片 · 4K 原盘）"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .streaming: return "影音流畅"
+        case .lightCache: return "轻量省空间"
+        case .highThroughput: return "高速大文件"
+        }
+    }
+}
+
+public enum RcloneMacMountEngine: String, Codable, CaseIterable, Identifiable, Sendable {
+    case nfsmount
+    case fuseT
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .nfsmount: return "内置 NFS 挂载 (rclone nfsmount · 零扩展开箱即用)"
+        case .fuseT: return "FUSE-T 挂载 (rclone mount · 需已安装 FUSE-T)"
+        }
+    }
+}
+
 /// Complete user settings model covering all Settings Center sections (zero Apple Developer signing dependencies).
 public struct AppSettings: Codable, Hashable, Sendable {
     // 1. General
@@ -66,9 +104,11 @@ public struct AppSettings: Codable, Hashable, Sendable {
     public var enableSmartMediaSidecars: Bool = true
     public var enableVideoFrameThumbnails: Bool = true
 
-    // 5. Finder WebDAV & Sync Integration (Zero Developer-Signing Required)
+    // 5. Finder WebDAV, rclone Mount & Sync Integration (Zero Developer-Signing Required)
     public var autoMountLocalWebDAV: Bool = false
     public var enableLANWebDAVSharing: Bool = false
+    public var rcloneMountPreset: RcloneMountPreset = .streaming
+    public var rcloneMacEngine: RcloneMacMountEngine = .nfsmount
 
     // 6. Network & Proxy
     public var proxyMode: ProxyMode = .system
@@ -139,6 +179,8 @@ public struct AppSettings: Codable, Hashable, Sendable {
 
         autoMountLocalWebDAV = try c.decodeIfPresent(Bool.self, forKey: .autoMountLocalWebDAV) ?? d.autoMountLocalWebDAV
         enableLANWebDAVSharing = try c.decodeIfPresent(Bool.self, forKey: .enableLANWebDAVSharing) ?? d.enableLANWebDAVSharing
+        rcloneMountPreset = try c.decodeIfPresent(RcloneMountPreset.self, forKey: .rcloneMountPreset) ?? d.rcloneMountPreset
+        rcloneMacEngine = try c.decodeIfPresent(RcloneMacMountEngine.self, forKey: .rcloneMacEngine) ?? d.rcloneMacEngine
 
         proxyMode = try c.decodeIfPresent(ProxyMode.self, forKey: .proxyMode) ?? d.proxyMode
         proxyHost = try c.decodeIfPresent(String.self, forKey: .proxyHost) ?? d.proxyHost

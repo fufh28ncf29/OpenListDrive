@@ -253,6 +253,22 @@ public sealed class LiveOpenListSdkTests : IClassFixture<LiveOpenListWindowsFixt
             Assert.Equal(10, read);
             Assert.Equal("ABCDEFGHIJ", Encoding.UTF8.GetString(buf));
 
+            // Verify OpenRangeStreamAsync (used by CFAPI 2 MB pipeline) also recovers cleanly on HTTP 412
+            using var streamTestClient = new OpenListClient(_fx.Client.BaseUri, _fx.Client.CurrentToken);
+            await using (var rangeStream = await streamTestClient.OpenRangeStreamAsync(failingRawItem, offset: 10, length: 26))
+            {
+                var streamBuf = new byte[26];
+                var got = 0;
+                while (got < streamBuf.Length)
+                {
+                    var n = await rangeStream.Stream.ReadAsync(streamBuf.AsMemory(got));
+                    if (n == 0) break;
+                    got += n;
+                }
+                Assert.Equal(26, got);
+                Assert.Equal("ABCDEFGHIJKLMNOPQRSTUVWXYZ", Encoding.UTF8.GetString(streamBuf));
+            }
+
             // Also verify LocalMediaStreamProxy recovers cleanly on HTTP 412
             using var freshClient = new OpenListClient(_fx.Client.BaseUri, _fx.Client.CurrentToken);
             using var mediaProxy = new LocalMediaStreamProxy();
@@ -269,6 +285,26 @@ public sealed class LiveOpenListSdkTests : IClassFixture<LiveOpenListWindowsFixt
             cts.Cancel();
             stub.Stop();
             try { await stubLoop; } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task UpdateStorageWebDavPolicy_SwitchesLiveStorageToNativeProxyAndBack()
+    {
+        var storages = await _fx.Client.ListStoragesAsync();
+        var liveDrive = storages.First(s => s.MountPath == "/LiveDrive");
+        var originalPolicy = string.IsNullOrWhiteSpace(liveDrive.WebDavPolicy) ? "302_redirect" : liveDrive.WebDavPolicy;
+
+        try
+        {
+            await _fx.Client.UpdateStorageWebDavPolicyAsync(liveDrive.Id, "native_proxy", enableWebProxy: true);
+            var after = (await _fx.Client.ListStoragesAsync()).First(s => s.Id == liveDrive.Id);
+            Assert.Equal("native_proxy", after.WebDavPolicy);
+            Assert.True(after.WebProxy);
+        }
+        finally
+        {
+            await _fx.Client.UpdateStorageWebDavPolicyAsync(liveDrive.Id, originalPolicy, enableWebProxy: liveDrive.WebProxy);
         }
     }
 

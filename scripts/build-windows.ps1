@@ -27,7 +27,7 @@ $ArtifactInfo = $Manifest.assets.$PlatformKey
 $VendorDir = Join-Path $RepoRoot "Vendor\openlist-win"
 $OpenListExe = Join-Path $VendorDir "openlist.exe"
 
-Write-Host "=== [1/5] Preparing OpenList Core $($Manifest.version) ($PlatformKey) ===" -ForegroundColor Cyan
+Write-Host "=== [1/5] Preparing OpenList Core $($Manifest.version) & rclone ($PlatformKey) ===" -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $VendorDir | Out-Null
 if (-not (Test-Path $OpenListExe)) {
     $ZipPath = Join-Path $VendorDir $ArtifactInfo.fileName
@@ -41,6 +41,36 @@ if (-not (Test-Path $OpenListExe)) {
     Write-Host "SHA-256 verified: $ActualHash" -ForegroundColor Green
     Expand-Archive -Path $ZipPath -DestinationPath $VendorDir -Force
     Remove-Item -Force $ZipPath
+}
+
+$RcloneManifestPath = Join-Path $RepoRoot "shared\rclone-manifest.json"
+$RcloneManifest = Get-Content $RcloneManifestPath -Raw | ConvertFrom-Json
+$RcloneArt = $RcloneManifest.assets.$Rid
+$RcloneVendorDir = Join-Path $RepoRoot "Vendor\rclone-$Rid"
+$RcloneExe = Join-Path $RcloneVendorDir "rclone.exe"
+New-Item -ItemType Directory -Force -Path $RcloneVendorDir | Out-Null
+if (-not (Test-Path $RcloneExe)) {
+    $RcloneZip = Join-Path $RcloneVendorDir $RcloneArt.fileName
+    Write-Host "Downloading rclone $($RcloneManifest.version) ($Rid): $($RcloneArt.url) ..."
+    Invoke-WebRequest -Uri $RcloneArt.url -OutFile $RcloneZip -UseBasicParsing
+    $RcloneHash = (Get-FileHash -Path $RcloneZip -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($RcloneHash -ne $RcloneArt.sha256.ToLowerInvariant()) {
+        Remove-Item -Force $RcloneZip
+        throw "SHA-256 mismatch for $($RcloneArt.fileName)! Expected $($RcloneArt.sha256), got $RcloneHash"
+    }
+    Write-Host "rclone SHA-256 verified: $RcloneHash" -ForegroundColor Green
+    $ExtractTmp = Join-Path $RcloneVendorDir "_extract"
+    if (Test-Path $ExtractTmp) { Remove-Item -Recurse -Force $ExtractTmp }
+    Expand-Archive -Path $RcloneZip -DestinationPath $ExtractTmp -Force
+    $ExtractedExe = Join-Path $ExtractTmp $RcloneArt.binaryInsideZip
+    if (-not (Test-Path $ExtractedExe)) { throw "Missing extracted rclone binary at $ExtractedExe" }
+    Copy-Item $ExtractedExe $RcloneExe -Force
+    Remove-Item -Recurse -Force $ExtractTmp
+    Remove-Item -Force $RcloneZip
+}
+if ($Arch -eq "x64") {
+    & $RcloneExe version | Select-Object -First 2
+    if ($LASTEXITCODE -ne 0) { throw "rclone.exe version smoke test failed" }
 }
 
 $SlnPath = Join-Path $RepoRoot "windows\OpenListDrive.Windows.sln"
@@ -82,6 +112,8 @@ python "$RepoRoot/scripts/package-cinema.py" "$AppOutDir" "$Arch"
 if ($LASTEXITCODE -ne 0) { throw "Cinema verification failed" }
 
 Copy-Item $OpenListExe (Join-Path $AppOutDir "openlist.exe") -Force
+Copy-Item $RcloneExe (Join-Path $AppOutDir "rclone.exe") -Force
+if (-not (Test-Path (Join-Path $AppOutDir "Assets\OpenListDrive.ico"))) { throw "Missing bundled Windows icon Assets\OpenListDrive.ico" }
 Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $AppOutDir "LICENSE") -Force
 Copy-Item (Join-Path $RepoRoot "THIRD_PARTY_NOTICES.md") (Join-Path $AppOutDir "THIRD_PARTY_NOTICES.md") -Force
 
