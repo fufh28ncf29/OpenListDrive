@@ -11,6 +11,10 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.*
@@ -72,13 +76,20 @@ class MainActivity : ComponentActivity() {
     var path by rememberSaveable { mutableStateOf("/") }
     var admin by remember { mutableStateOf(false) }
     var viewer by remember { mutableStateOf<Pair<Entry,Entry?>?>(null) }
+    var album by remember { mutableStateOf<List<Pair<Entry,Entry?>>>(emptyList()) }
     val tabs = listOf("文件","时光","设置")
     val current = viewer
     if (current != null) {
-        androidx.compose.ui.window.Dialog(onDismissRequest={ viewer=null },
+        fun close() { viewer = null; album = emptyList() }
+        androidx.compose.ui.window.Dialog(onDismissRequest={ close() },
             properties=androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth=false)) {
             Surface(Modifier.fillMaxSize()) {
-                Viewer(d,current.first,current.second) { viewer = null }
+                key(current.first.path) {
+                    Viewer(d,current.first,current.second, { offset ->
+                        val index=album.indexOfFirst { it.first.path == current.first.path }
+                        if(index >= 0) album.getOrNull(index+offset)?.let { viewer=it }
+                    }) { close() }
+                }
             }
         }
     }
@@ -90,7 +101,7 @@ class MainActivity : ComponentActivity() {
         }
         return
     }
-    BackHandler(enabled=tab == 0 && path != "/") { path = path.substringBeforeLast('/').ifEmpty { "/" } }
+    BackHandler(enabled=current == null && tab == 0 && path != "/") { path = path.substringBeforeLast('/').ifEmpty { "/" } }
     Column(Modifier.safeDrawingPadding()) {
         Row(Modifier.fillMaxWidth().padding(16.dp),verticalAlignment=Alignment.CenterVertically) {
             Text(if (tab == 1) "时光相册" else tabs[tab],style=MaterialTheme.typography.headlineMedium,modifier=Modifier.weight(1f))
@@ -103,7 +114,10 @@ class MainActivity : ComponentActivity() {
                 }) { viewer=Pair(it,null) } }
                 1 -> if (source.isEmpty()) {
                     TextButton(onClick={ tab=0 },modifier=Modifier.align(Alignment.Center)) { Text("在文件中选取 Crypt 解密目录") }
-                } else key(source) { Gallery(d,source,fill) { item,live -> viewer=Pair(item,live) } }
+                } else key(source) { Gallery(d,source,fill) { item,entries ->
+                    album=entries
+                    viewer=entries.first { it.first.path==item.path }
+                } }
                 else -> Column(Modifier.padding(18.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(16.dp)) {
                     Text(d.base)
                     Button(onClick={ admin=true }) { Text("管理存储与 Crypt") }
@@ -188,7 +202,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@Composable private fun Gallery(d:Drive,source:String,fill:Boolean,open:(Entry,Entry?)->Unit) {
+@Composable private fun Gallery(d:Drive,source:String,fill:Boolean,open:(Entry,List<Pair<Entry,Entry?>>)->Unit) {
     val queue = remember { ArrayDeque(listOf(source)) }
     val seen = remember { mutableSetOf(source) }
     val all = remember { linkedMapOf<String,Entry>() }
@@ -232,7 +246,9 @@ class MainActivity : ComponentActivity() {
             item(span={GridItemSpan(maxLineSpan)}) { Text(date,Modifier.padding(10.dp),style=MaterialTheme.typography.titleMedium) }
             items(entries,key={it.path}) { e ->
                 val paired=if(e.photo) movies[e.stem] else null
-                Box(Modifier.aspectRatio(1f).background(MaterialTheme.colorScheme.surfaceVariant).clickable {open(e,paired)},contentAlignment=Alignment.Center) {
+                Box(Modifier.aspectRatio(1f).background(MaterialTheme.colorScheme.surfaceVariant).clickable {
+                    open(e,dates.values.flatten().map { it to if(it.photo) movies[it.stem] else null })
+                },contentAlignment=Alignment.Center) {
                     Picture(d,e,false,fill)
                     if(e.video) Text("▶",Modifier.align(Alignment.BottomEnd).background(Color.Black.copy(alpha=.5f)),color=Color.White)
                     if(paired!=null) Text("◎",Modifier.align(Alignment.TopStart).background(Color.Black.copy(alpha=.5f)),color=Color.White)
@@ -258,12 +274,16 @@ class MainActivity : ComponentActivity() {
         pending=false
     }
     val b=image
-    if(b!=null) Image(b.asImageBitmap(),e.name,Modifier.fillMaxSize(),contentScale=if(large) ContentScale.Fit else ContentScale.Crop)
+    var zoom by remember(e.key) { mutableStateOf(false) }
+    val picture = if(large) Modifier.fillMaxSize().pointerInput(e.key) {
+        detectTapGestures(onDoubleTap={ zoom = !zoom })
+    }.graphicsLayer { scaleX=if(zoom) 2f else 1f; scaleY=scaleX } else Modifier.fillMaxSize()
+    if(b!=null) Image(b.asImageBitmap(),e.name,picture,contentScale=if(large) ContentScale.Fit else ContentScale.Crop)
     else if(pending) CircularProgressIndicator(Modifier.size(20.dp))
     else Text(if(large) "无法预览（上限 48 MiB）" else (if(e.video) "▶ " else "◇ ")+e.name,Modifier.padding(6.dp),maxLines=2,overflow=TextOverflow.Ellipsis,style=MaterialTheme.typography.labelSmall)
 }
 
-@Composable private fun Viewer(d:Drive,e:Entry,paired:Entry?,close:()->Unit) {
+@Composable private fun Viewer(d:Drive,e:Entry,paired:Entry?,step:(Int)->Unit,close:()->Unit) {
     var movie by remember { mutableStateOf(if(e.video) e else null) }
     Column(Modifier.safeDrawingPadding()) {
         Row(verticalAlignment=Alignment.CenterVertically) {
@@ -280,7 +300,12 @@ class MainActivity : ComponentActivity() {
                     start()
                 }
             },onRelease={it.stopPlayback()})
-            else Picture(d,e,true,false)
+            else Box(Modifier.fillMaxSize().pointerInput(e.path) {
+                var delta=0f
+                detectHorizontalDragGestures(onDragStart={delta=0f}, onDragEnd={
+                    if(kotlin.math.abs(delta)>60.dp.toPx()) step(if(delta<0) 1 else -1)
+                }) { _, distance -> delta += distance }
+            },contentAlignment=Alignment.Center) { Picture(d,e,true,false) }
         }
     }
 }

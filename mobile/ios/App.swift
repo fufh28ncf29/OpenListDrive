@@ -173,7 +173,7 @@ struct Gallery: View {
     @State private var failure = ""
     @State private var more = 0
     @State private var busy = false
-    @State private var active = false
+    @State private var lastRun = -1
     @Environment(\.scenePhase) private var phase
     var body: some View {
         ScrollView {
@@ -201,10 +201,14 @@ struct Gallery: View {
             Button { cursor = nil; dates = []; more += 1 } label: { Image(systemName:"arrow.clockwise") }.disabled(busy)
         }
         .task(id:more) {
-            if cursor == nil || active { await scan() }
-            active = true
+            if lastRun != more {
+                lastRun = more
+                await scan()
+            }
         }
-        .fullScreenCover(item:$selected) { item in Viewer(item:item,base:drive.base,paired:item.photo ? cursor?.movies[item.stem] : nil) }
+        .fullScreenCover(item:$selected) { item in
+            SequenceViewer(first:item,items:dates.flatMap { $0.1 },base:drive.base,movies:cursor?.movies ?? [:])
+        }
     }
     private func scan() async {
         guard !busy else { return }
@@ -250,6 +254,26 @@ struct Tile: View {
                 guard item.photo || item.thumbnail(base) != nil else { return }
                 image = try? await Images.shared.load(item,base:base,large:false,allowFull:fill)
             }.onDisappear { image = nil }
+    }
+}
+
+struct SequenceViewer: View {
+    let first: Entry
+    let items: [Entry]
+    let base: URL
+    let movies: [String:Entry]
+    @State private var index: Int?
+    var body: some View {
+        let position = index ?? items.firstIndex(where:{ $0.id == first.id }) ?? 0
+        let item = items.indices.contains(position) ? items[position] : first
+        Viewer(item:item,base:base,paired:item.photo ? movies[item.stem] : nil)
+            .id(item.id)
+            .simultaneousGesture(DragGesture(minimumDistance:40).onEnded { event in
+                let delta = event.translation
+                guard abs(delta.width) > 1.5 * abs(delta.height), abs(delta.width) > 60 else { return }
+                let next = position + (delta.width < 0 ? 1 : -1)
+                if items.indices.contains(next) { index = next }
+            })
     }
 }
 

@@ -8,7 +8,7 @@ permissions:
   contents: read
 concurrency:
   group: drive-packages-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   packages:
     strategy:
