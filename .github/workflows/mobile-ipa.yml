@@ -9,7 +9,7 @@ permissions:
 jobs:
   ipa:
     runs-on: macos-15-intel
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,6 +27,7 @@ jobs:
           fail-on-cache-miss: true
       - name: Cross-compile arm64 IPA from cached device framework
         run: |
+          bash -n mobile/ios/build.sh
           for xcode in /Applications/Xcode_26*.app; do
             if [[ -d "$xcode" && "$xcode" != *beta* ]]; then export DEVELOPER_DIR="$xcode/Contents/Developer"; fi
           done

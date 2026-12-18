@@ -39,6 +39,6 @@ ditto "$app" "$check_dir/Drive.app"
 plutil -replace CFBundleIdentifier -string "test.resign.drive" "$check_dir/Drive.app/Info.plist"
 codesign --force --sign - --timestamp=none "$check_dir/Drive.app"
 codesign --verify --verbose=2 "$check_dir/Drive.app"
-codesign -dvv "$check_dir/Drive.app" 2>&1 | grep '^Identifier=test.resign.drive -a 256 *.ipa > SHA256SUMS)
+codesign -dvv "$check_dir/Drive.app" 2>&1 | grep -Fx 'Identifier=test.resign.drive'
 
 (cd out && shasum -a 256 *.ipa > SHA256SUMS)
