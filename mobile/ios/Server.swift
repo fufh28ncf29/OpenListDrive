@@ -1,15 +1,16 @@
 import Foundation
+#if !LITE_CLIENT
 import Openlistlib
+#endif
 import Darwin
 
-/// Embedded OpenList Go runtime controller with LiveContainer stability hardening:
-/// 1. ONLY initialized on-demand when the user selects Local OpenList (Remote sites NEVER touch Go runtime!).
-/// 2. Sets `GODEBUG=asyncpreemptoff=1` BEFORE `OpenlistlibInit` to prevent Go `SIGURG` signal preemption
-///    from colliding with LiveContainer's guest dylib host threads!
-/// 3. Polls `OpenlistlibRuntimeStatus()` up to 4 seconds for HTTP port readiness (fixes 0ms startup race!).
-/// 4. Forwards every OpenList core log & lifecycle error straight to `MobileDiagnostics`.
+/// OpenList runtime controller:
+/// - FULL build: Embedded OpenList Go runtime (initialized on-demand ONLY when user selects Local OpenList).
+/// - LITE_CLIENT build: Pure Swift remote client with ZERO Go runtime (100% LiveContainer compatible!).
+#if !LITE_CLIENT
 final class Server: NSObject, OpenlistlibEventProtocol, OpenlistlibLogCallbackProtocol, @unchecked Sendable {
     static let shared = Server()
+    static let isLiteBuild = false
     private let worker = DispatchQueue(label: "drive.core", qos: .userInitiated)
     private var ready = false
 
@@ -45,7 +46,6 @@ final class Server: NSObject, OpenlistlibEventProtocol, OpenlistlibLogCallbackPr
                 do {
                     var e: NSError?
                     if !self.ready {
-                        // Critical for LiveContainer & iOS stability: disable Go async SIGURG preemption before runtime init!
                         setenv("GODEBUG", "asyncpreemptoff=1", 1)
                         MobileDiagnostics.shared.info("OpenListCore", "Initializing embedded OpenList v4.2.10 (GODEBUG=asyncpreemptoff=1)")
 
@@ -76,7 +76,6 @@ final class Server: NSObject, OpenlistlibEventProtocol, OpenlistlibLogCallbackPr
                         }
                     }
 
-                    // Poll up to 4 seconds (40 × 100ms) for Go HTTP listener readiness (eliminates startup race!)
                     var boundURL: URL?
                     var lastStatus = ""
                     for attempt in 0..<40 {
@@ -121,17 +120,20 @@ final class Server: NSObject, OpenlistlibEventProtocol, OpenlistlibLogCallbackPr
             let d = try await connectLocal()
             return (d, nil)
         }
+        return try await Self.connectRemote(site)
+    }
+
+    static func connectRemote(_ site: SiteConfig) async throws -> (drive: Drive, updatedToken: String?) {
         guard let url = URL(string: site.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
               ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
             throw DriveError("远程 OpenList 地址格式无效（需以 http:// 或 https:// 开头）")
         }
-        MobileDiagnostics.shared.info("RemoteSite", "Connecting remote site '\(site.name)' at \(url.host ?? "unknown") (Go runtime dormant)")
+        MobileDiagnostics.shared.info("RemoteSite", "Connecting remote site '\(site.name)' at \(url.host ?? "unknown")")
         var tok = site.token
         if tok.isEmpty && !site.username.isEmpty && !site.password.isEmpty {
             tok = try await Drive.loginRemote(base: url, username: site.username, password: site.password)
         }
         let drive = Drive(base: url, token: tok, siteID: site.id, siteName: site.name, isLocal: false)
-        // Verify connectivity (and refresh expired token automatically if password is saved!)
         do {
             _ = try await drive.list("/", page: 1, refresh: false)
             return (drive, tok != site.token ? tok : nil)
@@ -147,3 +149,45 @@ final class Server: NSObject, OpenlistlibEventProtocol, OpenlistlibLogCallbackPr
         }
     }
 }
+#else
+/// Pure Swift Lite Client for LiveContainer (ZERO Go runtime / ZERO c-archive constructors!).
+final class Server: @unchecked Sendable {
+    static let shared = Server()
+    static let isLiteBuild = true
+
+    func flush() {}
+
+    func connectLocal() async throws -> Drive {
+        throw DriveError("当前为 LiveContainer 轻量兼容版（不含本机 Go 内核）。请点击下方「连接远程 OpenList 站点」接入群晖 NAS / macOS / VPS 上的 OpenList 服务。")
+    }
+
+    func connectSite(_ site: SiteConfig) async throws -> (drive: Drive, updatedToken: String?) {
+        if site.isLocal {
+            throw DriveError("当前为 LiveContainer 轻量兼容版（不含本机 Go 内核）。请点击下方「连接远程 OpenList 站点」接入群晖 NAS / macOS / VPS 上的 OpenList 服务。")
+        }
+        guard let url = URL(string: site.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
+            throw DriveError("远程 OpenList 地址格式无效（需以 http:// 或 https:// 开头）")
+        }
+        MobileDiagnostics.shared.info("RemoteSite", "Connecting remote site '\(site.name)' at \(url.host ?? "unknown") (Lite Client)")
+        var tok = site.token
+        if tok.isEmpty && !site.username.isEmpty && !site.password.isEmpty {
+            tok = try await Drive.loginRemote(base: url, username: site.username, password: site.password)
+        }
+        let drive = Drive(base: url, token: tok, siteID: site.id, siteName: site.name, isLocal: false)
+        do {
+            _ = try await drive.list("/", page: 1, refresh: false)
+            return (drive, tok != site.token ? tok : nil)
+        } catch {
+            if !site.username.isEmpty && !site.password.isEmpty {
+                let fresh = try await Drive.loginRemote(base: url, username: site.username, password: site.password)
+                let retryDrive = Drive(base: url, token: fresh, siteID: site.id, siteName: site.name, isLocal: false)
+                _ = try await retryDrive.list("/", page: 1, refresh: false)
+                return (retryDrive, fresh)
+            }
+            MobileDiagnostics.shared.error("RemoteSite", "Failed connecting '\(site.name)': \(error.localizedDescription)")
+            throw error
+        }
+    }
+}
+#endif

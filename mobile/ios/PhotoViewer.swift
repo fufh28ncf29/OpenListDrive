@@ -261,28 +261,8 @@ struct PhotoPagerSheet: View {
 
                         Spacer(minLength: 4)
 
-                        HStack(spacing: 4) {
-                            Button { startDownload(for: current) } label: {
-                                Image(systemName: "square.and.arrow.down")
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 36, height: 36)
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-                                    showInspector.toggle()
-                                }
-                                loadExifIfNeeded(for: current)
-                            } label: {
-                                Image(systemName: showInspector ? "info.circle.fill" : "info.circle")
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 36, height: 36)
-                            }
-                            .buttonStyle(.plain)
-                        }
+                        // Balanced spacer so date/time stays dead-center; actions live cleanly in bottom bar (no duplicates!)
+                        Color.clear.frame(width: 36, height: 36)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
@@ -368,7 +348,7 @@ struct PhotoPagerSheet: View {
                                 }
                                 loadExifIfNeeded(for: current)
                             } label: {
-                                Image(systemName: "ellipsis")
+                                Image(systemName: showInspector ? "info.circle.fill" : "info.circle")
                                     .font(.system(size: 19, weight: .regular))
                                     .foregroundStyle(Color.white.opacity(0.92))
                                     .frame(maxWidth: .infinity)

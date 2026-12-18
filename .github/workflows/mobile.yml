@@ -76,3 +76,10 @@ jobs:
           path: out/
           if-no-files-found: error
           compression-level: ${{ runner.os == 'Linux' && '6' || '0' }}
+      - uses: actions/upload-artifact@v4
+        if: matrix.platform == 'ios'
+        with:
+          name: OpenListDrive-ios-lite
+          path: out-lite/
+          if-no-files-found: error
+          compression-level: 0

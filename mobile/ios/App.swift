@@ -30,9 +30,9 @@ final class SessionManager: ObservableObject {
 
     init() {
         let loaded = SiteStore.loadSites()
-        self.sites = loaded
-        let savedID = UserDefaults.standard.string(forKey: "activeSiteID") ?? loaded.first?.id ?? SiteConfig.localDefault.id
-        self.activeSiteID = loaded.contains(where: { $0.id == savedID }) ? savedID : (loaded.first?.id ?? SiteConfig.localDefault.id)
+        self.sites = Server.isLiteBuild ? loaded.filter { !$0.isLocal } : loaded
+        let savedID = UserDefaults.standard.string(forKey: "activeSiteID") ?? self.sites.first?.id ?? SiteConfig.localDefault.id
+        self.activeSiteID = self.sites.contains(where: { $0.id == savedID }) ? savedID : (self.sites.first?.id ?? "")
     }
 
     var activeSite: SiteConfig {
@@ -41,6 +41,12 @@ final class SessionManager: ObservableObject {
 
     func connectCurrent() {
         connectTask?.cancel()
+        if Server.isLiteBuild && sites.isEmpty {
+            isConnecting = false
+            activeDrive = nil
+            errorMessage = "当前为 LiveContainer 轻量兼容版（不含 Go 内核，启动 100% 稳定）。请点击下方添加远程 OpenList 站点（如 macOS / Windows / 群晖 NAS / VPS）。"
+            return
+        }
         let site = activeSite
         isConnecting = true
         errorMessage = nil

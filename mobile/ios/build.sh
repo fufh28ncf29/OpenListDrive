@@ -44,3 +44,34 @@ codesign --verify --verbose=2 "$check_dir/Drive.app"
 codesign -dvv "$check_dir/Drive.app" 2>&1 | grep -Fx 'Identifier=test.resign.drive'
 
 (cd out && shasum -a 256 *.ipa > SHA256SUMS)
+
+# Also build a pure-Swift LITE client IPA (ZERO Go runtime / ZERO Openlistlib)
+# Guaranteed 100% compatible with LiveContainer (which crashes on Go c-archive __mod_init_func during dlopen)!
+mkdir -p out-lite PayloadLite/OpenListDrive.app
+lite_app=PayloadLite/OpenListDrive.app
+cp mobile/ios/Info.plist "$lite_app/"
+cp mobile/LICENSE "$lite_app/"
+plutil -replace CFBundleVersion -string "${GITHUB_RUN_NUMBER:-1}" "$lite_app/Info.plist"
+plutil -replace CFBundleDisplayName -string "OpenList Lite" "$lite_app/Info.plist"
+plutil -replace CFBundleIdentifier -string "io.openlistdrive.mobile.lite" "$lite_app/Info.plist"
+plutil -lint "$lite_app/Info.plist"
+for icon in 120:60x60@2x 180:60x60@3x 152:76x76@2x; do
+  sips -s format png -z "${icon%:*}" "${icon%:*}" Resources/AppIcon.icns --out "$lite_app/AppIcon${icon#*:}.png"
+done
+xcrun --sdk iphoneos swiftc -target arm64-apple-ios17.0 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
+  -swift-version 5 -enable-bare-slash-regex -Osize -whole-module-optimization -D LITE_CLIENT \
+  -framework Security -framework SystemConfiguration \
+  -framework CoreFoundation -framework UIKit -framework MobileCoreServices -framework QuickLook \
+  -framework AVFoundation -framework AVKit -framework ImageIO -framework WebKit -framework CryptoKit \
+  -lsqlite3 -lz -lc++ \
+  -Xlinker -no_adhoc_codesign mobile/ios/*.swift -o "$lite_app/OpenListDrive"
+xcrun lipo "$lite_app/OpenListDrive" -verify_arch arm64
+if otool -L "$lite_app/OpenListDrive" | grep -E 'Openlistlib.framework|@rpath/[^ ]+\.framework'; then exit 1; fi
+if codesign -dv "$lite_app/OpenListDrive" 2>/dev/null; then codesign --remove-signature "$lite_app/OpenListDrive"; fi
+rm -rf out-lite/OpenListDrive-lite-unsigned.ipa PayloadLite_tmp
+mkdir -p PayloadLite_tmp/Payload
+mv "$lite_app" PayloadLite_tmp/Payload/OpenListDrive.app
+(cd PayloadLite_tmp && zip -qry ../out-lite/OpenListDrive-lite-unsigned.ipa Payload)
+rm -rf PayloadLite PayloadLite_tmp
+python3 mobile/tests/ipa.py out-lite/OpenListDrive-lite-unsigned.ipa
+(cd out-lite && shasum -a 256 *.ipa > SHA256SUMS)
