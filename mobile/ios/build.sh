@@ -1,0 +1,30 @@
+#!/bin/bash
+set -euo pipefail
+swiftc -enable-bare-slash-regex mobile/ios/Library.swift mobile/tests/LibraryTest.swift -o /tmp/drive-tests
+/tmp/drive-tests
+mkdir -p out Payload/OpenListDrive.app
+app=Payload/OpenListDrive.app
+cp mobile/ios/Info.plist "$app/"
+cp mobile/LICENSE core/versions.txt "$app/"
+plutil -replace CFBundleVersion -string "${GITHUB_RUN_NUMBER:-1}" "$app/Info.plist"
+plutil -lint "$app/Info.plist"
+if [[ ! -f Resources/AppIcon.icns ]]; then
+  swift scripts/generate_icon.swift Resources/AppIcon.icns
+fi
+for icon in 120:60x60@2x 180:60x60@3x 152:76x76@2x; do
+  sips -s format png -z "${icon%:*}" "${icon%:*}" Resources/AppIcon.icns --out "$app/AppIcon${icon#*:}.png"
+done
+fw=$(find core -type d -name '*.framework' | grep '/ios-arm64/' | head -1)
+test -n "$fw"
+xcrun --sdk iphoneos swiftc -target arm64-apple-ios17.0 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
+  -swift-version 5 -enable-bare-slash-regex -Osize -whole-module-optimization \
+  -F "$(dirname "$fw")" -framework Openlistlib -framework Security -framework SystemConfiguration \
+  -framework CoreFoundation -framework UIKit -framework MobileCoreServices -lresolv -lz -lc++ \
+  -Xlinker -no_adhoc_codesign mobile/ios/*.swift -o "$app/OpenListDrive"
+xcrun lipo -verify_arch arm64 "$app/OpenListDrive"
+otool -L "$app/OpenListDrive"
+if otool -L "$app/OpenListDrive" | grep -E 'Openlistlib.framework|@rpath/[^ ]+\.framework'; then exit 1; fi
+if codesign -dv "$app/OpenListDrive" 2>/dev/null; then codesign --remove-signature "$app/OpenListDrive"; fi
+zip -qry out/OpenListDrive-unsigned.ipa Payload
+python3 mobile/tests/ipa.py out/OpenListDrive-unsigned.ipa
+(cd out && shasum -a 256 *.ipa > SHA256SUMS)

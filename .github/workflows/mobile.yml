@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: mobile-${{ github.ref }}
+  group: mobile-packages-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   packages:
@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-26
             platform: ios
           - os: ubuntu-latest
             platform: android
@@ -36,7 +36,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         id: lib
         with:
           path: core
@@ -66,10 +66,10 @@ jobs:
         with:
           gradle-version: '8.11.1'
       - name: Package and verify
-        if: hashFiles('mobile/*/build.sh') != ''
+        if: hashFiles(format('mobile/{0}/build.sh', matrix.platform)) != ''
         run: bash mobile/${{ matrix.platform }}/build.sh
       - uses: actions/upload-artifact@v4
-        if: hashFiles('mobile/*/build.sh') != ''
+        if: hashFiles(format('mobile/{0}/build.sh', matrix.platform)) != ''
         with:
           name: OpenListDrive-${{ matrix.platform }}
           path: out/

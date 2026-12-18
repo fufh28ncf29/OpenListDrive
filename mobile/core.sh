@@ -9,7 +9,7 @@ tar xzf "$RUNNER_TEMP/core.tar.gz" --strip-components=1
 go mod edit -replace github.com/djherbis/times@v1.6.0=github.com/jing332/times@latest
 cd scripts
 chmod +x *.sh
-curl -fsSL --retry 4 https://api.github.com/repos/OpenListTeam/OpenList-Frontend/releases/latest -o "$RUNNER_TEMP/frontend.json"
+curl -fsSL --retry 4 https://api.github.com/repos/OpenListTeam/OpenList-Frontend/releases/tags/v4.2.10 -o "$RUNNER_TEMP/frontend.json"
 export OPENLIST_WEB_VERSION=$(jq -r .tag_name "$RUNNER_TEMP/frontend.json")
 asset=$(jq -ec '[.assets[]|select(.name|test("^openlist-frontend-dist-v.*tar.gz$"))][0] // error("frontend missing")' "$RUNNER_TEMP/frontend.json")
 url=$(jq -r .browser_download_url <<<"$asset")
@@ -21,12 +21,26 @@ mkdir -p ../public/dist
 tar xzf "$RUNNER_TEMP/dist.tar.gz" -C ../public/dist
 test -f ../public/dist/index.html
 echo "$OPENLIST_VERSION $OPENLIST_GIT_COMMIT $url $digest" > "$root/core/versions.txt"
-./init_gomobile.sh
+export GOFLAGS=-mod=mod
+mobile=v0.0.0-20261210021432-8278c22f72ca
+go install golang.org/x/mobile/cmd/gomobile@$mobile
+go install golang.org/x/mobile/cmd/gobind@$mobile
+go get golang.org/x/mobile/bind@$mobile golang.org/x/mobile/bind/objc@$mobile
+gomobile init
+go mod download
+# gomobile suppresses go list errors and emits an empty go.mod. Verify its input first.
+go list -m -json all >/dev/null
 if [[ $1 == ios ]]; then
-  ./gobind_ios.sh
-  cp -R ../../ios/Frameworks/*.xcframework "$root/core/"
+  cd ..
+  go mod download github.com/rclone/rclone
+  ./scripts/fix_ios_dependencies.sh
+  go get golang.org/x/mobile/bind@$mobile golang.org/x/mobile/bind/objc@$mobile
+  GOOS=ios GOARCH=arm64 go list -m -json all > /dev/null
+  gomobile bind -target=ios/arm64 -iosversion=17.0 -tags=ios,mobile -ldflags="-s -w -X github.com/OpenListTeam/OpenList/v4/internal/conf.Version=$OPENLIST_VERSION -X github.com/OpenListTeam/OpenList/v4/internal/conf.WebVersion=$OPENLIST_WEB_VERSION" ./openlistlib
+  cp -R ./*.xcframework "$root/core/"
 else
   (cd .. && go test -count=1 ./openlistlib/...)
+  GOOS=android GOARCH=arm64 go list -m -json all >/dev/null
   ./gobind.sh debug
   cp ../../android/app/libs/*.aar "$root/core/openlist.aar"
 fi
