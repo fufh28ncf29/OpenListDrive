@@ -8,7 +8,7 @@ permissions:
   contents: read
 concurrency:
   group: drive-packages-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 jobs:
   packages:
     strategy:
@@ -75,4 +75,4 @@ jobs:
           name: OpenListDrive-${{ matrix.platform }}
           path: out/
           if-no-files-found: error
-          compression-level: 0
+          compression-level: ${{ runner.os == 'Linux' && '6' || '0' }}

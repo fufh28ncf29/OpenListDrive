@@ -1,5 +1,10 @@
 #!/bin/bash
 set -euo pipefail
+# Prefer the latest installed stable 27.x SDK for iPhone Duo window resizing.
+for xcode in /Applications/Xcode_27*.app; do
+  if [[ -d "$xcode" && "$xcode" != *beta* ]]; then export DEVELOPER_DIR="$xcode/Contents/Developer"; fi
+done
+xcodebuild -version
 swiftc -enable-bare-slash-regex mobile/ios/Library.swift mobile/tests/LibraryTest.swift -o /tmp/drive-tests
 /tmp/drive-tests
 mkdir -p out Payload/OpenListDrive.app
@@ -21,7 +26,7 @@ xcrun --sdk iphoneos swiftc -target arm64-apple-ios17.0 -sdk "$(xcrun --sdk ipho
   -F "$(dirname "$fw")" -framework Openlistlib -framework Security -framework SystemConfiguration \
   -framework CoreFoundation -framework UIKit -framework MobileCoreServices -lresolv -lz -lc++ \
   -Xlinker -no_adhoc_codesign mobile/ios/*.swift -o "$app/OpenListDrive"
-xcrun lipo -verify_arch arm64 "$app/OpenListDrive"
+xcrun lipo "$app/OpenListDrive" -verify_arch arm64
 otool -L "$app/OpenListDrive"
 if otool -L "$app/OpenListDrive" | grep -E 'Openlistlib.framework|@rpath/[^ ]+\.framework'; then exit 1; fi
 if codesign -dv "$app/OpenListDrive" 2>/dev/null; then codesign --remove-signature "$app/OpenListDrive"; fi
