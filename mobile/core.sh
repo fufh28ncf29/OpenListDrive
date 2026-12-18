@@ -6,7 +6,7 @@ export OPENLIST_VERSION=v4.2.10 OPENLIST_GIT_COMMIT=7c26f1012c2951441233dce4ef30
 cd bindings/openlist-lib
 curl -fLsS --retry 3 "https://codeload.github.com/OpenListTeam/OpenList/tar.gz/$OPENLIST_GIT_COMMIT" -o "$RUNNER_TEMP/core.tar.gz"
 tar xzf "$RUNNER_TEMP/core.tar.gz" --strip-components=1
-go mod edit -replace github.com/djherbis/times@v1.6.0=github.com/jing332/times@latest
+# 4.2.10 uses OpenListTeam/times directly. No legacy times replacement.
 # go-highway v0.0.12 lists a local codegen tool as v0.0.0. Its replace
 # is not inherited and the tool is not used by either mobile build.
 go mod edit -exclude=github.com/ajroetker/go-highway/hwy/goat@v0.0.0
