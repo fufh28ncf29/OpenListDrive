@@ -15,90 +15,136 @@ func makeAuthenticatedAVPlayer(entry: Entry, drive: Drive) -> AVPlayer {
     return AVPlayer(playerItem: item)
 }
 
-/// Standalone full-screen native video player (used when tapping a video directly in File Browser).
+/// Non-overlapping full-screen native video player:
+/// - Close, title, and Download live in a dedicated top chrome bar ABOVE AVPlayerViewController,
+///   so native iOS AirPlay / PiP / Mute / Volume controls NEVER collide in portrait or landscape!
+/// - Survives portrait <-> landscape rotation cleanly without dismissing.
 struct DirectVideoPlayerSheet: View {
     let entry: Entry
     let drive: Drive
     @Environment(\.dismiss) private var dismiss
     @State private var player: AVPlayer?
+    @State private var playbackError: String?
     @State private var shareItem: ShareItem?
     @State private var downloadProgress: Double?
     @State private var downloadTask: Task<Void, Never>?
     @State private var errorToast: String?
+    @State private var statusObservation: NSKeyValueObservation?
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            if let player {
-                VideoPlayer(player: player)
-                    .ignoresSafeArea()
-            } else {
-                ProgressView("正在缓冲视频...")
-                    .tint(.white)
-                    .foregroundStyle(.white)
-            }
-
-            // Floating Liquid Glass top bar
-            VStack {
-                HStack(spacing: 12) {
-                    Button { dismiss() } label: {
-                        Image(systemName: "xmark")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 38, height: 38)
-                            .liquidGlassCircle()
-                    }
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(entry.name)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                        Text(formatByteCount(entry.size))
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.75))
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                    .liquidGlassCapsule(interactive: false)
-
-                    Spacer()
-
-                    Button { startDownload() } label: {
-                        Image(systemName: "square.and.arrow.down")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 38, height: 38)
-                            .liquidGlassCircle()
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-                Spacer()
-
-                if let prog = downloadProgress {
-                    DownloadProgressBanner(fileName: entry.name, progress: prog) {
-                        downloadTask?.cancel()
-                        downloadProgress = nil
-                    }
-                    .padding(.bottom, 28)
-                }
-                if let err = errorToast {
-                    Text(err)
-                        .font(.caption)
+        VStack(spacing: 0) {
+            // Dedicated non-overlapping top header bar (above AVPlayerViewController's AirPlay/Volume controls!)
+            HStack(spacing: 12) {
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.body.weight(.semibold))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .liquidGlassCapsule(interactive: false)
-                        .padding(.bottom, 24)
+                        .frame(width: 36, height: 36)
+                        .background(Color.white.opacity(0.14), in: Circle())
+                }
+                .buttonStyle(.plain)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(entry.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text(formatByteCount(entry.size))
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.68))
+                }
+
+                Spacer(minLength: 8)
+
+                Button { startDownload() } label: {
+                    Image(systemName: "square.and.arrow.down")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .background(Color.white.opacity(0.14), in: Circle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(Color.black.opacity(0.96))
+
+            ZStack {
+                Color.black
+
+                if let player {
+                    VideoPlayer(player: player)
+                } else {
+                    ProgressView("正在缓冲视频...")
+                        .tint(.white)
+                        .foregroundStyle(.white)
+                }
+
+                if let playbackError {
+                    VStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.largeTitle)
+                            .foregroundStyle(.orange)
+                        Text("视频无法播放")
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                        Text(playbackError)
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.8))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 24)
+                    }
+                    .padding(20)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+                    .padding(24)
+                }
+
+                VStack(spacing: 8) {
+                    Spacer()
+                    if let prog = downloadProgress {
+                        DownloadProgressBanner(fileName: entry.name, progress: prog) {
+                            downloadTask?.cancel()
+                            downloadProgress = nil
+                        }
+                        .padding(.bottom, 14)
+                    }
+                    if let err = errorToast {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Color.black.opacity(0.75), in: Capsule())
+                            .padding(.bottom, 14)
+                    }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .background(Color.black.ignoresSafeArea())
         .onAppear {
+            guard player == nil else { return }
             let p = makeAuthenticatedAVPlayer(entry: entry, drive: drive)
+            if let item = p.currentItem {
+                statusObservation = item.observe(\.status, options: [.new]) { it, _ in
+                    if it.status == .failed {
+                        let raw = it.error?.localizedDescription ?? "播放失败"
+                        DispatchQueue.main.async {
+                            if raw.localizedCaseInsensitiveContains("plf_invalid") || entry.id.hasPrefix("/夸克") {
+                                playbackError = "若夸克网盘报错 plf_invalid，通常是因为夸克 Cookie 过期或该存储开启了已失效的转码直链参数。请在「设置 → 管理本机存储」更新夸克 Cookie 并关闭转码直链后重试。\n\n原始错误：\(raw)"
+                            } else {
+                                playbackError = raw
+                            }
+                        }
+                    }
+                }
+            }
             player = p
             p.play()
         }
         .onDisappear {
+            statusObservation?.invalidate()
+            statusObservation = nil
             player?.pause()
             player = nil
             downloadTask?.cancel()
@@ -133,7 +179,7 @@ struct DirectVideoPlayerSheet: View {
     }
 }
 
-// MARK: - Apple Photos-Grade Lightbox (UIPageViewController + UIScrollView Pinch Zoom + EXIF Inspector)
+// MARK: - OneDrive-Inspired Photo Viewer (Swipe Pager + Pinch Zoom + Bottom Thumbnail Filmstrip + Top-Right Actions)
 
 struct PhotoPagerSheet: View {
     let items: [PhotoAssetRecord]
@@ -143,7 +189,6 @@ struct PhotoPagerSheet: View {
     var onUpdateExif: ((String, ExifInfo) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.horizontalSizeClass) private var sizeClass
 
     @State private var currentIndex: Int
     @State private var showHUD = true
@@ -161,11 +206,12 @@ struct PhotoPagerSheet: View {
          onToggleFavorite: ((String, Bool) -> Void)? = nil,
          onUpdateExif: ((String, ExifInfo) -> Void)? = nil) {
         self.items = items
-        self.initialIndex = max(0, min(initialIndex, max(0, items.count - 1)))
+        let clamped = max(0, min(initialIndex, max(0, items.count - 1)))
+        self.initialIndex = clamped
         self.drive = drive
         self.onToggleFavorite = onToggleFavorite
         self.onUpdateExif = onUpdateExif
-        _currentIndex = State(initialValue: max(0, min(initialIndex, max(0, items.count - 1))))
+        _currentIndex = State(initialValue: clamped)
     }
 
     private var current: PhotoAssetRecord? {
@@ -183,130 +229,165 @@ struct PhotoPagerSheet: View {
         return exifOverrides[c.id] ?? c.exif
     }
 
+    private var useSideInspector: Bool {
+        UIDevice.current.userInterfaceIdiom == .pad
+    }
+
     var body: some View {
         HStack(spacing: 0) {
-            ZStack {
-                Color.black.ignoresSafeArea()
-
-                if !items.isEmpty {
-                    NativePhotoPager(
-                        items: items,
-                        currentIndex: $currentIndex,
-                        drive: drive,
-                        playLivePhoto: $playLivePhoto,
-                        onSingleTap: {
-                            withAnimation(.easeInOut(duration: 0.2)) { showHUD.toggle() }
-                        },
-                        onPullDownDismiss: { dismiss() }
-                    )
-                    .ignoresSafeArea()
-                }
-
-                // Floating Liquid Glass HUD Overlay
+            VStack(spacing: 0) {
+                // OneDrive-style Clean Top Bar: Close | Date & Time | Download / Share / Info
                 if showHUD, let current {
-                    VStack {
-                        // Top bar
-                        HStack(spacing: 10) {
-                            Button { dismiss() } label: {
-                                Image(systemName: "xmark")
-                                    .font(.body.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 40, height: 40)
-                                    .liquidGlassCircle()
-                            }
+                    HStack(spacing: 10) {
+                        Button { dismiss() } label: {
+                            Image(systemName: "xmark")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 36, height: 36)
+                        }
+                        .buttonStyle(.plain)
 
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(current.name)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .lineLimit(1)
-                                Text("\(currentIndex + 1) / \(items.count) · \(Self.dateText(currentExif.takenAt ?? current.takenAt))")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.white.opacity(0.8))
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
-                            .liquidGlassCapsule(interactive: false)
+                        Spacer(minLength: 4)
 
-                            Spacer()
+                        VStack(spacing: 1) {
+                            Text(Self.headerDateText(currentExif.takenAt ?? current.takenAt))
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            Text(Self.headerTimeText(currentExif.takenAt ?? current.takenAt, index: currentIndex, total: items.count))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.68))
+                        }
+
+                        Spacer(minLength: 4)
+
+                        HStack(spacing: 6) {
+                            Button { startDownload(for: current) } label: {
+                                Image(systemName: "square.and.arrow.down")
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 34, height: 34)
+                            }
+                            .buttonStyle(.plain)
 
                             Button {
-                                withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
+                                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
                                     showInspector.toggle()
                                 }
                                 loadExifIfNeeded(for: current)
                             } label: {
                                 Image(systemName: showInspector ? "info.circle.fill" : "info.circle")
-                                    .font(.body.weight(.semibold))
+                                    .font(.body.weight(.medium))
                                     .foregroundStyle(.white)
-                                    .frame(width: 40, height: 40)
-                                    .liquidGlassCircle()
+                                    .frame(width: 34, height: 34)
                             }
+                            .buttonStyle(.plain)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 12)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.black.opacity(0.95))
+                    .transition(.opacity)
+                }
 
+                // Main swipeable photo / video stage
+                ZStack {
+                    Color.black
+                    if !items.isEmpty {
+                        NativePhotoPager(
+                            items: items,
+                            currentIndex: $currentIndex,
+                            drive: drive,
+                            playLivePhoto: $playLivePhoto,
+                            onSingleTap: {
+                                withAnimation(.easeInOut(duration: 0.2)) { showHUD.toggle() }
+                            },
+                            onPullDownDismiss: { dismiss() }
+                        )
+                    }
+
+                    VStack {
                         Spacer()
-
-                        if let prog = downloadProgress {
+                        if let prog = downloadProgress, let current {
                             DownloadProgressBanner(fileName: current.name, progress: prog) {
                                 downloadTask?.cancel()
                                 downloadProgress = nil
                             }
                             .padding(.bottom, 10)
                         }
-
                         if let msg = toastMessage {
                             Text(msg)
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .liquidGlassCapsule(interactive: false)
-                                .padding(.bottom, 8)
+                                .padding(.vertical, 7)
+                                .background(Color.white.opacity(0.18), in: Capsule())
+                                .padding(.bottom, 10)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                // OneDrive-style Bottom Thumbnail Filmstrip + Quick Action Icons
+                if showHUD, let current {
+                    VStack(spacing: 10) {
+                        if items.count > 1 {
+                            thumbnailFilmstrip
                         }
 
-                        // Bottom Liquid Glass Action Dock
-                        HStack(spacing: 22) {
+                        HStack {
+                            Spacer()
                             Button { toggleFavorite(for: current) } label: {
                                 Image(systemName: currentIsFavorite ? "heart.fill" : "heart")
                                     .font(.title3)
-                                    .foregroundStyle(currentIsFavorite ? Color.pink : Color.white)
+                                    .foregroundStyle(currentIsFavorite ? Color.pink : Color.white.opacity(0.9))
+                                    .frame(width: 44, height: 36)
                             }
+                            Spacer()
 
                             if current.isLivePhoto && current.pairedVideoEntry != nil {
                                 Button { playLivePhoto.toggle() } label: {
-                                    Label(playLivePhoto ? "照片" : "实况", systemImage: "livephoto")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(playLivePhoto ? Color.yellow : Color.white)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(Color.white.opacity(playLivePhoto ? 0.22 : 0.10), in: Capsule())
+                                    Image(systemName: "livephoto")
+                                        .font(.title3)
+                                        .foregroundStyle(playLivePhoto ? Color.yellow : Color.white.opacity(0.9))
+                                        .frame(width: 44, height: 36)
                                 }
+                                Spacer()
                             }
 
+                            Button { copyDirectLink(for: current) } label: {
+                                Image(systemName: "link")
+                                    .font(.title3)
+                                    .foregroundStyle(Color.white.opacity(0.9))
+                                    .frame(width: 44, height: 36)
+                            }
+                            Spacer()
+
                             Button {
-                                withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
+                                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
                                     showInspector.toggle()
                                 }
                                 loadExifIfNeeded(for: current)
                             } label: {
-                                Image(systemName: "camera.aperture")
+                                Image(systemName: "ellipsis")
                                     .font(.title3)
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(Color.white.opacity(0.9))
+                                    .frame(width: 44, height: 36)
                             }
+                            Spacer()
 
                             Button { startDownload(for: current) } label: {
                                 Image(systemName: "square.and.arrow.down")
                                     .font(.title3)
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(Color.white.opacity(0.9))
+                                    .frame(width: 44, height: 36)
                             }
+                            Spacer()
                         }
-                        .padding(.horizontal, 24)
-                        .padding(.vertical, 12)
-                        .liquidGlassCapsule()
-                        .padding(.bottom, 18)
+                        .padding(.bottom, 4)
                     }
+                    .padding(.top, 8)
+                    .background(Color.black.opacity(0.95))
                     .transition(.opacity)
                 }
             }
@@ -317,37 +398,44 @@ struct PhotoPagerSheet: View {
                 }
             }
 
-            // On iPad mini / unfolded iPhone Duo (.regular width), show EXIF inspector side-by-side!
-            if showInspector && sizeClass == .regular, let current {
+            if showInspector && useSideInspector, let current {
                 PhotoInspectorContent(
                     record: current,
                     exif: currentExif,
+                    isFavorite: currentIsFavorite,
                     isLoadingExif: isFetchingExif,
+                    onToggleFavorite: { toggleFavorite(for: current) },
                     onCopyLink: { copyDirectLink(for: current) },
                     onDownload: { startDownload(for: current) },
                     onClose: { withAnimation { showInspector = false } }
                 )
                 .frame(width: 340)
-                .background(.regularMaterial)
+                .background(Color(uiColor: .secondarySystemGroupedBackground))
                 .transition(.move(edge: .trailing))
             }
         }
+        .background(Color.black.ignoresSafeArea())
         .sheet(isPresented: Binding(
-            get: { showInspector && sizeClass != .regular },
+            get: { showInspector && !useSideInspector },
             set: { showInspector = $0 }
         )) {
             if let current {
                 PhotoInspectorContent(
                     record: current,
                     exif: currentExif,
+                    isFavorite: currentIsFavorite,
                     isLoadingExif: isFetchingExif,
+                    onToggleFavorite: { toggleFavorite(for: current) },
                     onCopyLink: { copyDirectLink(for: current) },
-                    onDownload: { startDownload(for: current) },
+                    onDownload: {
+                        showInspector = false
+                        startDownload(for: current)
+                    },
                     onClose: { showInspector = false }
                 )
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
-                .presentationBackground(.ultraThinMaterial)
+                .presentationBackground(Color(red: 0.13, green: 0.13, blue: 0.14))
             }
         }
         .sheet(item: $shareItem) { item in
@@ -355,6 +443,54 @@ struct PhotoPagerSheet: View {
         }
         .onDisappear {
             downloadTask?.cancel()
+        }
+    }
+
+    private var thumbnailFilmstrip: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 4) {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { idx, rec in
+                        let isSelected = idx == currentIndex
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                currentIndex = idx
+                            }
+                            UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+                        } label: {
+                            ZStack(alignment: .bottomTrailing) {
+                                RemoteThumbImage(item: rec.entry, drive: drive, allowFull: false, contentMode: .fill)
+                                    .frame(width: isSelected ? 52 : 42, height: 48)
+                                    .clipped()
+                                    .opacity(isSelected ? 1.0 : 0.55)
+                                if rec.isVideo {
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 8))
+                                        .foregroundStyle(.white)
+                                        .padding(3)
+                                }
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(isSelected ? Color.white : Color.clear, lineWidth: 2)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .id(idx)
+                    }
+                }
+                .padding(.horizontal, 14)
+            }
+            .frame(height: 52)
+            .onAppear {
+                proxy.scrollTo(currentIndex, anchor: .center)
+            }
+            .onChange(of: currentIndex) { _, newIdx in
+                withAnimation(.easeOut(duration: 0.2)) {
+                    proxy.scrollTo(newIdx, anchor: .center)
+                }
+            }
         }
     }
 
@@ -421,11 +557,18 @@ struct PhotoPagerSheet: View {
         }
     }
 
-    private static func dateText(_ date: Date) -> String {
+    private static func headerDateText(_ date: Date) -> String {
         guard date.timeIntervalSince1970 > 0 else { return "未知日期" }
         let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd HH:mm"
+        f.dateFormat = "yyyy年M月d日"
         return f.string(from: date)
+    }
+
+    private static func headerTimeText(_ date: Date, index: Int, total: Int) -> String {
+        guard date.timeIntervalSince1970 > 0 else { return "\(index + 1) / \(total)" }
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return "\(f.string(from: date)) · \(index + 1)/\(total)"
     }
 }
 
@@ -445,7 +588,7 @@ private struct NativePhotoPager: UIViewControllerRepresentable {
         let pager = UIPageViewController(
             transitionStyle: .scroll,
             navigationOrientation: .horizontal,
-            options: [.interPageSpacing: 18]
+            options: [.interPageSpacing: 16]
         )
         pager.view.backgroundColor = .black
         pager.dataSource = context.coordinator
@@ -465,7 +608,7 @@ private struct NativePhotoPager: UIViewControllerRepresentable {
             } else if items.indices.contains(currentIndex) {
                 let dir: UIPageViewController.NavigationDirection = currentIndex > active.index ? .forward : .reverse
                 let vc = context.coordinator.makePage(at: currentIndex)
-                pager.setViewControllers([vc], direction: dir, animated: true)
+                pager.setViewControllers([vc], direction: dir, animated: false)
             }
         }
     }
@@ -503,7 +646,6 @@ private struct NativePhotoPager: UIViewControllerRepresentable {
     }
 }
 
-/// Single slide inside UIPageViewController: supports UIScrollView 1x–5x pinch zoom, double-tap zoom, pull-down dismiss, Live Photo & Video.
 private final class PhotoSlideViewController: UIViewController, UIScrollViewDelegate, UIGestureRecognizerDelegate {
     let index: Int
     let record: PhotoAssetRecord
@@ -535,12 +677,7 @@ private final class PhotoSlideViewController: UIViewController, UIScrollViewDele
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
-
-        if record.isVideo {
-            setupVideoSlide()
-        } else {
-            setupPhotoSlide()
-        }
+        if record.isVideo { setupVideoSlide() } else { setupPhotoSlide() }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -627,13 +764,11 @@ private final class PhotoSlideViewController: UIViewController, UIScrollViewDele
         spinner.startAnimating()
         loadTask = Task { [weak self] in
             guard let self else { return }
-            // Step 1: instant cached thumbnail placeholder while high-res loads
             if let thumb = try? await Images.shared.loadThumb(record.entry, drive: drive, allowFull: false) {
                 await MainActor.run {
                     if self.imageView.image == nil { self.imageView.image = thumb }
                 }
             }
-            // Step 2: full high-resolution decode (up to 2800px, 48 MiB cap)
             do {
                 let full = try await Images.shared.loadFullImage(record.entry, drive: drive)
                 await MainActor.run {
@@ -741,84 +876,103 @@ private final class PhotoSlideViewController: UIViewController, UIScrollViewDele
     }
 }
 
-// MARK: - EXIF & GPS Metadata Inspector View
+// MARK: - OneDrive-Style Quick Action + EXIF & GPS Details Sheet
 
 private struct PhotoInspectorContent: View {
     let record: PhotoAssetRecord
     let exif: ExifInfo
+    let isFavorite: Bool
     let isLoadingExif: Bool
+    let onToggleFavorite: () -> Void
     let onCopyLink: () -> Void
     let onDownload: () -> Void
     let onClose: () -> Void
 
     var body: some View {
-        NavigationStack {
-            List {
-                Section("文件信息") {
-                    LabeledContent("文件名", value: record.name)
-                    LabeledContent("类型", value: record.isLivePhoto ? "实况照片 (Live Photo)" : (record.isVideo ? "视频" : "照片"))
-                    LabeledContent("大小", value: formatByteCount(record.size))
-                    LabeledContent("拍摄时间", value: formatDate(exif.takenAt ?? record.takenAt))
-                    if let res = exif.resolutionText {
-                        LabeledContent("分辨率", value: res)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                // OneDrive-style 4 quick action tiles row
+                HStack(spacing: 10) {
+                    quickTile(icon: isFavorite ? "heart.fill" : "heart", title: isFavorite ? "已收藏" : "收藏", tint: isFavorite ? .pink : .white, action: onToggleFavorite)
+                    quickTile(icon: "square.and.arrow.down", title: "下载", tint: .white, action: onDownload)
+                    quickTile(icon: "link", title: "复制直链", tint: .white, action: onCopyLink)
+                    quickTile(icon: "xmark", title: "关闭", tint: .white.opacity(0.8), action: onClose)
+                }
+
+                // File & EXIF details
+                VStack(alignment: .leading, spacing: 12) {
+                    detailRow("文件名", record.name)
+                    detailRow("类型", record.isLivePhoto ? "实况照片 (Live Photo)" : (record.isVideo ? "视频" : "照片"))
+                    detailRow("文件大小", formatByteCount(record.size))
+                    detailRow("拍摄时间", formatDate(exif.takenAt ?? record.takenAt))
+                    if let res = exif.resolutionText { detailRow("分辨率", res) }
+                    if isLoadingExif {
+                        HStack(spacing: 8) {
+                            ProgressView().tint(.white).controlSize(.small)
+                            Text("正在按需读取 96 KB 头部 EXIF...")
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.7))
+                        }
+                    } else {
+                        if let cam = exif.cameraSummary { detailRow("相机", cam) }
+                        if let lens = exif.lensModel, !lens.isEmpty { detailRow("镜头", lens) }
+                        if let exp = exif.exposureSummary { detailRow("曝光参数", exp) }
+                    }
+                    if let lat = exif.gpsLatitude, let lon = exif.gpsLongitude {
+                        detailRow("GPS 坐标", String(format: "%.5f, %.5f", lat, lon))
+                        Button {
+                            if let url = URL(string: "https://maps.apple.com/?ll=\(lat),\(lon)&q=\(record.name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "Photo")") {
+                                UIApplication.shared.open(url)
+                            }
+                        } label: {
+                            Label("在 Apple 地图中查看位置", systemImage: "map.fill")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.cyan)
+                        }
                     }
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("云端路径").font(.caption).foregroundStyle(.secondary)
-                        Text(record.remotePath).font(.caption.monospaced()).textSelection(.enabled)
+                        Text("云端路径").font(.caption).foregroundStyle(.white.opacity(0.55))
+                        Text(record.remotePath)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.white.opacity(0.85))
+                            .textSelection(.enabled)
                     }
                 }
-
-                if !record.isVideo {
-                    Section("拍摄与 EXIF 参数") {
-                        if isLoadingExif {
-                            HStack(spacing: 10) {
-                                ProgressView()
-                                Text("正在按需读取 96 KB 头部 EXIF...")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                            }
-                        } else if exif.cameraSummary == nil && exif.exposureSummary == nil && exif.lensModel == nil {
-                            Text("该文件未包含相机 EXIF 拍摄信息")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            if let cam = exif.cameraSummary { LabeledContent("相机", value: cam) }
-                            if let lens = exif.lensModel, !lens.isEmpty { LabeledContent("镜头", value: lens) }
-                            if let exp = exif.exposureSummary { LabeledContent("曝光参数", value: exp) }
-                        }
-                    }
-
-                    if let lat = exif.gpsLatitude, let lon = exif.gpsLongitude {
-                        Section("拍摄地点 (GPS)") {
-                            LabeledContent("坐标", value: String(format: "%.5f, %.5f", lat, lon))
-                            Button {
-                                if let url = URL(string: "https://maps.apple.com/?ll=\(lat),\(lon)&q=\(record.name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "Photo")") {
-                                    UIApplication.shared.open(url)
-                                }
-                            } label: {
-                                Label("在 Apple 地图中查看位置", systemImage: "map.fill")
-                            }
-                        }
-                    }
-                }
-
-                Section("操作") {
-                    Button(action: onDownload) {
-                        Label("下载并保存 / 共享原文件", systemImage: "square.and.arrow.down")
-                    }
-                    Button(action: onCopyLink) {
-                        Label("复制当前访问直链", systemImage: "link")
-                    }
-                }
+                .padding(14)
+                .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
-            .scrollContentBackground(.hidden)
-            .navigationTitle("照片详细信息")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成", action: onClose)
-                }
+            .padding(16)
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func quickTile(icon: String, title: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.title3)
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.9))
             }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .background(Color.white.opacity(0.11), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func detailRow(_ title: String, _ value: String) -> some View {
+        HStack(alignment: .top) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.55))
+            Spacer(minLength: 12)
+            Text(value)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.trailing)
         }
     }
 

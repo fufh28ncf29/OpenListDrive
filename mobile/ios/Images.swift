@@ -73,14 +73,16 @@ actor Images {
     private let cache = NSCache<NSString, UIImage>()
     private var active = 0
     private var videoActive = 0
+    private var failedUntil: [String: Date] = [:]
 
     init() {
-        cache.totalCostLimit = 32 * 1024 * 1024
-        cache.countLimit = 180
+        cache.totalCostLimit = 24 * 1024 * 1024
+        cache.countLimit = 120
     }
 
     func clear() {
         cache.removeAllObjects()
+        failedUntil.removeAll()
     }
 
     private func diskKey(for item: Entry, siteID: String) -> String {
@@ -91,6 +93,10 @@ actor Images {
         let key = diskKey(for: item, siteID: drive.siteID)
         if let mem = cache.object(forKey: key as NSString) { return mem }
 
+        if let until = failedUntil[key], until > Date() {
+            throw DriveError("缩略图暂时不可用")
+        }
+
         if let diskData = await MobileDatabase.shared.loadThumbData(forKey: key),
            let diskImg = UIImage(data: diskData) {
             storeInMemory(diskImg, key: key)
@@ -98,7 +104,12 @@ actor Images {
         }
 
         if item.video {
-            return try await loadVideoThumb(item, drive: drive, cacheKey: key, budgetMB: budgetMB)
+            do {
+                return try await loadVideoThumb(item, drive: drive, cacheKey: key, budgetMB: budgetMB)
+            } catch {
+                failedUntil[key] = Date().addingTimeInterval(90)
+                throw error
+            }
         }
 
         while active >= 3 { try await Task.sleep(nanoseconds: 45_000_000) }
@@ -138,7 +149,7 @@ actor Images {
     }
 
     private func loadVideoThumb(_ item: Entry, drive: Drive, cacheKey: String, budgetMB: Int) async throws -> UIImage {
-        while videoActive >= 2 { try await Task.sleep(nanoseconds: 80_000_000) }
+        while videoActive >= 1 { try await Task.sleep(nanoseconds: 100_000_000) }
         videoActive += 1
         defer { videoActive -= 1 }
         try Task.checkCancellation()

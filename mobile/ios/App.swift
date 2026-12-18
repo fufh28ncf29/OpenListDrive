@@ -141,10 +141,18 @@ private struct RootShellView: View {
     @State private var showAddRemote = false
     @State private var exportItem: ShareItem?
 
+    private var useSplitSidebar: Bool {
+        if UIDevice.current.userInterfaceIdiom == .pad { return true }
+        // Only enable sidebar on truly wide foldable displays (unfolded iPhone Duo),
+        // NEVER when rotating a standard iPhone Pro Max to landscape (prevents dismissing video player & resetting scroll!).
+        let bounds = UIScreen.main.bounds
+        return min(bounds.width, bounds.height) >= 600
+    }
+
     var body: some View {
         Group {
             if let drive = session.activeDrive {
-                if sizeClass == .regular {
+                if useSplitSidebar {
                     // Adaptive Split View for iPad mini & unfolded iPhone Duo!
                     NavigationSplitView {
                         List(AppTab.allCases, selection: Binding<AppTab?>(

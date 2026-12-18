@@ -1,6 +1,18 @@
 import SwiftUI
 import UIKit
 
+enum BatchTransferMode: String, Identifiable {
+    case copy = "复制"
+    case move = "移动"
+    var id: String { rawValue }
+}
+
+struct PendingTransfer: Identifiable {
+    let id = UUID()
+    let mode: BatchTransferMode
+    let names: [String]
+}
+
 struct FileBrowserView: View {
     let drive: Drive
     let path: String
@@ -10,20 +22,30 @@ struct FileBrowserView: View {
     @AppStorage("fileSortOption") private var sortOptionRaw: String = FileSortOption.name.rawValue
     @AppStorage("fileSortDescending") private var sortDescending: Bool = false
     @AppStorage("hideSidecars") private var hideSidecars: Bool = true
+    @AppStorage("autoVideoThumb") private var autoVideoThumb: Bool = true
     @AppStorage("thumbBudgetMB") private var thumbBudgetMB: Int = 256
     @AppStorage("allowFullThumb") private var allowFullThumb: Bool = true
-
-    @Environment(\.horizontalSizeClass) private var sizeClass
 
     @State private var rawEntries: [Entry] = []
     @State private var total = 0
     @State private var nextPage = 1
     @State private var isLoading = false
+    @State private var hasLoadedOnce = false
     @State private var errorMessage: String?
 
     @State private var searchText = ""
     @State private var serverSearchResults: [Entry]?
     @State private var isSearchingServer = false
+
+    // Multi-select & cross-cloud Copy / Move / Delete state
+    @State private var isSelecting = false
+    @State private var selectedIDs: Set<String> = []
+    @State private var pendingTransfer: PendingTransfer?
+    @State private var showDeleteConfirm = false
+    @State private var isMutating = false
+
+    // Scroll restoration (remembers the exact folder/file tapped!)
+    @State private var lastOpenedEntryID: String?
 
     @State private var playingVideo: Entry?
     @State private var photoLaunch: PhotoLaunch?
@@ -75,58 +97,73 @@ struct FileBrowserView: View {
     }
 
     private var gridColumns: [GridItem] {
-        let minWidth: CGFloat = sizeClass == .regular ? 168 : 152
+        let minWidth: CGFloat = UIDevice.current.userInterfaceIdiom == .pad ? 168 : 152
         return [GridItem(.adaptive(minimum: minWidth), spacing: 12)]
+    }
+
+    private var selectedEntries: [Entry] {
+        displayedEntries.filter { selectedIDs.contains($0.id) }
     }
 
     var body: some View {
         ZStack {
             AmbientGlassBackdrop()
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    // Header status & sidecar summary pill
-                    headerStrip
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        headerStrip
 
-                    if let err = errorMessage {
-                        errorCard(err)
-                    } else if displayedEntries.isEmpty && !isLoading {
-                        emptyFolderCard
-                    } else if viewMode == "grid" {
-                        gridContent
-                    } else {
-                        listContent
-                    }
-
-                    if rawEntries.count < total && serverSearchResults == nil {
-                        Button {
-                            Task { await loadPage(refresh: false) }
-                        } label: {
-                            HStack(spacing: 8) {
-                                if isLoading { ProgressView().controlSize(.small) }
-                                Text("加载更多（已显示 \(rawEntries.count) / \(total)）")
-                                    .font(.subheadline.weight(.medium))
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .liquidGlassCapsule()
+                        if let err = errorMessage {
+                            errorCard(err)
+                        } else if displayedEntries.isEmpty && !isLoading {
+                            emptyFolderCard
+                        } else if viewMode == "grid" {
+                            gridContent
+                        } else {
+                            listContent
                         }
-                        .buttonStyle(.plain)
-                        .padding(.horizontal, 16)
-                        .padding(.top, 4)
+
+                        if rawEntries.count < total && serverSearchResults == nil {
+                            Button {
+                                Task { await loadPage(refresh: false) }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    if isLoading { ProgressView().controlSize(.small) }
+                                    Text("加载更多（已显示 \(rawEntries.count) / \(total)）")
+                                        .font(.subheadline.weight(.medium))
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .liquidGlassCapsule()
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 4)
+                        }
+                    }
+                    .padding(.vertical, 10)
+                    .padding(.bottom, isSelecting ? 116 : 84)
+                }
+                .refreshable {
+                    serverSearchResults = nil
+                    await loadPage(refresh: true)
+                }
+                .onAppear {
+                    if let targetID = lastOpenedEntryID {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                            scrollProxy.scrollTo(targetID, anchor: .center)
+                        }
                     }
                 }
-                .padding(.vertical, 10)
-                .padding(.bottom, 84)
-            }
-            .refreshable {
-                serverSearchResults = nil
-                await loadPage(refresh: true)
             }
 
-            // Floating download / toast HUD
+            // Floating HUDs: Multi-select action dock, download progress, toast
             VStack(spacing: 10) {
                 Spacer()
+                if isSelecting {
+                    multiSelectActionBar
+                }
                 if let prog = downloadProgress {
                     DownloadProgressBanner(fileName: downloadFileName, progress: prog) {
                         downloadTask?.cancel()
@@ -140,10 +177,20 @@ struct FileBrowserView: View {
                         .padding(.vertical, 9)
                         .liquidGlassCapsule(interactive: false)
                 }
+                if isMutating {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在提交云端操作...")
+                            .font(.caption.weight(.medium))
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .liquidGlassCapsule(interactive: false)
+                }
             }
-            .padding(.bottom, 16)
+            .padding(.bottom, 14)
         }
-        .navigationTitle(folderTitle)
+        .navigationTitle(isSelecting ? "已选 \(selectedIDs.count) 项" : folderTitle)
         .navigationBarTitleDisplayMode(path == "/" ? .large : .inline)
         .searchable(text: $searchText, prompt: "筛选当前目录或云端搜索")
         .onSubmit(of: .search) {
@@ -154,59 +201,68 @@ struct FileBrowserView: View {
         }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                // Grid / List instant toggle
-                Button {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                        viewMode = (viewMode == "grid") ? "list" : "grid"
+                Button(isSelecting ? "完成" : "选择") {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        isSelecting.toggle()
+                        if !isSelecting { selectedIDs.removeAll() }
                     }
-                } label: {
-                    Image(systemName: viewMode == "grid" ? "list.bullet" : "square.grid.2x2")
                 }
 
-                // Sort & Folder Options Menu
-                Menu {
-                    Section("排序方式") {
-                        ForEach(FileSortOption.allCases) { opt in
-                            Button {
-                                if sortOption == opt {
-                                    sortDescending.toggle()
-                                } else {
-                                    sortOptionRaw = opt.rawValue
-                                    sortDescending = (opt == .modified || opt == .size)
+                if !isSelecting {
+                    Button {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            viewMode = (viewMode == "grid") ? "list" : "grid"
+                        }
+                    } label: {
+                        Image(systemName: viewMode == "grid" ? "list.bullet" : "square.grid.2x2")
+                    }
+
+                    Menu {
+                        Section("排序方式") {
+                            ForEach(FileSortOption.allCases) { opt in
+                                Button {
+                                    if sortOption == opt {
+                                        sortDescending.toggle()
+                                    } else {
+                                        sortOptionRaw = opt.rawValue
+                                        sortDescending = (opt == .modified || opt == .size)
+                                    }
+                                } label: {
+                                    let suffix = sortOption == opt ? (sortDescending ? " ↓" : " ↑") : ""
+                                    Label(opt.rawValue + suffix, systemImage: sortOption == opt ? "checkmark" : "arrow.up.arrow.down")
                                 }
-                            } label: {
-                                let suffix = sortOption == opt ? (sortDescending ? " ↓" : " ↑") : ""
-                                Label(opt.rawValue + suffix, systemImage: sortOption == opt ? "checkmark" : "arrow.up.arrow.down")
                             }
                         }
-                    }
 
-                    Section("视图与附属文件") {
-                        Toggle(isOn: $hideSidecars) {
-                            Label("智能隐藏视频 NFO / 海报 / Thumb", systemImage: "eye.slash")
-                        }
-                    }
-
-                    Section("当前目录操作") {
-                        if path != "/" {
-                            Button {
-                                setAsPhotoAlbum(path)
-                            } label: {
-                                Label(albumRoot == path ? "已是时光相册目录" : "将当前目录设为时光相册", systemImage: "photo.on.rectangle")
+                        Section("缩略图与附属文件") {
+                            Toggle(isOn: $hideSidecars) {
+                                Label("自动隐藏视频 NFO / 海报 / Thumb", systemImage: "eye.slash")
+                            }
+                            Toggle(isOn: $autoVideoThumb) {
+                                Label("无海报时自动提取视频帧缩略图", systemImage: "film")
                             }
                         }
-                        Button {
-                            Task { await loadPage(refresh: true) }
-                        } label: {
-                            Label("强制刷新云端列表", systemImage: "arrow.clockwise")
+
+                        Section("当前目录操作") {
+                            if path != "/" {
+                                Button { setAsPhotoAlbum(path) } label: {
+                                    Label(albumRoot == path ? "已是时光相册目录" : "将当前目录设为时光相册", systemImage: "photo.on.rectangle")
+                                }
+                            }
+                            Button { Task { await loadPage(refresh: true) } } label: {
+                                Label("强制刷新云端列表", systemImage: "arrow.clockwise")
+                            }
                         }
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down.circle")
                     }
-                } label: {
-                    Image(systemName: "arrow.up.arrow.down.circle")
                 }
             }
         }
         .task(id: "\(drive.siteID)|\(path)") {
+            // Only perform initial load once per view lifetime so popping back from a subfolder NEVER wipes & resets scroll!
+            guard !hasLoadedOnce else { return }
+            hasLoadedOnce = true
             await initialLoad()
         }
         .onDisappear {
@@ -225,6 +281,22 @@ struct FileBrowserView: View {
         .sheet(item: $shareItem) { item in
             ShareSheet(items: [item.url])
         }
+        .sheet(item: $pendingTransfer) { req in
+            CloudFolderPickerSheet(drive: drive, title: "选择\(req.mode.rawValue)目标目录", initialPath: "/") { dstDir in
+                executeTransfer(mode: req.mode, names: req.names, dstDir: dstDir)
+            }
+        }
+        .confirmationDialog(
+            "确认删除已选的 \(selectedIDs.count) 项？",
+            isPresented: $showDeleteConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("永久删除", role: .destructive) {
+                let names = selectedEntries.map(\.name)
+                executeDelete(names: names)
+            }
+            Button("取消", role: .cancel) {}
+        }
         .sheet(item: $detailEntry) { entry in
             FileDetailSheet(
                 entry: entry,
@@ -242,6 +314,56 @@ struct FileBrowserView: View {
             .presentationDragIndicator(.visible)
             .presentationBackground(.ultraThinMaterial)
         }
+    }
+
+    // MARK: - Multi-Select Bottom Bar
+
+    private var multiSelectActionBar: some View {
+        HStack(spacing: 10) {
+            Button {
+                if selectedIDs.count == displayedEntries.count {
+                    selectedIDs.removeAll()
+                } else {
+                    selectedIDs = Set(displayedEntries.map(\.id))
+                }
+            } label: {
+                Text(selectedIDs.count == displayedEntries.count ? "全不选" : "全选")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+
+            Button {
+                let names = selectedEntries.map(\.name)
+                if !names.isEmpty { pendingTransfer = PendingTransfer(mode: .copy, names: names) }
+            } label: {
+                Label("复制", systemImage: "doc.on.doc")
+                    .font(.caption.weight(.semibold))
+            }
+            .disabled(selectedIDs.isEmpty)
+
+            Button {
+                let names = selectedEntries.map(\.name)
+                if !names.isEmpty { pendingTransfer = PendingTransfer(mode: .move, names: names) }
+            } label: {
+                Label("移动", systemImage: "folder.badge.gearshape")
+                    .font(.caption.weight(.semibold))
+            }
+            .disabled(selectedIDs.isEmpty)
+
+            Button(role: .destructive) {
+                if !selectedIDs.isEmpty { showDeleteConfirm = true }
+            } label: {
+                Label("删除", systemImage: "trash")
+                    .font(.caption.weight(.semibold))
+            }
+            .disabled(selectedIDs.isEmpty)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        .liquidGlassCapsule()
+        .padding(.horizontal, 18)
     }
 
     // MARK: - Subviews
@@ -287,7 +409,7 @@ struct FileBrowserView: View {
                         .font(.caption2)
                         .foregroundStyle(.tint)
                     Text(hideSidecars
-                         ? "已为视频自动加载海报封面并隐藏 \(analysis.hiddenCount) 个 NFO/Thumb 附属文件"
+                         ? "已用海报作为视频封面并隐藏 \(analysis.hiddenCount) 个 NFO/Poster/Thumb 文件"
                          : "当前已显示全部 \(analysis.hiddenCount) 个附属文件")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -308,37 +430,64 @@ struct FileBrowserView: View {
     private var gridContent: some View {
         LazyVGrid(columns: gridColumns, spacing: 12) {
             ForEach(displayedEntries) { entry in
-                if entry.is_dir {
-                    NavigationLink {
-                        FileBrowserView(drive: drive, path: entry.id, albumRoot: $albumRoot)
-                    } label: {
-                        FileGridCard(
-                            entry: entry,
-                            posterEntry: nil,
-                            drive: drive,
-                            isAlbumRoot: albumRoot == entry.id,
-                            allowFull: allowFullThumb,
-                            budgetMB: thumbBudgetMB
-                        )
+                let isChecked = selectedIDs.contains(entry.id)
+                Group {
+                    if isSelecting {
+                        Button { toggleSelection(entry) } label: {
+                            FileGridCard(
+                                entry: entry,
+                                posterEntry: analysis.posterByVideoID[entry.id],
+                                drive: drive,
+                                isAlbumRoot: albumRoot == entry.id,
+                                allowFull: allowFullThumb,
+                                autoVideoThumb: autoVideoThumb,
+                                budgetMB: thumbBudgetMB,
+                                isSelecting: true,
+                                isSelected: isChecked
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    } else if entry.is_dir {
+                        NavigationLink {
+                            FileBrowserView(drive: drive, path: entry.id, albumRoot: $albumRoot)
+                        } label: {
+                            FileGridCard(
+                                entry: entry,
+                                posterEntry: nil,
+                                drive: drive,
+                                isAlbumRoot: albumRoot == entry.id,
+                                allowFull: allowFullThumb,
+                                autoVideoThumb: autoVideoThumb,
+                                budgetMB: thumbBudgetMB,
+                                isSelecting: false,
+                                isSelected: false
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .simultaneousGesture(TapGesture().onEnded { lastOpenedEntryID = entry.id })
+                        .contextMenu { folderContextMenu(for: entry) }
+                    } else {
+                        Button {
+                            lastOpenedEntryID = entry.id
+                            openFile(entry)
+                        } label: {
+                            FileGridCard(
+                                entry: entry,
+                                posterEntry: analysis.posterByVideoID[entry.id],
+                                drive: drive,
+                                isAlbumRoot: false,
+                                allowFull: allowFullThumb,
+                                autoVideoThumb: autoVideoThumb,
+                                budgetMB: thumbBudgetMB,
+                                isSelecting: false,
+                                isSelected: false
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu { fileContextMenu(for: entry) }
                     }
-                    .buttonStyle(.plain)
-                    .contextMenu { folderContextMenu(for: entry) }
-                } else {
-                    Button {
-                        openFile(entry)
-                    } label: {
-                        FileGridCard(
-                            entry: entry,
-                            posterEntry: analysis.posterByVideoID[entry.id],
-                            drive: drive,
-                            isAlbumRoot: false,
-                            allowFull: allowFullThumb,
-                            budgetMB: thumbBudgetMB
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .contextMenu { fileContextMenu(for: entry) }
                 }
+                .id(entry.id)
             }
         }
         .padding(.horizontal, 14)
@@ -347,37 +496,64 @@ struct FileBrowserView: View {
     private var listContent: some View {
         LazyVStack(spacing: 8) {
             ForEach(displayedEntries) { entry in
-                if entry.is_dir {
-                    NavigationLink {
-                        FileBrowserView(drive: drive, path: entry.id, albumRoot: $albumRoot)
-                    } label: {
-                        FileListRow(
-                            entry: entry,
-                            posterEntry: nil,
-                            drive: drive,
-                            isAlbumRoot: albumRoot == entry.id,
-                            allowFull: allowFullThumb,
-                            budgetMB: thumbBudgetMB
-                        )
+                let isChecked = selectedIDs.contains(entry.id)
+                Group {
+                    if isSelecting {
+                        Button { toggleSelection(entry) } label: {
+                            FileListRow(
+                                entry: entry,
+                                posterEntry: analysis.posterByVideoID[entry.id],
+                                drive: drive,
+                                isAlbumRoot: albumRoot == entry.id,
+                                allowFull: allowFullThumb,
+                                autoVideoThumb: autoVideoThumb,
+                                budgetMB: thumbBudgetMB,
+                                isSelecting: true,
+                                isSelected: isChecked
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    } else if entry.is_dir {
+                        NavigationLink {
+                            FileBrowserView(drive: drive, path: entry.id, albumRoot: $albumRoot)
+                        } label: {
+                            FileListRow(
+                                entry: entry,
+                                posterEntry: nil,
+                                drive: drive,
+                                isAlbumRoot: albumRoot == entry.id,
+                                allowFull: allowFullThumb,
+                                autoVideoThumb: autoVideoThumb,
+                                budgetMB: thumbBudgetMB,
+                                isSelecting: false,
+                                isSelected: false
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .simultaneousGesture(TapGesture().onEnded { lastOpenedEntryID = entry.id })
+                        .contextMenu { folderContextMenu(for: entry) }
+                    } else {
+                        Button {
+                            lastOpenedEntryID = entry.id
+                            openFile(entry)
+                        } label: {
+                            FileListRow(
+                                entry: entry,
+                                posterEntry: analysis.posterByVideoID[entry.id],
+                                drive: drive,
+                                isAlbumRoot: false,
+                                allowFull: allowFullThumb,
+                                autoVideoThumb: autoVideoThumb,
+                                budgetMB: thumbBudgetMB,
+                                isSelecting: false,
+                                isSelected: false
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu { fileContextMenu(for: entry) }
                     }
-                    .buttonStyle(.plain)
-                    .contextMenu { folderContextMenu(for: entry) }
-                } else {
-                    Button {
-                        openFile(entry)
-                    } label: {
-                        FileListRow(
-                            entry: entry,
-                            posterEntry: analysis.posterByVideoID[entry.id],
-                            drive: drive,
-                            isAlbumRoot: false,
-                            allowFull: allowFullThumb,
-                            budgetMB: thumbBudgetMB
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .contextMenu { fileContextMenu(for: entry) }
                 }
+                .id(entry.id)
             }
         }
         .padding(.horizontal, 14)
@@ -392,6 +568,22 @@ struct FileBrowserView: View {
         Button { downloadAndShare(entry) } label: {
             Label("下载并保存 / 共享", systemImage: "square.and.arrow.down")
         }
+        Button {
+            pendingTransfer = PendingTransfer(mode: .copy, names: [entry.name])
+        } label: {
+            Label("复制到其他云盘 / 目录...", systemImage: "doc.on.doc")
+        }
+        Button {
+            pendingTransfer = PendingTransfer(mode: .move, names: [entry.name])
+        } label: {
+            Label("移动到其他云盘 / 目录...", systemImage: "folder.badge.gearshape")
+        }
+        Button {
+            isSelecting = true
+            selectedIDs = [entry.id]
+        } label: {
+            Label("多选操作", systemImage: "checkmark.circle")
+        }
         Button { detailEntry = entry } label: {
             Label("查看文件详情", systemImage: "info.circle")
         }
@@ -401,12 +593,27 @@ struct FileBrowserView: View {
         } label: {
             Label("复制访问直链", systemImage: "link")
         }
+        Button(role: .destructive) {
+            executeDelete(names: [entry.name])
+        } label: {
+            Label("删除", systemImage: "trash")
+        }
     }
 
     @ViewBuilder
     private func folderContextMenu(for entry: Entry) -> some View {
         Button { setAsPhotoAlbum(entry.id) } label: {
             Label("设为时光相册目录", systemImage: "photo.stack")
+        }
+        Button {
+            pendingTransfer = PendingTransfer(mode: .copy, names: [entry.name])
+        } label: {
+            Label("复制到其他云盘 / 目录...", systemImage: "doc.on.doc")
+        }
+        Button {
+            pendingTransfer = PendingTransfer(mode: .move, names: [entry.name])
+        } label: {
+            Label("移动到其他云盘 / 目录...", systemImage: "folder.badge.gearshape")
         }
         Button { detailEntry = entry } label: {
             Label("查看目录详情", systemImage: "info.circle")
@@ -456,8 +663,66 @@ struct FileBrowserView: View {
 
     // MARK: - Actions
 
+    private func toggleSelection(_ entry: Entry) {
+        if selectedIDs.contains(entry.id) { selectedIDs.remove(entry.id) }
+        else { selectedIDs.insert(entry.id) }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func executeTransfer(mode: BatchTransferMode, names: [String], dstDir: String) {
+        guard dstDir != path else {
+            showToast("目标目录与当前目录相同")
+            return
+        }
+        isMutating = true
+        Task {
+            do {
+                if mode == .copy {
+                    try await drive.copy(srcDir: path, dstDir: dstDir, names: names)
+                } else {
+                    try await drive.move(srcDir: path, dstDir: dstDir, names: names)
+                }
+                await MainActor.run {
+                    isMutating = false
+                    isSelecting = false
+                    selectedIDs.removeAll()
+                    showToast("已提交\(mode.rawValue) \(names.count) 项至 \(dstDir)")
+                }
+                if mode == .move {
+                    await loadPage(refresh: true)
+                }
+            } catch {
+                await MainActor.run {
+                    isMutating = false
+                    showToast("\(mode.rawValue)失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func executeDelete(names: [String]) {
+        guard !names.isEmpty else { return }
+        isMutating = true
+        Task {
+            do {
+                try await drive.remove(dir: path, names: names)
+                await MainActor.run {
+                    isMutating = false
+                    isSelecting = false
+                    selectedIDs.removeAll()
+                    showToast("已删除 \(names.count) 项")
+                }
+                await loadPage(refresh: true)
+            } catch {
+                await MainActor.run {
+                    isMutating = false
+                    showToast("删除失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
     private func initialLoad() async {
-        // Instant warm cache from SQLite
         if let cached = await MobileDatabase.shared.loadDirectory(siteID: drive.siteID, path: path), !cached.isEmpty {
             rawEntries = cached
             total = cached.count
@@ -514,12 +779,10 @@ struct FileBrowserView: View {
 
     private func openFile(_ entry: Entry) {
         if entry.video {
-            // Instant native streaming playback on tap!
             playingVideo = entry
             return
         }
         if entry.photo {
-            // Open swipeable PhotoPager across all photos in this folder!
             let folderPhotos = displayedEntries.filter { !$0.is_dir && $0.photo }
             let records = folderPhotos.map { e in
                 PhotoAssetRecord(
@@ -546,7 +809,6 @@ struct FileBrowserView: View {
             photoLaunch = PhotoLaunch(items: records, index: idx)
             return
         }
-        // Documents, PDFs, Office, Audio, Text -> stream to temp file & open iOS Quick Look!
         downloadForQuickLook(entry)
     }
 
@@ -606,8 +868,91 @@ struct FileBrowserView: View {
 
     private func showToast(_ msg: String) {
         toastMessage = msg
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) {
             if toastMessage == msg { toastMessage = nil }
+        }
+    }
+}
+
+// MARK: - Cloud Destination Folder Picker Sheet (for Copy / Move across drives!)
+
+private struct CloudFolderPickerSheet: View {
+    let drive: Drive
+    let title: String
+    let initialPath: String
+    let onSelect: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var currentPath: String
+    @State private var folders: [Entry] = []
+    @State private var isLoading = false
+    @State private var errorText: String?
+
+    init(drive: Drive, title: String, initialPath: String, onSelect: @escaping (String) -> Void) {
+        self.drive = drive
+        self.title = title
+        self.initialPath = initialPath
+        self.onSelect = onSelect
+        _currentPath = State(initialValue: initialPath)
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("当前位置") {
+                    Text(currentPath).font(.caption.monospaced())
+                    if currentPath != "/" {
+                        Button {
+                            let parent = (currentPath as NSString).deletingLastPathComponent
+                            currentPath = parent.isEmpty ? "/" : parent
+                        } label: {
+                            Label("返回上一级", systemImage: "arrow.up.left")
+                        }
+                    }
+                }
+                Section("选择子目录或网盘") {
+                    if isLoading {
+                        HStack { ProgressView(); Text("正在加载目录...").foregroundStyle(.secondary) }
+                    } else if let errorText {
+                        Text(errorText).font(.caption).foregroundStyle(.red)
+                    } else if folders.isEmpty {
+                        Text("此目录下无子文件夹").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        ForEach(folders) { dir in
+                            Button {
+                                currentPath = dir.id
+                            } label: {
+                                Label(dir.name, systemImage: "folder.fill")
+                                    .foregroundStyle(.primary)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("选定此处") {
+                        onSelect(currentPath)
+                        dismiss()
+                    }
+                }
+            }
+            .task(id: currentPath) {
+                isLoading = true
+                errorText = nil
+                do {
+                    let page = try await drive.list(currentPath, page: 1, refresh: false)
+                    folders = (page.content ?? []).filter(\.is_dir).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                } catch {
+                    errorText = error.localizedDescription
+                }
+                isLoading = false
+            }
         }
     }
 }
@@ -620,17 +965,27 @@ private struct FileGridCard: View {
     let drive: Drive
     let isAlbumRoot: Bool
     let allowFull: Bool
+    let autoVideoThumb: Bool
     let budgetMB: Int
+    let isSelecting: Bool
+    let isSelected: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // Visual Cover Area (16:11 aspect for crisp thumbnails & posters)
-            Color.clear
-                .aspectRatio(1.38, contentMode: .fit)
-                .overlay {
-                    coverMedia
+            ZStack(alignment: .topTrailing) {
+                Color.clear
+                    .aspectRatio(1.38, contentMode: .fit)
+                    .overlay { coverMedia }
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                if isSelecting {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.white)
+                        .background(Circle().fill(Color.black.opacity(0.35)))
+                        .padding(8)
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(entry.name)
@@ -660,6 +1015,10 @@ private struct FileGridCard: View {
         }
         .padding(8)
         .liquidGlassCard(cornerRadius: 18)
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 2)
+        )
         .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
@@ -679,14 +1038,23 @@ private struct FileGridCard: View {
                     )
             }
         } else if let poster = posterEntry {
-            // Smart poster cover matched from same-stem -poster / -thumb / .nfo+.jpg!
+            // Strictly uses paired poster/thumb image — NEVER touches video stream!
             ZStack(alignment: .bottomTrailing) {
                 RemoteThumbImage(item: poster, drive: drive, allowFull: true, budgetMB: budgetMB, contentMode: .fill)
                 videoPlayBadge
             }
         } else if entry.video {
             ZStack(alignment: .bottomTrailing) {
-                RemoteThumbImage(item: entry, drive: drive, allowFull: allowFull, budgetMB: budgetMB, contentMode: .fill)
+                if autoVideoThumb {
+                    RemoteThumbImage(item: entry, drive: drive, allowFull: allowFull, budgetMB: budgetMB, contentMode: .fill)
+                } else {
+                    ZStack {
+                        Color.purple.opacity(0.14)
+                        Image(systemName: "film.fill")
+                            .font(.system(size: 32))
+                            .foregroundStyle(.purple.opacity(0.85))
+                    }
+                }
                 videoPlayBadge
             }
         } else if entry.photo {
@@ -727,10 +1095,19 @@ private struct FileListRow: View {
     let drive: Drive
     let isAlbumRoot: Bool
     let allowFull: Bool
+    let autoVideoThumb: Bool
     let budgetMB: Int
+    let isSelecting: Bool
+    let isSelected: Bool
 
     var body: some View {
         HStack(spacing: 12) {
+            if isSelecting {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+            }
+
             Group {
                 if entry.is_dir {
                     ZStack {
@@ -741,8 +1118,9 @@ private struct FileListRow: View {
                             .foregroundStyle(.blue)
                     }
                 } else if let poster = posterEntry {
+                    // Strictly uses paired poster image — NEVER touches video stream!
                     RemoteThumbImage(item: poster, drive: drive, allowFull: true, budgetMB: budgetMB)
-                } else if entry.photo || entry.video {
+                } else if entry.photo || (entry.video && autoVideoThumb) {
                     RemoteThumbImage(item: entry, drive: drive, allowFull: allowFull, budgetMB: budgetMB)
                 } else {
                     ZStack {
@@ -779,6 +1157,10 @@ private struct FileListRow: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
         .liquidGlassCard(cornerRadius: 16)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 1.5)
+        )
     }
 }
 

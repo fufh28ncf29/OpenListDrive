@@ -110,7 +110,14 @@ final class MobileDiagnostics: @unchecked Sendable {
     func error(_ tag: String, _ message: String) { append(level: "ERROR", tag: tag, message: message) }
 
     private func append(level: String, tag: String, message: String) {
-        let safe = Self.redact(message)
+        // Condense noisy multi-line Go HTTP stack traces so exported diagnostic logs stay compact & readable
+        let compactMsg: String
+        if tag == "OpenListCore", message.count > 260, message.contains("\n") {
+            compactMsg = String(message.split(separator: "\n", maxSplits: 1).first ?? "") + " [stack truncated]"
+        } else {
+            compactMsg = message
+        }
+        let safe = Self.redact(compactMsg)
         let ts = Self.logTimestamp()
         let line = "\(ts) [\(level)] [\(tag)] \(safe)"
         queue.async {

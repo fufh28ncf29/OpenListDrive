@@ -118,10 +118,11 @@ struct Entry: Codable, Identifiable, Hashable, Sendable {
     let modified: String?
     var sign: String?
     var thumb: String?
+    var raw_url: String?
     var folder: String = "/"
     var provider: String?
 
-    enum CodingKeys: String, CodingKey { case name, is_dir, size, modified, sign, thumb, provider }
+    enum CodingKeys: String, CodingKey { case name, is_dir, size, modified, sign, thumb, raw_url, provider }
 
     var id: String { folder == "/" ? "/" + name : folder + "/" + name }
     var ext: String { (name as NSString).pathExtension.lowercased() }
@@ -217,63 +218,106 @@ struct Entry: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
-/// Restores desktop parity for smart video + NFO/poster/thumb pairing & clutter hiding on iOS!
+/// Restores full macOS parity (`MediaSidecarMatcher`) for smart video + NFO/poster/cover/thumb pairing & clutter hiding on iOS!
+/// Uses Unicode NFC normalization so macOS NFD vs NFC Chinese/Japanese filenames always match reliably.
 struct MobileSidecarAnalysis: Sendable {
     let visibleItems: [Entry]
     let posterByVideoID: [String: Entry]
     let hiddenCount: Int
 
+    private static let posterStemsSuffixes = ["-poster", "_poster", ".poster"]
+    private static let coverStemsSuffixes = ["-cover", "_cover", ".cover"]
+    private static let thumbStemsSuffixes = ["-thumb", "_thumb", ".thumb"]
+    private static let extraHiddenSuffixes = ["-fanart", "_fanart", ".fanart", "-landscape", "_landscape", ".landscape"]
+
+    private static func normalizedStem(_ name: String) -> String {
+        (name as NSString).deletingPathExtension.precomposedStringWithCanonicalMapping.lowercased()
+    }
+
     static func analyze(_ items: [Entry], enabled: Bool = true, hideMatchedSidecars: Bool = true) -> MobileSidecarAnalysis {
         guard enabled, !items.isEmpty else {
             return MobileSidecarAnalysis(visibleItems: items, posterByVideoID: [:], hiddenCount: 0)
         }
-        let videos = items.filter { !$0.is_dir && $0.video }
+        let files = items.filter { !$0.is_dir }
+        let videos = files.filter(\.video)
         guard !videos.isEmpty else {
             return MobileSidecarAnalysis(visibleItems: items, posterByVideoID: [:], hiddenCount: 0)
         }
 
-        let nfoStems = Set(items.filter { !$0.is_dir && $0.ext == "nfo" }.map(\.nameStem))
-        var imagesByKey: [String: Entry] = [:]
-        for img in items where !img.is_dir && img.photo {
-            imagesByKey[img.nameStem] = img
+        var nfoByStem: [String: [Entry]] = [:]
+        var imagesByStem: [String: [Entry]] = [:]
+        for file in files {
+            let s = normalizedStem(file.name)
+            if file.ext == "nfo" {
+                nfoByStem[s, default: []].append(file)
+            } else if file.photo {
+                imagesByStem[s, default: []].append(file)
+            }
         }
 
+        let singleVideoDir = videos.count == 1
         var posterByVideoID: [String: Entry] = [:]
         var hiddenIDs: Set<String> = []
-        let suffixes = ["-poster", "_poster", "-thumb", "_thumb", "-fanart", "_fanart", "-landscape", "_landscape"]
 
         for v in videos {
-            let stem = v.nameStem
-            let hasNfo = nfoStems.contains(stem)
-            var matchedPoster: Entry?
-            // Priority: -poster -> -thumb -> exact same stem (when .nfo exists)
-            for s in ["-poster", "_poster", "-thumb", "_thumb"] {
-                if let p = imagesByKey[stem + s] {
-                    matchedPoster = p
-                    break
-                }
+            let stem = normalizedStem(v.name)
+            let matchedNFOs = (nfoByStem[stem] ?? [])
+                + (singleVideoDir ? ((nfoByStem["movie"] ?? []) + (nfoByStem["tvshow"] ?? [])) : [])
+            let hasNfo = !matchedNFOs.isEmpty
+
+            let pStems = posterStemsSuffixes.map { stem + $0 }
+            let cStems = coverStemsSuffixes.map { stem + $0 }
+            let tStems = thumbStemsSuffixes.map { stem + $0 }
+            let allExplicitStems = pStems + cStems + tStems + extraHiddenSuffixes.map { stem + $0 }
+
+            let explicitPosters = pStems.flatMap { imagesByStem[$0] ?? [] }
+            let explicitCovers = cStems.flatMap { imagesByStem[$0] ?? [] }
+            let explicitThumbs = tStems.flatMap { imagesByStem[$0] ?? [] }
+            let sameStemImages = imagesByStem[stem] ?? []
+            let singleFolderImages = singleVideoDir
+                ? ["poster", "folder", "cover"].flatMap { imagesByStem[$0] ?? [] }
+                : []
+
+            // Priority: -poster > same-stem (when NFO exists) > -cover > -thumb > single-video poster/folder/cover
+            var chosen: Entry?
+            if let p = preferredImage(explicitPosters) {
+                chosen = p
+            } else if hasNfo, let same = preferredImage(sameStemImages) {
+                chosen = same
+            } else if let c = preferredImage(explicitCovers) {
+                chosen = c
+            } else if let t = preferredImage(explicitThumbs) {
+                chosen = t
+            } else if hasNfo, let f = preferredImage(singleFolderImages) {
+                chosen = f
             }
-            if matchedPoster == nil && hasNfo, let exact = imagesByKey[stem] {
-                matchedPoster = exact
-            }
-            if let poster = matchedPoster {
-                posterByVideoID[v.id] = poster
-                hiddenIDs.insert(poster.id)
+
+            guard let displayArtwork = chosen else { continue }
+            posterByVideoID[v.id] = displayArtwork
+            hiddenIDs.insert(displayArtwork.id)
+
+            for nfo in matchedNFOs { hiddenIDs.insert(nfo.id) }
+            for s in allExplicitStems {
+                for extra in imagesByStem[s] ?? [] { hiddenIDs.insert(extra.id) }
             }
             if hasNfo {
-                for nfo in items where !nfo.is_dir && nfo.ext == "nfo" && nfo.nameStem == stem {
-                    hiddenIDs.insert(nfo.id)
-                }
-            }
-            for s in suffixes {
-                if let extra = imagesByKey[stem + s] {
-                    hiddenIDs.insert(extra.id)
-                }
+                for same in sameStemImages { hiddenIDs.insert(same.id) }
+                for f in singleFolderImages { hiddenIDs.insert(f.id) }
             }
         }
 
         let visible = hideMatchedSidecars ? items.filter { !hiddenIDs.contains($0.id) } : items
         return MobileSidecarAnalysis(visibleItems: visible, posterByVideoID: posterByVideoID, hiddenCount: hiddenIDs.count)
+    }
+
+    private static func preferredImage(_ candidates: [Entry]) -> Entry? {
+        guard !candidates.isEmpty else { return nil }
+        let order = ["jpg", "jpeg", "webp", "png", "avif", "heic"]
+        return candidates.min { a, b in
+            let ia = order.firstIndex(of: a.ext) ?? order.count
+            let ib = order.firstIndex(of: b.ext) ?? order.count
+            return ia < ib
+        }
     }
 
     static func sort(_ items: [Entry], by option: FileSortOption, descending: Bool) -> [Entry] {
@@ -444,6 +488,55 @@ struct Drive: Sendable {
         return (res.data?.content ?? []).map {
             Entry(name: $0.name, is_dir: $0.is_dir, size: $0.size, modified: nil, sign: nil, thumb: nil, folder: $0.parent.isEmpty ? "/" : $0.parent, provider: nil)
         }
+    }
+
+    private struct GenericReply: Decodable { let code: Int; let message: String? }
+
+    func copy(srcDir: String, dstDir: String, names: [String]) async throws {
+        guard !names.isEmpty else { return }
+        var r = URLRequest(url: base.appendingPathComponent("api/fs/copy"))
+        r.httpMethod = "POST"
+        if !token.isEmpty { r.setValue(token, forHTTPHeaderField: "Authorization") }
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        r.httpBody = try JSONSerialization.data(withJSONObject: ["src_dir": srcDir, "dst_dir": dstDir, "names": names])
+        let (bytes, _) = try await activeSession.data(for: r)
+        let res = try JSONDecoder().decode(GenericReply.self, from: bytes)
+        guard res.code == 200 else { throw DriveError(res.message ?? "复制失败") }
+    }
+
+    func move(srcDir: String, dstDir: String, names: [String]) async throws {
+        guard !names.isEmpty else { return }
+        var r = URLRequest(url: base.appendingPathComponent("api/fs/move"))
+        r.httpMethod = "POST"
+        if !token.isEmpty { r.setValue(token, forHTTPHeaderField: "Authorization") }
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        r.httpBody = try JSONSerialization.data(withJSONObject: ["src_dir": srcDir, "dst_dir": dstDir, "names": names])
+        let (bytes, _) = try await activeSession.data(for: r)
+        let res = try JSONDecoder().decode(GenericReply.self, from: bytes)
+        guard res.code == 200 else { throw DriveError(res.message ?? "移动失败") }
+    }
+
+    func remove(dir: String, names: [String]) async throws {
+        guard !names.isEmpty else { return }
+        var r = URLRequest(url: base.appendingPathComponent("api/fs/remove"))
+        r.httpMethod = "POST"
+        if !token.isEmpty { r.setValue(token, forHTTPHeaderField: "Authorization") }
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        r.httpBody = try JSONSerialization.data(withJSONObject: ["dir": dir, "names": names])
+        let (bytes, _) = try await activeSession.data(for: r)
+        let res = try JSONDecoder().decode(GenericReply.self, from: bytes)
+        guard res.code == 200 else { throw DriveError(res.message ?? "删除失败") }
+    }
+
+    func makeDirectory(path: String) async throws {
+        var r = URLRequest(url: base.appendingPathComponent("api/fs/mkdir"))
+        r.httpMethod = "POST"
+        if !token.isEmpty { r.setValue(token, forHTTPHeaderField: "Authorization") }
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        r.httpBody = try JSONSerialization.data(withJSONObject: ["path": path])
+        let (bytes, _) = try await activeSession.data(for: r)
+        let res = try JSONDecoder().decode(GenericReply.self, from: bytes)
+        guard res.code == 200 else { throw DriveError(res.message ?? "新建文件夹失败") }
     }
 
     /// Streams any remote file directly to a local file URL with live progress (zero full-file RAM buffering!).

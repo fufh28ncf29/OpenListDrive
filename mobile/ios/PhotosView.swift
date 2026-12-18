@@ -34,13 +34,13 @@ struct PhotosView: View {
     @Binding var albumRoot: String
     @AppStorage("thumbBudgetMB") private var thumbBudgetMB = 256
     @AppStorage("allowFullThumb") private var allowFullThumb = true
+    @AppStorage("photoRiverLayout") private var useRiverLayout = true
 
     @Environment(\.horizontalSizeClass) private var sizeClass
 
     @State private var assets: [PhotoAssetRecord] = []
-    @State private var columnCount: Int = 3
+    @State private var columnCount: Int = 2
     @State private var didInitColumns = false
-    @State private var lastPinchScale: CGFloat = 1.0
     @State private var browseMode: PhotoBrowseMode = .timeline
     @State private var granularity: PhotoTimelineGranularity = .day
     @State private var filterKind: PhotoFilterKind = .all
@@ -175,50 +175,62 @@ struct PhotosView: View {
                                                 .padding(.top, 4)
                                                 .id(section.key)
 
-                                                let spacing: CGFloat = columnCount <= 2 ? 6 : 2.5
-                                                LazyVGrid(columns: gridColumns, spacing: spacing) {
-                                                    ForEach(section.items) { record in
-                                                        PhotoTileCell(
-                                                            record: record,
-                                                            drive: drive,
-                                                            columnCount: columnCount,
-                                                            allowFull: allowFullThumb,
-                                                            budgetMB: thumbBudgetMB
-                                                        )
-                                                        .onTapGesture {
-                                                            if let idx = flat.firstIndex(where: { $0.id == record.id }) {
-                                                                viewerSelection = ViewerLaunch(items: flat, index: idx)
+                                                let spacing: CGFloat = useRiverLayout ? 3 : (columnCount <= 2 ? 6 : 2.5)
+                                                if useRiverLayout && columnCount >= 2 {
+                                                    RiverMasonrySection(
+                                                        items: section.items,
+                                                        columns: max(2, min(4, columnCount)),
+                                                        spacing: spacing,
+                                                        drive: drive,
+                                                        allowFull: allowFullThumb,
+                                                        budgetMB: thumbBudgetMB
+                                                    ) { record in
+                                                        if let idx = flat.firstIndex(where: { $0.id == record.id }) {
+                                                            viewerSelection = ViewerLaunch(items: flat, index: idx)
+                                                        }
+                                                    }
+                                                    .padding(.horizontal, 2)
+                                                } else {
+                                                    LazyVGrid(columns: gridColumns, spacing: spacing) {
+                                                        ForEach(section.items) { record in
+                                                            PhotoTileCell(
+                                                                record: record,
+                                                                drive: drive,
+                                                                columnCount: columnCount,
+                                                                allowFull: allowFullThumb,
+                                                                budgetMB: thumbBudgetMB
+                                                            )
+                                                            .onTapGesture {
+                                                                if let idx = flat.firstIndex(where: { $0.id == record.id }) {
+                                                                    viewerSelection = ViewerLaunch(items: flat, index: idx)
+                                                                }
                                                             }
                                                         }
                                                     }
+                                                    .padding(.horizontal, columnCount <= 2 ? 12 : 2)
                                                 }
-                                                .padding(.horizontal, columnCount <= 2 ? 12 : 2)
                                             }
                                         }
                                     }
                                 }
                                 .padding(.bottom, 96)
                             }
-                            // True two-finger pinch gesture to adjust photo grid column density (1..5 cols)!
+                            // Smooth, lag-free pinch gesture: commit column density change ONCE onEnded (no per-frame layout thrashing!)
                             .simultaneousGesture(
                                 MagnifyGesture()
-                                    .onChanged { value in
-                                        let delta = value.magnification / lastPinchScale
-                                        if delta > 1.24 && columnCount > 1 {
-                                            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                                    .onEnded { value in
+                                        if value.magnification > 1.28 && columnCount > 1 {
+                                            withAnimation(.easeOut(duration: 0.2)) {
                                                 columnCount -= 1
                                             }
                                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                            lastPinchScale = value.magnification
-                                        } else if delta < 0.80 && columnCount < 5 {
-                                            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                                        } else if value.magnification < 0.76 && columnCount < 4 {
+                                            withAnimation(.easeOut(duration: 0.2)) {
                                                 columnCount += 1
                                             }
                                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                            lastPinchScale = value.magnification
                                         }
                                     }
-                                    .onEnded { _ in lastPinchScale = 1.0 }
                             )
                             .refreshable {
                                 startScan(forceRefresh: true)
@@ -262,12 +274,17 @@ struct PhotosView: View {
             .searchable(text: $searchText, prompt: "搜索照片、相机或目录")
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    // Column density selector menu (one-handed fallback alongside pinch gesture!)
+                    // Column density & River/Grid selector menu
                     Menu {
-                        Section("视图列数（支持双指捏合缩放）") {
-                            ForEach([1, 2, 3, 4, 5], id: \.self) { cols in
+                        Section("排列样式") {
+                            Toggle(isOn: $useRiverLayout) {
+                                Label("River 瀑布流（自然比例）", systemImage: "rectangle.3.group")
+                            }
+                        }
+                        Section("视图列数（支持双指捏合切换）") {
+                            ForEach([1, 2, 3, 4], id: \.self) { cols in
                                 Button {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                                    withAnimation(.easeOut(duration: 0.2)) {
                                         columnCount = cols
                                     }
                                 } label: {
@@ -296,7 +313,7 @@ struct PhotosView: View {
             }
             .onAppear {
                 if !didInitColumns {
-                    columnCount = sizeClass == .regular ? 5 : 3
+                    columnCount = UIDevice.current.userInterfaceIdiom == .pad ? 4 : 2
                     didInitColumns = true
                 }
                 loadWarmCacheThenScan()
@@ -595,6 +612,101 @@ struct PhotosView: View {
                 }
             }
         }
+    }
+}
+
+/// Lightweight balanced River / Masonry Waterfall section (no heavy GeometryReader thrashing).
+private struct RiverMasonrySection: View {
+    let items: [PhotoAssetRecord]
+    let columns: Int
+    let spacing: CGFloat
+    let drive: Drive
+    let allowFull: Bool
+    let budgetMB: Int
+    let onTap: (PhotoAssetRecord) -> Void
+
+    private var distributed: [[(record: PhotoAssetRecord, ratio: CGFloat)]] {
+        var cols: [[(record: PhotoAssetRecord, ratio: CGFloat)]] = Array(repeating: [], count: max(1, columns))
+        var heights: [CGFloat] = Array(repeating: 0, count: max(1, columns))
+        let pattern: [CGFloat] = [0.76, 1.18, 0.92, 1.32, 0.82, 1.05]
+        for (i, item) in items.enumerated() {
+            let ratio: CGFloat
+            if item.exif.width > 0 && item.exif.height > 0 {
+                let r = CGFloat(item.exif.height) / CGFloat(item.exif.width)
+                ratio = min(1.55, max(0.62, r))
+            } else {
+                ratio = pattern[(abs(item.id.hashValue) + i) % pattern.count]
+            }
+            let minIdx = heights.enumerated().min(by: { $0.element < $1.element })?.offset ?? 0
+            cols[minIdx].append((item, ratio))
+            heights[minIdx] += ratio
+        }
+        return cols
+    }
+
+    var body: some View {
+        let cols = distributed
+        HStack(alignment: .top, spacing: spacing) {
+            ForEach(0..<cols.count, id: \.self) { cIdx in
+                LazyVStack(spacing: spacing) {
+                    ForEach(cols[cIdx], id: \.record.id) { pair in
+                        RiverPhotoTile(
+                            record: pair.record,
+                            aspectRatio: 1.0 / pair.ratio,
+                            drive: drive,
+                            allowFull: allowFull,
+                            budgetMB: budgetMB
+                        )
+                        .onTapGesture { onTap(pair.record) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct RiverPhotoTile: View {
+    let record: PhotoAssetRecord
+    let aspectRatio: CGFloat
+    let drive: Drive
+    let allowFull: Bool
+    let budgetMB: Int
+
+    var body: some View {
+        Color.clear
+            .aspectRatio(aspectRatio, contentMode: .fit)
+            .overlay {
+                ZStack(alignment: .bottomLeading) {
+                    RemoteThumbImage(item: record.entry, drive: drive, allowFull: allowFull, budgetMB: budgetMB, contentMode: .fill)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
+
+                    if record.isVideo || record.isLivePhoto || record.isFavorite {
+                        HStack(spacing: 4) {
+                            if record.isFavorite {
+                                Image(systemName: "heart.fill").font(.system(size: 11)).foregroundStyle(.white)
+                            }
+                            if record.isLivePhoto {
+                                Image(systemName: "livephoto").font(.system(size: 11)).foregroundStyle(.white)
+                            }
+                            Spacer(minLength: 0)
+                            if record.isVideo {
+                                HStack(spacing: 2) {
+                                    Image(systemName: "play.fill").font(.system(size: 9))
+                                    Text("视频").font(.system(size: 10, weight: .semibold))
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2.5)
+                                .background(Color.black.opacity(0.55), in: Capsule())
+                            }
+                        }
+                        .padding(6)
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(Rectangle())
     }
 }
 
