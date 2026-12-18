@@ -30,9 +30,10 @@ final class SessionManager: ObservableObject {
 
     init() {
         let loaded = SiteStore.loadSites()
-        self.sites = Server.isLiteBuild ? loaded.filter { !$0.isLocal } : loaded
-        let savedID = UserDefaults.standard.string(forKey: "activeSiteID") ?? self.sites.first?.id ?? SiteConfig.localDefault.id
-        self.activeSiteID = self.sites.contains(where: { $0.id == savedID }) ? savedID : (self.sites.first?.id ?? "")
+        let initialSites = Server.isLiteBuild ? loaded.filter { !$0.isLocal } : loaded
+        let savedID = UserDefaults.standard.string(forKey: "activeSiteID") ?? initialSites.first?.id ?? SiteConfig.localDefault.id
+        self.sites = initialSites
+        self.activeSiteID = initialSites.contains(where: { $0.id == savedID }) ? savedID : (initialSites.first?.id ?? "")
     }
 
     var activeSite: SiteConfig {
