@@ -7,6 +7,9 @@ cd bindings/openlist-lib
 curl -fLsS --retry 3 "https://codeload.github.com/OpenListTeam/OpenList/tar.gz/$OPENLIST_GIT_COMMIT" -o "$RUNNER_TEMP/core.tar.gz"
 tar xzf "$RUNNER_TEMP/core.tar.gz" --strip-components=1
 go mod edit -replace github.com/djherbis/times@v1.6.0=github.com/jing332/times@latest
+# go-highway v0.0.12 lists a local codegen tool as v0.0.0. Its replace
+# is not inherited and the tool is not used by either mobile build.
+go mod edit -exclude=github.com/ajroetker/go-highway/hwy/goat@v0.0.0
 cd scripts
 chmod +x *.sh
 curl -fsSL --retry 4 https://api.github.com/repos/OpenListTeam/OpenList-Frontend/releases/tags/v4.2.10 -o "$RUNNER_TEMP/frontend.json"
