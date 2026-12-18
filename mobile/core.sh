@@ -1,0 +1,32 @@
+#!/bin/bash
+set -euo pipefail
+root=$PWD
+mkdir -p core
+export OPENLIST_VERSION=v4.2.10 OPENLIST_GIT_COMMIT=7c26f1012c2951441233dce4ef309753fc76165d
+cd bindings/openlist-lib
+curl -fLsS --retry 3 "https://codeload.github.com/OpenListTeam/OpenList/tar.gz/$OPENLIST_GIT_COMMIT" -o "$RUNNER_TEMP/core.tar.gz"
+tar xzf "$RUNNER_TEMP/core.tar.gz" --strip-components=1
+go mod edit -replace github.com/djherbis/times@v1.6.0=github.com/jing332/times@latest
+cd scripts
+chmod +x *.sh
+curl -fsSL --retry 4 https://api.github.com/repos/OpenListTeam/OpenList-Frontend/releases/latest -o "$RUNNER_TEMP/frontend.json"
+export OPENLIST_WEB_VERSION=$(jq -r .tag_name "$RUNNER_TEMP/frontend.json")
+asset=$(jq -ec '[.assets[]|select(.name|test("^openlist-frontend-dist-v.*tar.gz$"))][0] // error("frontend missing")' "$RUNNER_TEMP/frontend.json")
+url=$(jq -r .browser_download_url <<<"$asset")
+test "${url#https://github.com/OpenListTeam/OpenList-Frontend/releases/download/}" != "$url"
+curl -fsSL --retry 4 "$url" -o "$RUNNER_TEMP/dist.tar.gz"
+digest=$(jq -r .digest <<<"$asset")
+test "$digest" = "sha256:$(shasum -a 256 "$RUNNER_TEMP/dist.tar.gz" | cut -d' ' -f1)"
+mkdir -p ../public/dist
+tar xzf "$RUNNER_TEMP/dist.tar.gz" -C ../public/dist
+test -f ../public/dist/index.html
+echo "$OPENLIST_VERSION $OPENLIST_GIT_COMMIT $url $digest" > "$root/core/versions.txt"
+./init_gomobile.sh
+if [[ $1 == ios ]]; then
+  ./gobind_ios.sh
+  cp -R ../../ios/Frameworks/*.xcframework "$root/core/"
+else
+  (cd .. && go test -count=1 ./openlistlib/...)
+  ./gobind.sh debug
+  cp ../../android/app/libs/*.aar "$root/core/openlist.aar"
+fi
