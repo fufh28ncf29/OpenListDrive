@@ -1,0 +1,25 @@
+name: Mobile Crypt test
+on:
+  push:
+    branches: [main, 'mobile/**']
+    paths: ['tests/mobile_crypt.py', '.github/workflows/mobile-crypt.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  crypt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify read-only gallery against disposable Crypt storage
+        run: |
+          curl -fsSL --retry 3 https://api.github.com/repos/OpenListTeam/OpenList/releases/tags/v4.2.10 -o release.json
+          asset=$(jq -ec '.assets[]|select(.name=="openlist-linux-amd64.tar.gz")' release.json)
+          curl -fsSL --retry 3 "$(jq -r .browser_download_url <<<"$asset")" -o server.tar.gz
+          test "$(jq -r .digest <<<"$asset")" = "sha256:$(sha256sum server.tar.gz | cut -d' ' -f1)"
+          mkdir runtime
+          tar xzf server.tar.gz -C runtime
+          python3 tests/mobile_crypt.py runtime/openlist
