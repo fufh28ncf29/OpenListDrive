@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: drive-packages-${{ github.ref }}
+  group: drive-mobile-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   packages:
@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-26
+          - os: macos-latest
             platform: ios
           - os: ubuntu-latest
             platform: android
