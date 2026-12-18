@@ -24,7 +24,9 @@ test -n "$fw"
 xcrun --sdk iphoneos swiftc -target arm64-apple-ios17.0 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
   -swift-version 5 -enable-bare-slash-regex -Osize -whole-module-optimization \
   -F "$(dirname "$fw")" -framework Openlistlib -framework Security -framework SystemConfiguration \
-  -framework CoreFoundation -framework UIKit -framework MobileCoreServices -lresolv -lz -lc++ \
+  -framework CoreFoundation -framework UIKit -framework MobileCoreServices -framework QuickLook \
+  -framework AVFoundation -framework AVKit -framework ImageIO -framework WebKit -framework CryptoKit \
+  -lsqlite3 -lresolv -lz -lc++ \
   -Xlinker -no_adhoc_codesign mobile/ios/*.swift -o "$app/OpenListDrive"
 xcrun lipo "$app/OpenListDrive" -verify_arch arm64
 otool -L "$app/OpenListDrive"

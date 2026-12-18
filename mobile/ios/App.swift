@@ -1,319 +1,654 @@
 import SwiftUI
-import AVKit
+import UIKit
 import WebKit
 
-@main struct DriveApp: App {
-    @State private var drive: Drive?
-    @State private var problem = ""
-    @State private var attempt = 0
-    @Environment(\.scenePhase) private var phase
+// MARK: - Root Navigation Section & Session Manager
+
+enum AppTab: String, CaseIterable, Identifiable {
+    case files = "文件"
+    case photos = "时光相册"
+    case settings = "设置"
+    var id: String { rawValue }
+    var icon: String {
+        switch self {
+        case .files: return "folder.fill"
+        case .photos: return "photo.on.rectangle.angled"
+        case .settings: return "gearshape.fill"
+        }
+    }
+}
+
+@MainActor
+final class SessionManager: ObservableObject {
+    @Published var sites: [SiteConfig]
+    @Published var activeSiteID: String
+    @Published var activeDrive: Drive?
+    @Published var isConnecting = false
+    @Published var errorMessage: String?
+
+    private var connectTask: Task<Void, Never>?
+
+    init() {
+        let loaded = SiteStore.loadSites()
+        self.sites = loaded
+        let savedID = UserDefaults.standard.string(forKey: "activeSiteID") ?? loaded.first?.id ?? SiteConfig.localDefault.id
+        self.activeSiteID = loaded.contains(where: { $0.id == savedID }) ? savedID : (loaded.first?.id ?? SiteConfig.localDefault.id)
+    }
+
+    var activeSite: SiteConfig {
+        sites.first(where: { $0.id == activeSiteID }) ?? sites.first ?? .localDefault
+    }
+
+    func connectCurrent() {
+        connectTask?.cancel()
+        let site = activeSite
+        isConnecting = true
+        errorMessage = nil
+        activeDrive = nil
+
+        connectTask = Task {
+            do {
+                let (drive, updatedToken) = try await Server.shared.connectSite(site)
+                try Task.checkCancellation()
+                if let tok = updatedToken, let idx = sites.firstIndex(where: { $0.id == site.id }) {
+                    sites[idx].token = tok
+                    SiteStore.saveSites(sites)
+                }
+                activeDrive = drive
+                isConnecting = false
+                MobileDiagnostics.shared.info("Session", "Connected to '\(site.name)' (isLocal=\(site.isLocal))")
+            } catch {
+                if !Task.isCancelled {
+                    isConnecting = false
+                    errorMessage = error.localizedDescription
+                    MobileDiagnostics.shared.error("Session", "Connection failed for '\(site.name)': \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    func selectSite(_ id: String) {
+        activeSiteID = id
+        UserDefaults.standard.set(id, forKey: "activeSiteID")
+        connectCurrent()
+    }
+
+    func addRemoteSite(name: String, baseURL: String, username: String, password: String, token: String) {
+        var cleanURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleanURL.hasSuffix("/") { cleanURL.removeLast() }
+        let newSite = SiteConfig(
+            id: "remote-\(UUID().uuidString.prefix(8))",
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "远程 OpenList" : name.trimmingCharacters(in: .whitespacesAndNewlines),
+            isLocal: false,
+            baseURL: cleanURL,
+            username: username.trimmingCharacters(in: .whitespacesAndNewlines),
+            password: password,
+            token: token.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        sites.append(newSite)
+        SiteStore.saveSites(sites)
+        selectSite(newSite.id)
+    }
+
+    func removeSite(_ id: String) {
+        guard id != SiteConfig.localDefault.id else { return }
+        sites.removeAll { $0.id == id }
+        SiteStore.saveSites(sites)
+        if activeSiteID == id {
+            selectSite(sites.first?.id ?? SiteConfig.localDefault.id)
+        }
+    }
+}
+
+// MARK: - Main Application Entry
+
+@main
+struct OpenListDriveMobileApp: App {
+    @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var session = SessionManager()
+    @AppStorage("albumRoot") private var albumRoot = ""
+
+    init() {
+        MobileDiagnostics.shared.installHandlersAndCheckPreviousSession()
+    }
+
     var body: some Scene {
         WindowGroup {
-            Group {
-                if let drive { Home(drive:drive) }
-                else if problem.isEmpty { ProgressView("正在启动本机 OpenList…") }
-                else {
-                    ContentUnavailableView {
-                        Label("启动失败",systemImage:"exclamationmark.triangle")
-                    } description: { Text(problem) } actions: { Button("重试") { attempt += 1 } }
+            RootShellView(session: session, albumRoot: $albumRoot)
+                .task {
+                    session.connectCurrent()
                 }
-            }
-            .task(id:attempt) {
-                problem = ""
-                do { drive = try await Server.shared.connect() }
-                catch { problem = error.localizedDescription }
-            }
-            .onChange(of:phase) { _, new in
-                if new == .background { Server.shared.flush(); Task { await Images.shared.clear() } }
-            }
-            .onReceive(NotificationCenter.default.publisher(for:UIApplication.didReceiveMemoryWarningNotification)) { _ in
-                Task { await Images.shared.clear() }
-            }
-        }
-    }
-}
-
-struct Home: View {
-    let drive: Drive
-    @AppStorage("source") private var source = ""
-    @AppStorage("fill") private var fill = false
-    @State private var tab = 0
-    @State private var admin = false
-    var body: some View {
-        TabView(selection:$tab) {
-            NavigationStack {
-                Browser(drive:drive,path:"/",configure:{ admin = true }) { source = $0; tab = 1 }
-            }.tabItem { Label("文件",systemImage:"folder") }.tag(0)
-            NavigationStack {
-                if source.isEmpty {
-                    ContentUnavailableView {
-                        Label("时光相册",systemImage:"photo.stack")
-                    } description: { Text("在文件中打开 Crypt 解密目录，选择「设为时光相册」。只读取云端内容。") }
-                    actions: { Button("选择目录") { tab = 0 } }
-                } else {
-                    Gallery(drive:drive,path:source,fill:fill).id(source)
+                .onChange(of: scenePhase) { _, phase in
+                    switch phase {
+                    case .background:
+                        Server.shared.flush()
+                        MobileDiagnostics.shared.markCleanBackground()
+                    case .active:
+                        MobileDiagnostics.shared.markForegroundActive()
+                    default:
+                        break
+                    }
                 }
-            }.tabItem { Label("时光",systemImage:"photo.on.rectangle.angled") }.tag(1)
-            NavigationStack {
-                Form {
-                    Section("本机 OpenList") {
-                        Label(drive.base.absoluteString,systemImage:"checkmark.circle.fill").foregroundStyle(.teal)
-                        Button("管理存储与 Crypt") { admin = true }
-                        Text("先添加加密文件所在的存储，再添加 Crypt 驱动，使用原有密钥和参数。请为源存储使用只读账户。")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                    Section("时光相册") {
-                        Text(source.isEmpty ? "尚未选择目录" : source)
-                        Toggle("允许读取小图原件生成预览",isOn:$fill)
-                        Text("默认只请求前 96 KiB。开启后，缺少预览的照片可能额外读取最多 8 MiB 原件。不会上传或写回。")
-                            .font(.footnote).foregroundStyle(.secondary)
-                        Button("清除内存缩略图") { Task { await Images.shared.clear() } }
-                        if !source.isEmpty { Button("移除相册入口") { source = "" } }
-                    }
-                    Section("关于") {
-                        Text("OpenList Drive · Mobile Preview")
-                        Link("AGPL-3.0 · 源码",destination:URL(string:"https://github.com/fufh28ncf29/OpenListDrive/tree/mobile/local-drive/mobile")!)
-                    }
-                }.navigationTitle("设置")
-            }.tabItem { Label("设置",systemImage:"gearshape") }.tag(2)
-        }.tint(.teal)
-        .sheet(isPresented:$admin) {
-            NavigationStack {
-                Admin(drive:drive).navigationTitle("本机管理").navigationBarTitleDisplayMode(.inline)
-                    .toolbar { Button("完成") { admin = false } }
-            }
         }
     }
 }
 
-struct Admin: UIViewRepresentable {
-    let drive: Drive
-    class Delegate: NSObject, WKNavigationDelegate {
-        let base: URL
-        init(_ base: URL) { self.base = base }
-        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
-                     decisionHandler: @escaping (WKNavigationActionPolicy)->Void) {
-            let u = action.request.url
-            decisionHandler(u?.scheme == "http" && u?.host == "127.0.0.1" && u?.port == base.port ? .allow : .cancel)
-        }
-    }
-    func makeCoordinator() -> Delegate { Delegate(drive.base) }
-    func makeUIView(context:Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        let token = String(decoding:try! JSONEncoder().encode(drive.token),as:UTF8.self)
-        let script = "if(location.origin==='\(drive.base.absoluteString)'){localStorage.setItem('token',\(token))}"
-        config.userContentController.addUserScript(WKUserScript(source:script,injectionTime:.atDocumentStart,forMainFrameOnly:true))
-        let view = WKWebView(frame:.zero,configuration:config)
-        view.navigationDelegate = context.coordinator
-        view.load(URLRequest(url:drive.base.appendingPathComponent("@manage/storages")))
-        return view
-    }
-    func updateUIView(_ view: WKWebView,context:Context) {}
-}
+private struct RootShellView: View {
+    @ObservedObject var session: SessionManager
+    @Binding var albumRoot: String
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @State private var selectedTab: AppTab = .files
+    @State private var showAddRemote = false
+    @State private var exportItem: ShareItem?
 
-struct Browser: View {
-    let drive: Drive
-    let path: String
-    let configure: () -> Void
-    let select: (String) -> Void
-    @State private var items = [Entry]()
-    @State private var next = 1
-    @State private var loading = false
-    @State private var error = ""
-    @State private var selected: Entry?
     var body: some View {
-        List {
-            if path != "/" {
-                Button { select(path) } label: { Label("设为时光相册",systemImage:"photo.badge.plus") }
-            }
-            ForEach(items) { item in
-                if item.is_dir {
-                    NavigationLink { Browser(drive:drive,path:item.id,configure:configure,select:select) } label: {
-                        Label(item.name,systemImage:"folder.fill")
-                    }
-                } else {
-                    Button { selected = item } label: {
-                        Label(item.name,systemImage:item.video ? "film" : item.photo ? "photo" : "doc")
-                            .foregroundStyle(.primary)
-                    }.disabled(!item.photo && !item.video)
-                }
-            }
-            if loading { ProgressView() }
-            else if !error.isEmpty { Text(error); Button("重试") { Task { await load(false) } } }
-            else if next > 0 { Button("加载更多") { Task { await load(false) } } }
-            if path == "/" { Button("添加或管理存储",action:configure) }
-        }
-        .navigationTitle(path == "/" ? "文件" : (path as NSString).lastPathComponent)
-        .toolbar { Button { Task { await load(true) } } label: { Image(systemName:"arrow.clockwise") } }
-        .task { if items.isEmpty { await load(true) } }
-        .refreshable { await load(true) }
-        .fullScreenCover(item:$selected) { Viewer(item:$0,base:drive.base,paired:nil) }
-    }
-    private func load(_ refresh: Bool) async {
-        guard !loading else { return }
-        loading = true; error = ""
-        defer { loading = false }
-        if refresh { next = 1; items = [] }
-        do {
-            let page = try await drive.list(path,page:next,refresh:refresh)
-            items += page.content ?? []
-            next = items.count >= page.total || page.content?.isEmpty != false ? 0 : next+1
-        } catch { self.error = error.localizedDescription }
-    }
-}
-
-struct Gallery: View {
-    let drive: Drive
-    let path: String
-    let fill: Bool
-    @State private var cursor: Cursor?
-    @State private var dates: [(String,[Entry])] = []
-    @State private var selected: Entry?
-    @State private var failure = ""
-    @State private var more = 0
-    @State private var busy = false
-    @State private var lastRun = -1
-    @Environment(\.scenePhase) private var phase
-    var body: some View {
-        ScrollView {
-            LazyVGrid(columns:[GridItem(.adaptive(minimum:96),spacing:2)],spacing:2,pinnedViews:[.sectionHeaders]) {
-                ForEach(dates.indices,id:\.self) { i in
-                    Section {
-                        ForEach(dates[i].1) { item in
-                            Button { selected = item } label: {
-                                Tile(item:item,base:drive.base,fill:fill,live:item.photo && cursor?.movies[item.stem] != nil)
-                            }.buttonStyle(.plain)
+        Group {
+            if let drive = session.activeDrive {
+                if sizeClass == .regular {
+                    // Adaptive Split View for iPad mini & unfolded iPhone Duo!
+                    NavigationSplitView {
+                        List(AppTab.allCases, selection: Binding<AppTab?>(
+                            get: { selectedTab },
+                            set: { if let v = $0 { selectedTab = v } }
+                        )) { tab in
+                            Label(tab.rawValue, systemImage: tab.icon).tag(tab)
                         }
-                    } header: {
-                        Text(dates[i].0).font(.headline).padding(10).frame(maxWidth:.infinity,alignment:.leading).background(.regularMaterial)
+                        .navigationTitle("OpenList Drive")
+                        .safeAreaInset(edge: .bottom) {
+                            siteStatusPill(drive: drive)
+                                .padding(12)
+                        }
+                    } detail: {
+                        tabContent(for: selectedTab, drive: drive)
+                    }
+                } else {
+                    TabView(selection: $selectedTab) {
+                        tabContent(for: .files, drive: drive)
+                            .tabItem { Label(AppTab.files.rawValue, systemImage: AppTab.files.icon) }
+                            .tag(AppTab.files)
+
+                        tabContent(for: .photos, drive: drive)
+                            .tabItem { Label(AppTab.photos.rawValue, systemImage: AppTab.photos.icon) }
+                            .tag(AppTab.photos)
+
+                        tabContent(for: .settings, drive: drive)
+                            .tabItem { Label(AppTab.settings.rawValue, systemImage: AppTab.settings.icon) }
+                            .tag(AppTab.settings)
                     }
                 }
-            }
-            if busy { ProgressView().padding() }
-            if !failure.isEmpty { Text(failure).font(.footnote) }
-            if !busy && cursor?.queue.isEmpty == false {
-                Button("继续读取目录") { more += 1 }.padding()
-            } else if !busy && dates.isEmpty { Text("暂无可显示的照片或视频").padding() }
-        }
-        .navigationTitle("时光相册")
-        .toolbar {
-            Button { cursor = nil; dates = []; more += 1 } label: { Image(systemName:"arrow.clockwise") }.disabled(busy)
-        }
-        .task(id:more) {
-            if lastRun != more {
-                lastRun = more
-                await scan()
+            } else {
+                startupView
             }
         }
-        .fullScreenCover(item:$selected) { item in
-            SequenceViewer(first:item,items:dates.flatMap { $0.1 },base:drive.base,movies:cursor?.movies ?? [:])
+        .sheet(isPresented: $showAddRemote) {
+            AddRemoteSiteSheet { name, url, user, pass, tok in
+                session.addRemoteSite(name: name, baseURL: url, username: user, password: pass, token: tok)
+            }
+        }
+        .sheet(item: $exportItem) { item in
+            ShareSheet(items: [item.url])
         }
     }
-    private func scan() async {
-        guard !busy else { return }
-        busy = true; failure = ""
-        defer { busy = false }
-        var c = cursor ?? Cursor(root:path)
-        for step in 0..<12 {
-            guard !Task.isCancelled, phase != .background, let dir = c.queue.first else { break }
-            do {
-                let batch = try await drive.list(dir,page:c.page,refresh:c.page == 1 && more > 0)
-                try Task.checkCancellation()
-                c.accept(batch)
-                if step == 0 || step % 4 == 3 { dates = c.sections }
-            } catch {
-                if !Task.isCancelled { failure = "\(dir) · \(error.localizedDescription)" }
-                break
-            }
-        }
-        cursor = c; dates = c.sections
-    }
-}
 
-struct Tile: View {
-    let item: Entry
-    let base: URL
-    let fill: Bool
-    let live: Bool
-    @State private var image: UIImage?
-    var body: some View {
-        Color(uiColor:.secondarySystemBackground).aspectRatio(1,contentMode:.fit)
-            .overlay {
-                if let image { Image(uiImage:image).resizable().scaledToFill() }
-                else {
-                    VStack { Image(systemName:item.video ? "play.circle.fill":"photo"); Text(item.name).font(.caption2).lineLimit(1).truncationMode(.middle) }
-                        .foregroundStyle(.secondary).padding(4)
-                }
-            }.clipped().overlay(alignment:.bottomTrailing) {
-                if item.video && image != nil { Image(systemName:"play.fill").padding(5).background(.thinMaterial) }
-            }.overlay(alignment:.topLeading) {
-                if live { Image(systemName:"livephoto").padding(4).background(.thinMaterial) }
+    @ViewBuilder
+    private func tabContent(for tab: AppTab, drive: Drive) -> some View {
+        switch tab {
+        case .files:
+            NavigationStack {
+                FileBrowserView(drive: drive, path: "/", albumRoot: $albumRoot)
             }
-            .task(id:item.key + String(fill)) {
-                guard item.photo || item.thumbnail(base) != nil else { return }
-                image = try? await Images.shared.load(item,base:base,large:false,allowFull:fill)
-            }.onDisappear { image = nil }
+        case .photos:
+            PhotosView(drive: drive, albumRoot: $albumRoot)
+        case .settings:
+            SettingsView(session: session, drive: drive, albumRoot: $albumRoot)
+        }
     }
-}
 
-struct SequenceViewer: View {
-    let first: Entry
-    let items: [Entry]
-    let base: URL
-    let movies: [String:Entry]
-    @State private var index: Int?
-    var body: some View {
-        let position = index ?? items.firstIndex(where:{ $0.id == first.id }) ?? 0
-        let item = items.indices.contains(position) ? items[position] : first
-        Viewer(item:item,base:base,paired:item.photo ? movies[item.stem] : nil)
-            .id(item.id)
-            .simultaneousGesture(DragGesture(minimumDistance:40).onEnded { event in
-                let delta = event.translation
-                guard abs(delta.width) > 1.5 * abs(delta.height), abs(delta.width) > 60 else { return }
-                let next = position + (delta.width < 0 ? 1 : -1)
-                if items.indices.contains(next) { index = next }
-            })
+    private func siteStatusPill(drive: Drive) -> some View {
+        HStack(spacing: 8) {
+            Circle().fill(Color.green).frame(width: 8, height: 8)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(drive.siteName).font(.caption.weight(.semibold)).lineLimit(1)
+                Text(drive.isLocal ? "本机内核运行中" : "远程直连模式").font(.caption2).foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .liquidGlassCard(cornerRadius: 14)
     }
-}
 
-struct Viewer: View {
-    let item: Entry
-    let base: URL
-    let paired: Entry?
-    @Environment(\.dismiss) private var dismiss
-    @State private var image: UIImage?
-    @State private var player: AVPlayer?
-    @State private var failure = false
-    @State private var zoom = false
-    var body: some View {
+    private var startupView: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
-            if let player { VideoPlayer(player:player) }
-            else if let image {
-                Image(uiImage:image).resizable().scaledToFit().scaleEffect(zoom ? 2 : 1)
-                    .onTapGesture(count:2) { zoom.toggle() }
-            } else if failure { Text("无法预览此图片（上限 48 MiB）") }
-            else { ProgressView().tint(.white) }
-        }
-        .safeAreaInset(edge:.top) {
-            HStack {
-                Button("关闭") { dismiss() }
-                Spacer()
-                Text(item.name).font(.caption).lineLimit(1)
-                Spacer()
-                if let paired {
-                    Button(player == nil ? "实况" : "照片") {
-                        if player != nil { player?.pause(); player = nil }
-                        else { play(paired) }
+            AmbientGlassBackdrop()
+            VStack(spacing: 20) {
+                Image(systemName: session.isConnecting ? "cloud.fill" : "exclamationmark.triangle.fill")
+                    .font(.system(size: 54))
+                    .foregroundStyle(session.isConnecting ? Color.accentColor : Color.orange)
+
+                Text(session.isConnecting ? "正在连接 \(session.activeSite.name)..." : "连接未就绪")
+                    .font(.title3.weight(.semibold))
+
+                if session.isConnecting {
+                    ProgressView()
+                        .controlSize(.large)
+                    Text(session.activeSite.isLocal
+                         ? "首次启动本机 OpenList 核心可能需要 1–3 秒初始化..."
+                         : "正在验证远程 OpenList 站点会话...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                } else if let err = session.errorMessage {
+                    Text(err)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+
+                    if MobileDiagnostics.isLikelyLiveContainer() && session.activeSite.isLocal {
+                        Text("提示：检测到当前运行在 LiveContainer 宿主环境中。若本机 Go 内核受宿主限制，建议优先添加「远程 OpenList 站点」（如群晖 NAS / VPS），免启动本机内核，100% 稳定流畅。")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .multilineTextAlignment(.center)
+                            .padding(10)
+                            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+                    }
+
+                    VStack(spacing: 10) {
+                        Button {
+                            session.connectCurrent()
+                        } label: {
+                            Label("重试连接", systemImage: "arrow.clockwise")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+
+                        Button {
+                            showAddRemote = true
+                        } label: {
+                            Label("连接远程 OpenList 站点（免本机内核）", systemImage: "server.rack")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+
+                        if session.sites.count > 1 {
+                            Menu {
+                                ForEach(session.sites) { s in
+                                    Button(s.name) { session.selectSite(s.id) }
+                                }
+                            } label: {
+                                Label("切换已保存的站点", systemImage: "arrow.triangle.2.circlepath")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+
+                        Button {
+                            let ctx = "ActiveSite=\(session.activeSite.name) | isLocal=\(session.activeSite.isLocal) | Error=\(err)"
+                            exportItem = ShareItem(url: MobileDiagnostics.shared.buildExportableReportURL(extraContext: ctx))
+                        } label: {
+                            Label("导出错误诊断日志", systemImage: "doc.text.magnifyingglass")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderless)
+                        .padding(.top, 4)
                     }
                 }
-            }.padding().background(.black)
-        }.foregroundStyle(.white).preferredColorScheme(.dark)
-        .task {
-            if item.video { play(item) }
-            else { image = try? await Images.shared.load(item,base:base,large:true,allowFull:false); failure = image == nil }
-        }.onDisappear { player?.pause(); player = nil }
+            }
+            .padding(26)
+            .liquidGlassCard(cornerRadius: 26)
+            .padding(.horizontal, 24)
+            .frame(maxWidth: 460)
+        }
     }
-    private func play(_ entry:Entry) { player = AVPlayer(url:entry.proxy(base)); player?.play() }
+}
+
+// MARK: - Settings, Storage Breakdown & Diagnostics Export
+
+private struct SettingsView: View {
+    @ObservedObject var session: SessionManager
+    let drive: Drive
+    @Binding var albumRoot: String
+
+    @AppStorage("thumbBudgetMB") private var thumbBudgetMB = 256
+    @AppStorage("allowFullThumb") private var allowFullThumb = true
+
+    @State private var breakdown = MobileStorageBreakdown()
+    @State private var showWebAdmin = false
+    @State private var showAddRemote = false
+    @State private var showLogViewer = false
+    @State private var exportItem: ShareItem?
+    @State private var statusBanner: String?
+    @State private var crashCount = 0
+
+    var body: some View {
+        NavigationStack {
+            List {
+                // Automatic Crash Analysis Alert Banner (if previous launch died unexpectedly!)
+                if let crashName = MobileDiagnostics.shared.detectedPreviousCrashReport {
+                    Section {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label("检测到上次运行异常退出", systemImage: "exclamationmark.octagon.fill")
+                                .font(.headline)
+                                .foregroundStyle(.orange)
+                            Text("已自动生成系统分析报告（\(crashName)），包含崩溃前最近 80 条日志与运行环境信息。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 12) {
+                                Button("一键导出分析报告") { exportDiagnostics() }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                Button("查看日志") { showLogViewer = true }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                // Section 1: Local & Remote OpenList Sites
+                Section("OpenList 站点与服务端模式") {
+                    ForEach(session.sites) { site in
+                        Button {
+                            if site.id != session.activeSiteID {
+                                session.selectSite(site.id)
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: site.isLocal ? "iphone.gen3" : "server.rack")
+                                    .font(.title3)
+                                    .foregroundStyle(site.id == session.activeSiteID ? Color.accentColor : Color.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(site.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Text(site.isLocal ? "本机内置 OpenList v4.2.10（按需启动）" : site.baseURL)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                if site.id == session.activeSiteID {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(.green)
+                                }
+                            }
+                        }
+                        .swipeActions(edge: .trailing) {
+                            if !site.isLocal {
+                                Button(role: .destructive) {
+                                    session.removeSite(site.id)
+                                } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+
+                    Button {
+                        showAddRemote = true
+                    } label: {
+                        Label("添加远程 OpenList 站点（群晖 / NAS / VPS）", systemImage: "plus.circle")
+                    }
+
+                    if drive.isLocal {
+                        Button {
+                            showWebAdmin = true
+                        } label: {
+                            Label("管理本机存储与 Crypt（Web 面板）", systemImage: "slider.horizontal.3")
+                        }
+                    }
+                }
+
+                // Section 2: Cloud Photos Preferences
+                Section("时光相册配置") {
+                    LabeledContent("当前相册目录", value: albumRoot.isEmpty ? "未设置" : albumRoot)
+                    Picker("缩略图磁盘上限 (LRU)", selection: $thumbBudgetMB) {
+                        Text("128 MB").tag(128)
+                        Text("256 MB（推荐）").tag(256)
+                        Text("512 MB").tag(512)
+                    }
+                    Toggle("无内嵌缩略图时允许补载小图（≤ 12 MiB）", isOn: $allowFullThumb)
+                }
+
+                // Section 3: Transparent 4-Part Local Storage Breakdown
+                Section("本地存储与缓存明细（共 \(formatByteCount(breakdown.totalBytes))）") {
+                    LabeledContent("SQLite 目录与相册索引", value: formatByteCount(breakdown.sqliteIndexBytes))
+                    LabeledContent("缩略图 LRU 磁盘缓存", value: formatByteCount(breakdown.thumbnailCacheBytes))
+                    LabeledContent("临时下载 / 预览文件", value: formatByteCount(breakdown.tempDownloadsBytes))
+                    LabeledContent("本机 OpenList 核心数据", value: formatByteCount(breakdown.openListCoreBytes))
+
+                    Button("清理缩略图缓存（不影响配置与索引）") {
+                        Task {
+                            await Images.shared.clear()
+                            await MobileDatabase.shared.clearThumbnailCache()
+                            await refreshStorage()
+                            statusBanner = "已清理缩略图缓存"
+                        }
+                    }
+                    Button("清理临时下载文件") {
+                        Task {
+                            await MobileDatabase.shared.clearTempDownloads()
+                            await refreshStorage()
+                            statusBanner = "已清理临时下载文件"
+                        }
+                    }
+                    Button("重建本地索引缓存", role: .destructive) {
+                        Task {
+                            await MobileDatabase.shared.clearAllIndexes()
+                            await refreshStorage()
+                            statusBanner = "已清空本地索引，返回相册/目录将自动重新同步"
+                        }
+                    }
+                }
+
+                // Section 4: Diagnostics, Crash Analysis & Log Export
+                Section("错误诊断与崩溃日志") {
+                    LabeledContent("运行环境", value: MobileDiagnostics.isLikelyLiveContainer() ? "LiveContainer 来宾容器" : "独立安装")
+                    LabeledContent("当前内存占用", value: formatByteCount(MobileDiagnostics.currentResidentMemoryBytes()))
+                    LabeledContent("历史崩溃/异常分析", value: crashCount == 0 ? "无" : "\(crashCount) 份报告")
+
+                    Button {
+                        showLogViewer = true
+                    } label: {
+                        Label("查看实时运行日志", systemImage: "terminal")
+                    }
+
+                    Button {
+                        exportDiagnostics()
+                    } label: {
+                        Label("一键导出完整诊断日志包（已自动脱敏）", systemImage: "square.and.arrow.up")
+                    }
+
+                    if crashCount > 0 {
+                        Button("清除历史崩溃记录", role: .destructive) {
+                            MobileDiagnostics.shared.clearCrashReports()
+                            crashCount = 0
+                            statusBanner = "已清除历史崩溃分析记录"
+                        }
+                    }
+                }
+
+                if let banner = statusBanner {
+                    Section {
+                        Text(banner).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .navigationTitle("设置")
+            .task { await refreshStorage() }
+            .sheet(isPresented: $showWebAdmin) {
+                LocalWebAdminSheet(drive: drive)
+            }
+            .sheet(isPresented: $showAddRemote) {
+                AddRemoteSiteSheet { name, url, user, pass, tok in
+                    session.addRemoteSite(name: name, baseURL: url, username: user, password: pass, token: tok)
+                }
+            }
+            .sheet(isPresented: $showLogViewer) {
+                LogViewerSheet(onExport: { exportDiagnostics() })
+            }
+            .sheet(item: $exportItem) { item in
+                ShareSheet(items: [item.url])
+            }
+        }
+    }
+
+    private func refreshStorage() async {
+        breakdown = await MobileDatabase.shared.computeStorageBreakdown()
+        crashCount = MobileDiagnostics.shared.listCrashReports().count
+    }
+
+    private func exportDiagnostics() {
+        let ctx = """
+        ActiveSite=\(session.activeSite.name) (isLocal=\(session.activeSite.isLocal))
+        AlbumRoot=\(albumRoot)
+        ThumbBudgetMB=\(thumbBudgetMB)
+        StorageTotal=\(formatByteCount(breakdown.totalBytes))
+        """
+        exportItem = ShareItem(url: MobileDiagnostics.shared.buildExportableReportURL(extraContext: ctx))
+    }
+}
+
+// MARK: - Add Remote Site Sheet, Log Viewer & Local Web Admin
+
+private struct AddRemoteSiteSheet: View {
+    let onAdd: (String, String, String, String, String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var baseURL = ""
+    @State private var username = "admin"
+    @State private var password = ""
+    @State private var token = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("服务器地址") {
+                    TextField("站点名称（如：群晖 NAS）", text: $name)
+                    TextField("http(s)://你的地址:5244", text: $baseURL)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                Section("身份认证（填写账号密码或直接粘贴 Token）") {
+                    TextField("用户名", text: $username)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    SecureField("密码", text: $password)
+                    TextField("或直接填写 OpenList Token（可选）", text: $token)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                Section {
+                    Text("远程模式不会启动本机 Go 内核，内存占用极低，且在 LiveContainer 中 100% 稳定运行。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("添加远程站点")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("连接") {
+                        onAdd(name, baseURL, username, password, token)
+                        dismiss()
+                    }
+                    .disabled(baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+}
+
+private struct LogViewerSheet: View {
+    let onExport: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var lines: [String] = []
+    @State private var filterText = ""
+
+    private var filtered: [String] {
+        guard !filterText.isEmpty else { return lines }
+        return lines.filter { $0.localizedCaseInsensitiveContains(filterText) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(filtered.enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(line.contains("[ERROR]") ? Color.red : (line.contains("[WARN]") ? Color.orange : Color.primary))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(12)
+            }
+            .searchable(text: $filterText, prompt: "筛选日志关键词（如 ERROR / OpenListCore）")
+            .navigationTitle("运行日志（最近 \(filtered.count) 条）")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button { lines = MobileDiagnostics.shared.recentLines(limit: 400).reversed() } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    Button {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { onExport() }
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                }
+            }
+            .onAppear {
+                lines = MobileDiagnostics.shared.recentLines(limit: 400).reversed()
+            }
+        }
+    }
+}
+
+private struct LocalWebAdminSheet: View {
+    let drive: Drive
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            LocalAdminWebView(drive: drive)
+                .navigationTitle("本机 OpenList 存储与 Crypt")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("完成") {
+                            Server.shared.flush()
+                            dismiss()
+                        }
+                    }
+                }
+        }
+    }
+}
+
+private struct LocalAdminWebView: UIViewRepresentable {
+    let drive: Drive
+    func makeUIView(context: Context) -> WKWebView {
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .nonPersistent()
+        let tokenJSON = String(data: try! JSONSerialization.data(withJSONObject: [drive.token]), encoding: .utf8)!
+        let js = "localStorage.setItem('token', (\(tokenJSON))[0]);"
+        cfg.userContentController.addUserScript(WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        let wv = WKWebView(frame: .zero, configuration: cfg)
+        wv.load(URLRequest(url: drive.base.appendingPathComponent("@manage/storages")))
+        return wv
+    }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
 }

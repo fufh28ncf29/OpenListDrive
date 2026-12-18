@@ -1,76 +1,490 @@
 import Foundation
 
-struct Entry: Decodable, Identifiable, Hashable {
+// MARK: - Site Configuration (Local On-Demand + Multi-Remote OpenList)
+
+struct SiteConfig: Codable, Identifiable, Hashable, Sendable {
+    var id: String
+    var name: String
+    var isLocal: Bool
+    var baseURL: String   // e.g. "https://nas.example.com:5244" (ignored for isLocal)
+    var username: String
+    var password: String
+    var token: String
+
+    static let localDefault = SiteConfig(
+        id: "local-openlist",
+        name: "本机 OpenList",
+        isLocal: true,
+        baseURL: "http://127.0.0.1:5244",
+        username: "admin",
+        password: "",
+        token: ""
+    )
+}
+
+enum SiteStore {
+    private static var fileURL: URL {
+        let base = (try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true))
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("OpenListDrive", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var d = dir
+        var rv = URLResourceValues()
+        rv.isExcludedFromBackup = true
+        try? d.setResourceValues(rv)
+        return dir.appendingPathComponent("sites.json")
+    }
+
+    static func loadSites() -> [SiteConfig] {
+        guard let data = try? Data(contentsOf: fileURL),
+              let list = try? JSONDecoder().decode([SiteConfig].self, from: data),
+              !list.isEmpty else {
+            return [.localDefault]
+        }
+        return list
+    }
+
+    static func saveSites(_ sites: [SiteConfig]) {
+        guard let data = try? JSONEncoder().encode(sites) else { return }
+        try? data.write(to: fileURL, options: .atomic)
+    }
+}
+
+// MARK: - File Entry, Sorting, Sidecar Pairing & EXIF Metadata
+
+enum FileSortOption: String, CaseIterable, Identifiable, Sendable {
+    case name = "名称"
+    case modified = "添加/修改时间"
+    case size = "大小"
+    case kind = "类型"
+    var id: String { rawValue }
+}
+
+enum MobileFileCategory: String, Sendable {
+    case folder = "文件夹"
+    case video = "视频"
+    case photo = "图片"
+    case audio = "音频"
+    case document = "文档"
+    case archive = "压缩包"
+    case other = "其他"
+}
+
+struct ExifInfo: Codable, Hashable, Sendable {
+    var takenAt: Date?
+    var width: Int = 0
+    var height: Int = 0
+    var cameraMake: String?
+    var cameraModel: String?
+    var lensModel: String?
+    var focalLength: String?
+    var aperture: String?
+    var iso: Int?
+    var shutterSpeed: String?
+    var gpsLatitude: Double?
+    var gpsLongitude: Double?
+
+    var cameraSummary: String? {
+        let parts = [cameraMake, cameraModel]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !parts.isEmpty else { return nil }
+        if parts.count == 2, parts[1].localizedCaseInsensitiveContains(parts[0]) { return parts[1] }
+        return parts.joined(separator: " ")
+    }
+
+    var exposureSummary: String? {
+        var parts: [String] = []
+        if let f = focalLength, !f.isEmpty { parts.append(f) }
+        if let a = aperture, !a.isEmpty { parts.append(a) }
+        if let s = shutterSpeed, !s.isEmpty { parts.append(s) }
+        if let iso, iso > 0 { parts.append("ISO \(iso)") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    var resolutionText: String? {
+        guard width > 0 && height > 0 else { return nil }
+        let mp = Double(width * height) / 1_000_000.0
+        return mp >= 1.0 ? "\(width) × \(height) (\(String(format: "%.1f", mp)) MP)" : "\(width) × \(height)"
+    }
+
+    var hasGPS: Bool { gpsLatitude != nil && gpsLongitude != nil }
+}
+
+struct Entry: Codable, Identifiable, Hashable, Sendable {
     let name: String
     let is_dir: Bool
     let size: Int64
     let modified: String?
-    let sign: String?
-    var thumb: String? = nil
-    var folder = "/"
-    enum CodingKeys: CodingKey { case name, is_dir, size, modified, sign, thumb }
-    var id: String { (folder == "/" ? "" : folder) + "/" + name }
+    var sign: String?
+    var thumb: String?
+    var folder: String = "/"
+    var provider: String?
+
+    enum CodingKeys: String, CodingKey { case name, is_dir, size, modified, sign, thumb, provider }
+
+    var id: String { folder == "/" ? "/" + name : folder + "/" + name }
     var ext: String { (name as NSString).pathExtension.lowercased() }
-    var video: Bool { ["mov","mp4","m4v","webm","mkv","3gp"].contains(ext) }
-    var photo: Bool { ["jpg","jpeg","heif","heic","png","webp","gif","avif","tif","tiff","dng"].contains(ext) }
+    var video: Bool { ["mov","mp4","m4v","webm","mkv","3gp","avi","ts","mts","m2ts","flv","wmv"].contains(ext) }
+    var photo: Bool { ["jpg","jpeg","heif","heic","png","webp","gif","avif","tif","tiff","dng","bmp","cr2","cr3","nef","arw"].contains(ext) }
+    var audio: Bool { ["mp3","m4a","aac","flac","wav","ogg","opus","aiff","alac"].contains(ext) }
+    var document: Bool { ["pdf","txt","md","json","xml","doc","docx","xls","xlsx","ppt","pptx","pages","numbers","key","rtf","csv","html","nfo","log"].contains(ext) }
+    var archive: Bool { ["zip","rar","7z","tar","gz","tgz","bz2","xz","dmg","iso"].contains(ext) }
     var stem: String { (id as NSString).deletingPathExtension.lowercased() }
+    var nameStem: String { (name as NSString).deletingPathExtension.lowercased() }
+
+    var category: MobileFileCategory {
+        if is_dir { return .folder }
+        if video { return .video }
+        if photo { return .photo }
+        if audio { return .audio }
+        if document { return .document }
+        if archive { return .archive }
+        return .other
+    }
+
+    var modifiedDate: Date? {
+        guard let modified, !modified.isEmpty else { return nil }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = iso.date(from: modified) { return d }
+        iso.formatOptions = [.withInternetDateTime]
+        if let d = iso.date(from: modified) { return d }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        return f.date(from: String(modified.prefix(19)))
+    }
+
     var day: String {
         if let m = name.firstMatch(of: /(?:^|[^0-9])((?:19|20)[0-9]{2})[-_.]?([01][0-9])[-_.]?([0-3][0-9])(?:[^0-9]|$)/),
            let month = Int(m.2), (1...12).contains(month), let day = Int(m.3), (1...31).contains(day) {
             return "\(m.1)-\(m.2)-\(m.3)"
         }
+        if let msDate = Self.parseWeChatUnixMillisDate(name) {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.dateFormat = "yyyy-MM-dd"
+            return f.string(from: msDate)
+        }
         return String(modified?.prefix(10) ?? "未知日期")
     }
+
+    var bestCaptureDate: Date {
+        if let parsed = Self.parseFilenameDate(name) { return parsed }
+        return modifiedDate ?? Date(timeIntervalSince1970: 0)
+    }
+
+    static func parseWeChatUnixMillisDate(_ name: String) -> Date? {
+        guard let m = name.firstMatch(of: /(?:^|[^0-9])(1[5-9][0-9]{11})(?:[^0-9]|$)/),
+              let ms = Double(m.1) else { return nil }
+        let d = Date(timeIntervalSince1970: ms / 1000.0)
+        return d.timeIntervalSince1970 > 1_262_304_000 ? d : nil
+    }
+
+    static func parseFilenameDate(_ name: String) -> Date? {
+        if let d = parseWeChatUnixMillisDate(name) { return d }
+        guard let m = name.firstMatch(of: /(?:^|[^0-9])((?:19|20)[0-9]{2})[-_.]?([01][0-9])[-_.]?([0-3][0-9])(?:[ T_.-]+([0-2][0-9])[-_.]?([0-5][0-9])[-_.]?([0-5][0-9]))?(?:[^0-9]|$)/),
+              let y = Int(m.1), let mo = Int(m.2), (1...12).contains(mo),
+              let da = Int(m.3), (1...31).contains(da) else { return nil }
+        var comps = DateComponents()
+        comps.year = y; comps.month = mo; comps.day = da
+        comps.hour = m.4.flatMap { Int($0) } ?? 12
+        comps.minute = m.5.flatMap { Int($0) } ?? 0
+        comps.second = m.6.flatMap { Int($0) } ?? 0
+        return Calendar.current.date(from: comps)
+    }
+
     var key: String { "\(id)\n\(size)\n\(modified ?? "")" }
+
     func thumbnail(_ base: URL) -> URL? {
-        guard let thumb, !thumb.isEmpty, let u = URL(string:thumb,relativeTo:base)?.absoluteURL,
+        guard let thumb, !thumb.isEmpty, let u = URL(string: thumb, relativeTo: base)?.absoluteURL,
               u.host == base.host, u.port == base.port, u.scheme == base.scheme,
               u.user == nil, u.password == nil, u.path.hasPrefix("/d/") else { return nil }
         return u
     }
+
     func proxy(_ base: URL) -> URL {
         var u = URLComponents(url: base, resolvingAgainstBaseURL: false)!
         u.path = "/p" + id
-        u.queryItems = [.init(name:"force",value:"1"),.init(name:"d",value:"1"),.init(name:"sign",value:sign ?? "")]
-        u.percentEncodedQuery = u.percentEncodedQuery?.replacingOccurrences(of:"+",with:"%2B")
+        u.queryItems = [
+            .init(name: "force", value: "1"),
+            .init(name: "d", value: "1"),
+            .init(name: "sign", value: sign ?? "")
+        ]
+        u.percentEncodedQuery = u.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         return u.url!
     }
 }
 
-struct Page: Decodable {
+/// Restores desktop parity for smart video + NFO/poster/thumb pairing & clutter hiding on iOS!
+struct MobileSidecarAnalysis: Sendable {
+    let visibleItems: [Entry]
+    let posterByVideoID: [String: Entry]
+    let hiddenCount: Int
+
+    static func analyze(_ items: [Entry], enabled: Bool = true, hideMatchedSidecars: Bool = true) -> MobileSidecarAnalysis {
+        guard enabled, !items.isEmpty else {
+            return MobileSidecarAnalysis(visibleItems: items, posterByVideoID: [:], hiddenCount: 0)
+        }
+        let videos = items.filter { !$0.is_dir && $0.video }
+        guard !videos.isEmpty else {
+            return MobileSidecarAnalysis(visibleItems: items, posterByVideoID: [:], hiddenCount: 0)
+        }
+
+        let nfoStems = Set(items.filter { !$0.is_dir && $0.ext == "nfo" }.map(\.nameStem))
+        var imagesByKey: [String: Entry] = [:]
+        for img in items where !img.is_dir && img.photo {
+            imagesByKey[img.nameStem] = img
+        }
+
+        var posterByVideoID: [String: Entry] = [:]
+        var hiddenIDs: Set<String> = []
+        let suffixes = ["-poster", "_poster", "-thumb", "_thumb", "-fanart", "_fanart", "-landscape", "_landscape"]
+
+        for v in videos {
+            let stem = v.nameStem
+            let hasNfo = nfoStems.contains(stem)
+            var matchedPoster: Entry?
+            // Priority: -poster -> -thumb -> exact same stem (when .nfo exists)
+            for s in ["-poster", "_poster", "-thumb", "_thumb"] {
+                if let p = imagesByKey[stem + s] {
+                    matchedPoster = p
+                    break
+                }
+            }
+            if matchedPoster == nil && hasNfo, let exact = imagesByKey[stem] {
+                matchedPoster = exact
+            }
+            if let poster = matchedPoster {
+                posterByVideoID[v.id] = poster
+                hiddenIDs.insert(poster.id)
+            }
+            if hasNfo {
+                for nfo in items where !nfo.is_dir && nfo.ext == "nfo" && nfo.nameStem == stem {
+                    hiddenIDs.insert(nfo.id)
+                }
+            }
+            for s in suffixes {
+                if let extra = imagesByKey[stem + s] {
+                    hiddenIDs.insert(extra.id)
+                }
+            }
+        }
+
+        let visible = hideMatchedSidecars ? items.filter { !hiddenIDs.contains($0.id) } : items
+        return MobileSidecarAnalysis(visibleItems: visible, posterByVideoID: posterByVideoID, hiddenCount: hiddenIDs.count)
+    }
+
+    static func sort(_ items: [Entry], by option: FileSortOption, descending: Bool) -> [Entry] {
+        items.sorted { a, b in
+            if a.is_dir != b.is_dir { return a.is_dir && !b.is_dir }
+            let asc: Bool
+            switch option {
+            case .name:
+                asc = a.name.localizedStandardCompare(b.name) == .orderedAscending
+            case .modified:
+                asc = (a.modified ?? "") < (b.modified ?? "")
+            case .size:
+                asc = a.size < b.size
+            case .kind:
+                asc = (a.category.rawValue, a.ext, a.name) < (b.category.rawValue, b.ext, b.name)
+            }
+            return descending ? !asc : asc
+        }
+    }
+}
+
+struct PhotoAssetRecord: Codable, Identifiable, Hashable, Sendable {
+    var id: String            // "\(siteID)::\(remotePath)"
+    var siteID: String
+    var sourcePath: String
+    var remotePath: String
+    var parentDir: String
+    var name: String
+    var size: Int64
+    var isVideo: Bool
+    var isLivePhoto: Bool
+    var takenAt: Date
+    var modified: String?
+    var sign: String?
+    var thumb: String?
+    var pairedVideoPath: String?
+    var pairedVideoSign: String?
+    var isFavorite: Bool
+    var exif: ExifInfo
+
+    var entry: Entry {
+        Entry(name: name, is_dir: false, size: size, modified: modified, sign: sign, thumb: thumb, folder: parentDir, provider: nil)
+    }
+
+    var pairedVideoEntry: Entry? {
+        guard let p = pairedVideoPath else { return nil }
+        let dir = (p as NSString).deletingLastPathComponent
+        let n = (p as NSString).lastPathComponent
+        return Entry(name: n, is_dir: false, size: 0, modified: modified, sign: pairedVideoSign, thumb: nil, folder: dir.isEmpty ? "/" : dir, provider: nil)
+    }
+}
+
+// MARK: - OpenList HTTP Client (Supports Both Local 127.0.0.1 and Remote NAS/VPS)
+
+struct Page: Decodable, Sendable {
     var content: [Entry]?
     let total: Int
+    let provider: String?
+    enum CodingKeys: String, CodingKey { case content, total, provider }
+    init(content: [Entry]?, total: Int, provider: String? = nil) {
+        self.content = content; self.total = total; self.provider = provider
+    }
 }
+
 struct Reply: Decodable { let code: Int; let message: String?; let data: Page? }
-struct DriveError: LocalizedError {
+struct LoginData: Decodable { let token: String? }
+struct LoginReply: Decodable { let code: Int; let message: String?; let data: LoginData? }
+struct SearchPage: Decodable { let content: [SearchItem]? }
+struct SearchItem: Decodable { let parent: String; let name: String; let is_dir: Bool; let size: Int64 }
+struct SearchReply: Decodable { let code: Int; let message: String?; let data: SearchPage? }
+struct GetItemReply: Decodable { let code: Int; let message: String?; let data: Entry? }
+
+struct DriveError: LocalizedError, Sendable {
     let text: String
     init(_ message: String) { text = message }
     var errorDescription: String? { text }
 }
 
-struct Drive {
+struct Drive: Sendable {
+    let siteID: String
+    let siteName: String
+    let isLocal: Bool
     let base: URL
     let token: String
+
+    init(base: URL, token: String, siteID: String = "local-openlist", siteName: String = "本机 OpenList", isLocal: Bool = true) {
+        self.base = base
+        self.token = token
+        self.siteID = siteID
+        self.siteName = siteName
+        self.isLocal = isLocal
+    }
+
     static let session: URLSession = {
         let c = URLSessionConfiguration.ephemeral
         c.urlCache = nil
-        c.httpMaximumConnectionsPerHost = 4
+        c.httpMaximumConnectionsPerHost = 6
         c.timeoutIntervalForRequest = 30
-        return URLSession(configuration:c, delegate:LocalOnly(), delegateQueue:nil)
+        c.timeoutIntervalForResource = 0
+        return URLSession(configuration: c, delegate: LocalOnly(), delegateQueue: nil)
     }()
+
+    static let remoteSession: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.urlCache = nil
+        c.httpMaximumConnectionsPerHost = 6
+        c.timeoutIntervalForRequest = 30
+        c.timeoutIntervalForResource = 0
+        return URLSession(configuration: c)
+    }()
+
+    private var activeSession: URLSession { isLocal ? Self.session : Self.remoteSession }
+
+    static func loginRemote(base: URL, username: String, password: String) async throws -> String {
+        var req = URLRequest(url: base.appendingPathComponent("api/auth/login"))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["username": username, "password": password])
+        let (bytes, _) = try await remoteSession.data(for: req)
+        let res = try JSONDecoder().decode(LoginReply.self, from: bytes)
+        guard res.code == 200, let tok = res.data?.token, !tok.isEmpty else {
+            throw DriveError(res.message ?? "远程站点登录失败")
+        }
+        return tok
+    }
+
     func list(_ path: String, page: Int, refresh: Bool = false) async throws -> Page {
-        var r = URLRequest(url:base.appendingPathComponent("api/fs/list"))
+        var r = URLRequest(url: base.appendingPathComponent("api/fs/list"))
         r.httpMethod = "POST"
-        r.setValue(token,forHTTPHeaderField:"Authorization")
-        r.setValue("application/json",forHTTPHeaderField:"Content-Type")
-        r.httpBody = try JSONSerialization.data(withJSONObject:["path":path,"page":page,"per_page":100,"refresh":refresh,"password":""])
-        let (bytes,_) = try await Self.session.data(for:r)
-        let res = try JSONDecoder().decode(Reply.self,from:bytes)
+        if !token.isEmpty { r.setValue(token, forHTTPHeaderField: "Authorization") }
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        r.httpBody = try JSONSerialization.data(withJSONObject: ["path": path, "page": page, "per_page": 100, "refresh": refresh, "password": ""])
+        let (bytes, _) = try await activeSession.data(for: r)
+        let res = try JSONDecoder().decode(Reply.self, from: bytes)
         guard res.code == 200, var page = res.data else { throw DriveError(res.message ?? "目录读取失败") }
         var items = page.content ?? []
-        for i in items.indices { items[i].folder = path }
-        page.content = items.filter { !$0.name.isEmpty && ![".",".."].contains($0.name) && !$0.name.contains("/") }
+        for i in items.indices {
+            items[i].folder = path
+            if items[i].provider == nil { items[i].provider = page.provider }
+        }
+        page.content = items.filter { !$0.name.isEmpty && ![".", ".."].contains($0.name) && !$0.name.contains("/") }
         return page
+    }
+
+    func getItem(_ path: String) async throws -> Entry {
+        var r = URLRequest(url: base.appendingPathComponent("api/fs/get"))
+        r.httpMethod = "POST"
+        if !token.isEmpty { r.setValue(token, forHTTPHeaderField: "Authorization") }
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        r.httpBody = try JSONSerialization.data(withJSONObject: ["path": path, "password": ""])
+        let (bytes, _) = try await activeSession.data(for: r)
+        let res = try JSONDecoder().decode(GetItemReply.self, from: bytes)
+        guard res.code == 200, var item = res.data else { throw DriveError(res.message ?? "获取文件信息失败") }
+        let parent = (path as NSString).deletingLastPathComponent
+        item.folder = parent.isEmpty ? "/" : parent
+        return item
+    }
+
+    func search(parent: String, keywords: String) async throws -> [Entry] {
+        var r = URLRequest(url: base.appendingPathComponent("api/fs/search"))
+        r.httpMethod = "POST"
+        if !token.isEmpty { r.setValue(token, forHTTPHeaderField: "Authorization") }
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        r.httpBody = try JSONSerialization.data(withJSONObject: ["parent": parent, "keywords": keywords, "scope": 0, "page": 1, "per_page": 100, "password": ""])
+        let (bytes, _) = try await activeSession.data(for: r)
+        let res = try JSONDecoder().decode(SearchReply.self, from: bytes)
+        guard res.code == 200 else { throw DriveError(res.message ?? "搜索失败") }
+        return (res.data?.content ?? []).map {
+            Entry(name: $0.name, is_dir: $0.is_dir, size: $0.size, modified: nil, sign: nil, thumb: nil, folder: $0.parent.isEmpty ? "/" : $0.parent, provider: nil)
+        }
+    }
+
+    /// Streams any remote file directly to a local file URL with live progress (zero full-file RAM buffering!).
+    func downloadToFile(entry: Entry, progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
+        let fresh = (try? await getItem(entry.id)) ?? entry
+        let url = fresh.proxy(base)
+        var req = URLRequest(url: url)
+        if !token.isEmpty { req.setValue(token, forHTTPHeaderField: "Authorization") }
+        let (bytes, resp) = try await activeSession.bytes(for: req)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw DriveError("下载失败（HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0)）")
+        }
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("OpenListDriveDownloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let safeName = fresh.name.replacingOccurrences(of: "/", with: "_")
+        let dest = tempDir.appendingPathComponent(safeName)
+        try? FileManager.default.removeItem(at: dest)
+        FileManager.default.createFile(atPath: dest.path, contents: nil)
+        let fh = try FileHandle(forWritingTo: dest)
+        defer { try? fh.close() }
+
+        let total = max(fresh.size, http.expectedContentLength)
+        var written: Int64 = 0
+        var buf = Data()
+        buf.reserveCapacity(128 * 1024)
+        for try await byte in bytes {
+            try Task.checkCancellation()
+            buf.append(byte)
+            if buf.count >= 128 * 1024 {
+                try fh.write(contentsOf: buf)
+                written += Int64(buf.count)
+                buf.removeAll(keepingCapacity: true)
+                if total > 0 { progress(min(1.0, Double(written) / Double(total))) }
+            }
+        }
+        if !buf.isEmpty {
+            try fh.write(contentsOf: buf)
+            written += Int64(buf.count)
+        }
+        progress(1.0)
+        return dest
     }
 }
 
@@ -86,8 +500,8 @@ struct Cursor {
     var queue: [String]
     var seen: Set<String>
     var page = 1
-    var photos = [String:Entry]()
-    var movies = [String:Entry]()
+    var photos = [String: Entry]()
+    var movies = [String: Entry]()
     var count = 0
     init(root: String) { queue = [root]; seen = [root] }
     mutating func accept(_ batch: Page) {
@@ -107,11 +521,15 @@ struct Cursor {
         if items.isEmpty || page * 100 >= batch.total { queue.removeFirst(); page = 1 }
         else { page += 1 }
     }
-    var sections: [(String,[Entry])] {
+    var sections: [(String, [Entry])] {
         let paired = Set(photos.values.compactMap { $0.photo ? movies[$0.stem]?.id : nil })
-        let groups = Dictionary(grouping:photos.values.filter { !paired.contains($0.id) }, by:\.day)
-        return groups.keys.sorted(by:>).map { day in
-            (day,groups[day]!.sorted { ($0.modified ?? "",$0.id) > ($1.modified ?? "",$1.id) })
+        let groups = Dictionary(grouping: photos.values.filter { !paired.contains($0.id) }, by: \.day)
+        return groups.keys.sorted(by: >).map { day in
+            (day, groups[day]!.sorted { ($0.modified ?? "", $0.id) > ($1.modified ?? "", $1.id) })
         }
     }
+}
+
+func formatByteCount(_ bytes: Int64) -> String {
+    ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
 }
