@@ -539,6 +539,37 @@ struct Drive: Sendable {
         guard res.code == 200 else { throw DriveError(res.message ?? "新建文件夹失败") }
     }
 
+    /// Streams a local file directly to OpenList via `PUT /api/fs/put` (zero full-file RAM buffering).
+    func uploadFile(localURL: URL, toDir: String, remoteName: String? = nil, progress: @escaping @Sendable (Double) -> Void) async throws {
+        let accessed = localURL.startAccessingSecurityScopedResource()
+        defer { if accessed { localURL.stopAccessingSecurityScopedResource() } }
+
+        let fileName = (remoteName?.isEmpty == false ? remoteName! : localURL.lastPathComponent)
+            .replacingOccurrences(of: "/", with: "_")
+        let cleanDir = toDir == "/" ? "" : (toDir.hasSuffix("/") ? String(toDir.dropLast()) : toDir)
+        let targetPath = "\(cleanDir)/\(fileName)"
+        let encodedPath = targetPath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? targetPath
+
+        let fileSize = (try? FileManager.default.attributesOfItem(atPath: localURL.path)[.size] as? Int64) ?? 0
+        var req = URLRequest(url: base.appendingPathComponent("api/fs/put"))
+        req.httpMethod = "PUT"
+        if !token.isEmpty { req.setValue(token, forHTTPHeaderField: "Authorization") }
+        req.setValue(encodedPath, forHTTPHeaderField: "File-Path")
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        req.setValue("true", forHTTPHeaderField: "As-Task")
+        if fileSize > 0 { req.setValue(String(fileSize), forHTTPHeaderField: "Content-Length") }
+        req.timeoutInterval = 0
+
+        progress(0.05)
+        let (bytes, resp) = try await activeSession.upload(for: req, fromFile: localURL)
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw DriveError("上传失败（HTTP \(http.statusCode)）")
+        }
+        let res = try JSONDecoder().decode(GenericReply.self, from: bytes)
+        guard res.code == 200 else { throw DriveError(res.message ?? "上传失败") }
+        progress(1.0)
+    }
+
     /// Streams any remote file directly to a local file URL with live progress (zero full-file RAM buffering!).
     func downloadToFile(entry: Entry, progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
         let fresh = (try? await getItem(entry.id)) ?? entry

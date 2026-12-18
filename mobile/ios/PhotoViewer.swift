@@ -261,12 +261,12 @@ struct PhotoPagerSheet: View {
 
                         Spacer(minLength: 4)
 
-                        HStack(spacing: 6) {
+                        HStack(spacing: 4) {
                             Button { startDownload(for: current) } label: {
                                 Image(systemName: "square.and.arrow.down")
                                     .font(.body.weight(.medium))
                                     .foregroundStyle(.white)
-                                    .frame(width: 34, height: 34)
+                                    .frame(width: 36, height: 36)
                             }
                             .buttonStyle(.plain)
 
@@ -279,7 +279,7 @@ struct PhotoPagerSheet: View {
                                 Image(systemName: showInspector ? "info.circle.fill" : "info.circle")
                                     .font(.body.weight(.medium))
                                     .foregroundStyle(.white)
-                                    .frame(width: 34, height: 34)
+                                    .frame(width: 36, height: 36)
                             }
                             .buttonStyle(.plain)
                         }
@@ -335,33 +335,32 @@ struct PhotoPagerSheet: View {
                             thumbnailFilmstrip
                         }
 
-                        HStack {
-                            Spacer()
+                        HStack(spacing: 0) {
                             Button { toggleFavorite(for: current) } label: {
                                 Image(systemName: currentIsFavorite ? "heart.fill" : "heart")
-                                    .font(.title3)
-                                    .foregroundStyle(currentIsFavorite ? Color.pink : Color.white.opacity(0.9))
-                                    .frame(width: 44, height: 36)
+                                    .font(.system(size: 19, weight: .regular))
+                                    .foregroundStyle(currentIsFavorite ? Color.pink : Color.white.opacity(0.92))
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 40)
                             }
-                            Spacer()
 
                             if current.isLivePhoto && current.pairedVideoEntry != nil {
                                 Button { playLivePhoto.toggle() } label: {
                                     Image(systemName: "livephoto")
-                                        .font(.title3)
-                                        .foregroundStyle(playLivePhoto ? Color.yellow : Color.white.opacity(0.9))
-                                        .frame(width: 44, height: 36)
+                                        .font(.system(size: 19, weight: .regular))
+                                        .foregroundStyle(playLivePhoto ? Color.yellow : Color.white.opacity(0.92))
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 40)
                                 }
-                                Spacer()
                             }
 
                             Button { copyDirectLink(for: current) } label: {
                                 Image(systemName: "link")
-                                    .font(.title3)
-                                    .foregroundStyle(Color.white.opacity(0.9))
-                                    .frame(width: 44, height: 36)
+                                    .font(.system(size: 19, weight: .regular))
+                                    .foregroundStyle(Color.white.opacity(0.92))
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 40)
                             }
-                            Spacer()
 
                             Button {
                                 withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
@@ -370,20 +369,21 @@ struct PhotoPagerSheet: View {
                                 loadExifIfNeeded(for: current)
                             } label: {
                                 Image(systemName: "ellipsis")
-                                    .font(.title3)
-                                    .foregroundStyle(Color.white.opacity(0.9))
-                                    .frame(width: 44, height: 36)
+                                    .font(.system(size: 19, weight: .regular))
+                                    .foregroundStyle(Color.white.opacity(0.92))
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 40)
                             }
-                            Spacer()
 
                             Button { startDownload(for: current) } label: {
                                 Image(systemName: "square.and.arrow.down")
-                                    .font(.title3)
-                                    .foregroundStyle(Color.white.opacity(0.9))
-                                    .frame(width: 44, height: 36)
+                                    .font(.system(size: 19, weight: .regular))
+                                    .foregroundStyle(Color.white.opacity(0.92))
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 40)
                             }
-                            Spacer()
                         }
+                        .padding(.horizontal, 8)
                         .padding(.bottom, 4)
                     }
                     .padding(.top, 8)

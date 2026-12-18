@@ -150,10 +150,43 @@ struct ShareSheet: UIViewControllerRepresentable {
     let items: [Any]
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
+        let vc = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        if let pop = vc.popoverPresentationController,
+           let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
+           let rootView = windowScene.windows.first?.rootViewController?.view {
+            pop.sourceView = rootView
+            pop.sourceRect = CGRect(x: rootView.bounds.midX, y: rootView.bounds.maxY - 60, width: 1, height: 1)
+            pop.permittedArrowDirections = []
+        }
+        return vc
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+/// Native iOS document picker for selecting local files to upload directly to any OpenList cloud drive.
+struct DocumentUploadPicker: UIViewControllerRepresentable {
+    var allowsMultiple: Bool = true
+    let onPick: ([URL]) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        picker.allowsMultipleSelection = allowsMultiple
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: ([URL]) -> Void
+        init(onPick: @escaping ([URL]) -> Void) { self.onPick = onPick }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            onPick(urls)
+        }
+    }
 }
 
 struct QuickLookSheet: UIViewControllerRepresentable {

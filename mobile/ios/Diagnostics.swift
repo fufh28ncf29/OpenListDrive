@@ -55,35 +55,38 @@ final class MobileDiagnostics: @unchecked Sendable {
         let marker = "Started \(ISO8601DateFormatter().string(from: Date())) | \(Self.environmentSummary())"
         try? marker.write(to: sessionMarkerURL, atomically: true, encoding: .utf8)
 
-        // 2. Install NSException handler
-        NSSetUncaughtExceptionHandler { exception in
-            let text = """
-            === Uncaught NSException ===
-            Time: \(ISO8601DateFormatter().string(from: Date()))
-            Name: \(exception.name.rawValue)
-            Reason: \(exception.reason ?? "unknown")
-            Stack:
-            \(exception.callStackSymbols.joined(separator: "\n"))
-            """
-            MobileDiagnostics.writeEmergencyCrash(text)
-        }
-
-        // 3. Install POSIX fatal signal handlers (writes raw crash note directly via POSIX write)
-        let signals: [Int32] = [SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE]
-        for sig in signals {
-            signal(sig) { s in
-                let msg = "=== Fatal POSIX Signal \(s) ===\nNote: Caught fatal signal during execution (common with Go runtime/LiveContainer signal conflict or memory fault).\n"
-                if let dirPtr = MobileDiagnostics.staticCrashDirPath {
-                    let path = String(cString: dirPtr) + "/crash-signal-\(s).log"
-                    let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
-                    if fd >= 0 {
-                        msg.withCString { ptr in _ = write(fd, ptr, strlen(ptr)) }
-                        close(fd)
-                    }
-                }
-                signal(s, SIG_DFL)
-                raise(s)
+        // 2. Skip overriding LiveContainer's own exception/signal hooks (prevents instant crash on guest launch!)
+        if !Self.isLikelyLiveContainer() {
+            NSSetUncaughtExceptionHandler { exception in
+                let text = """
+                === Uncaught NSException ===
+                Time: \(ISO8601DateFormatter().string(from: Date()))
+                Name: \(exception.name.rawValue)
+                Reason: \(exception.reason ?? "unknown")
+                Stack:
+                \(exception.callStackSymbols.joined(separator: "\n"))
+                """
+                MobileDiagnostics.writeEmergencyCrash(text)
             }
+
+            let signals: [Int32] = [SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE]
+            for sig in signals {
+                signal(sig) { s in
+                    let msg = "=== Fatal POSIX Signal \(s) ===\nNote: Caught fatal signal during execution.\n"
+                    if let dirPtr = MobileDiagnostics.staticCrashDirPath {
+                        let path = String(cString: dirPtr) + "/crash-signal-\(s).log"
+                        let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+                        if fd >= 0 {
+                            msg.withCString { ptr in _ = write(fd, ptr, strlen(ptr)) }
+                            close(fd)
+                        }
+                    }
+                    signal(s, SIG_DFL)
+                    raise(s)
+                }
+            }
+        } else {
+            info("Lifecycle", "LiveContainer host detected; preserving host exception & signal handlers")
         }
 
         info("Lifecycle", "App launched | \(Self.environmentSummary())")

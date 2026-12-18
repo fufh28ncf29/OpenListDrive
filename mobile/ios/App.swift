@@ -140,6 +140,9 @@ private struct RootShellView: View {
     @State private var selectedTab: AppTab = .files
     @State private var showAddRemote = false
     @State private var exportItem: ShareItem?
+    @State private var incomingFileURL: URL?
+    @State private var incomingUploadStatus: String?
+    @State private var incomingToast: String?
 
     private var useSplitSidebar: Bool {
         if UIDevice.current.userInterfaceIdiom == .pad { return true }
@@ -195,6 +198,67 @@ private struct RootShellView: View {
         }
         .sheet(item: $exportItem) { item in
             ShareSheet(items: [item.url])
+        }
+        .sheet(isPresented: Binding(
+            get: { incomingFileURL != nil && session.activeDrive != nil },
+            set: { if !$0 { incomingFileURL = nil } }
+        )) {
+            if let url = incomingFileURL, let drive = session.activeDrive {
+                CloudFolderPickerSheet(
+                    drive: drive,
+                    title: "上传「\(url.lastPathComponent)」到",
+                    initialPath: "/"
+                ) { dstDir in
+                    incomingFileURL = nil
+                    uploadSharedFile(url, drive: drive, toDir: dstDir)
+                }
+            }
+        }
+        .onOpenURL { url in
+            guard url.isFileURL else { return }
+            MobileDiagnostics.shared.info("ShareIn", "Received file via OpenIn/Share: \(url.lastPathComponent)")
+            incomingFileURL = url
+        }
+        .overlay(alignment: .bottom) {
+            VStack(spacing: 8) {
+                if let status = incomingUploadStatus {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(status).font(.caption.weight(.medium)).lineLimit(1)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .liquidGlassCapsule(interactive: false)
+                }
+                if let toast = incomingToast {
+                    Text(toast)
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        .liquidGlassCapsule(interactive: false)
+                }
+            }
+            .padding(.bottom, 74)
+        }
+    }
+
+    private func uploadSharedFile(_ url: URL, drive: Drive, toDir: String) {
+        incomingUploadStatus = "正在上传 \(url.lastPathComponent) 至 \(toDir)..."
+        Task {
+            do {
+                try await drive.uploadFile(localURL: url, toDir: toDir) { _ in }
+                await MainActor.run {
+                    incomingUploadStatus = nil
+                    incomingToast = "已成功上传 \(url.lastPathComponent)"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { incomingToast = nil }
+                }
+            } catch {
+                await MainActor.run {
+                    incomingUploadStatus = nil
+                    incomingToast = "上传失败：\(error.localizedDescription)"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { incomingToast = nil }
+                }
+            }
         }
     }
 

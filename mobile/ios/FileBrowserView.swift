@@ -56,6 +56,8 @@ struct FileBrowserView: View {
     @State private var downloadFileName = ""
     @State private var downloadProgress: Double?
     @State private var downloadTask: Task<Void, Never>?
+    @State private var showUploadPicker = false
+    @State private var uploadStatusText: String?
     @State private var toastMessage: String?
 
     struct PhotoLaunch: Identifiable {
@@ -177,6 +179,17 @@ struct FileBrowserView: View {
                         .padding(.vertical, 9)
                         .liquidGlassCapsule(interactive: false)
                 }
+                if let msg = uploadStatusText {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(msg)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .liquidGlassCapsule(interactive: false)
+                }
                 if isMutating {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
@@ -201,12 +214,21 @@ struct FileBrowserView: View {
         }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    showUploadPicker = true
+                } label: {
+                    Image(systemName: "plus.circle")
+                        .frame(width: 28, height: 28)
+                }
+                .accessibilityLabel("上传本地文件")
+
                 Button(isSelecting ? "完成" : "选择") {
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
                         isSelecting.toggle()
                         if !isSelecting { selectedIDs.removeAll() }
                     }
                 }
+                .frame(height: 28)
 
                 if !isSelecting {
                     Button {
@@ -215,6 +237,7 @@ struct FileBrowserView: View {
                         }
                     } label: {
                         Image(systemName: viewMode == "grid" ? "list.bullet" : "square.grid.2x2")
+                            .frame(width: 28, height: 28)
                     }
 
                     Menu {
@@ -280,6 +303,11 @@ struct FileBrowserView: View {
         }
         .sheet(item: $shareItem) { item in
             ShareSheet(items: [item.url])
+        }
+        .sheet(isPresented: $showUploadPicker) {
+            DocumentUploadPicker(allowsMultiple: true) { urls in
+                uploadLocalFiles(urls)
+            }
         }
         .sheet(item: $pendingTransfer) { req in
             CloudFolderPickerSheet(drive: drive, title: "选择\(req.mode.rawValue)目标目录", initialPath: "/") { dstDir in
@@ -860,6 +888,38 @@ struct FileBrowserView: View {
         }
     }
 
+    private func uploadLocalFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        uploadStatusText = "准备上传 \(urls.count) 个文件..."
+        Task {
+            var ok = 0
+            var failMsg: String?
+            for (idx, url) in urls.enumerated() {
+                await MainActor.run {
+                    uploadStatusText = "正在上传 (\(idx + 1)/\(urls.count)) \(url.lastPathComponent)"
+                }
+                do {
+                    try await drive.uploadFile(localURL: url, toDir: path) { _ in }
+                    ok += 1
+                } catch {
+                    failMsg = error.localizedDescription
+                    MobileDiagnostics.shared.error("Upload", "Failed uploading \(url.lastPathComponent): \(error.localizedDescription)")
+                }
+            }
+            await MainActor.run {
+                uploadStatusText = nil
+                if ok > 0 {
+                    showToast(failMsg == nil ? "已上传 \(ok) 个文件" : "成功 \(ok) 个，部分失败：\(failMsg!)")
+                } else if let failMsg {
+                    showToast("上传失败：\(failMsg)")
+                }
+            }
+            if ok > 0 {
+                await loadPage(refresh: true)
+            }
+        }
+    }
+
     private func setAsPhotoAlbum(_ dirPath: String) {
         albumRoot = dirPath
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
@@ -876,7 +936,7 @@ struct FileBrowserView: View {
 
 // MARK: - Cloud Destination Folder Picker Sheet (for Copy / Move across drives!)
 
-private struct CloudFolderPickerSheet: View {
+struct CloudFolderPickerSheet: View {
     let drive: Drive
     let title: String
     let initialPath: String

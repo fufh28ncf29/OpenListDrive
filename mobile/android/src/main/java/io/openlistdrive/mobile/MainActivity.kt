@@ -1,66 +1,266 @@
 package io.openlistdrive.mobile
 
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Bundle
 import android.webkit.*
 import android.widget.MediaController
 import android.widget.VideoView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.lazy.grid.*
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.DriveFileMove
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.*
 import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
-    private var drive: Drive? = null
+    private var activeDrive: Drive? = null
+    private val incomingUrisState = mutableStateOf<List<Uri>>(emptyList())
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        Diagnostics.init(applicationContext)
+        handleIncomingIntent(intent)
+
+        setContent {
+            val isDark = isSystemInDarkTheme()
+            val scheme = if (isDark) {
+                darkColorScheme(
+                    primary = Color(0xFF56CCF2),
+                    secondary = Color(0xFF63D9CE),
+                    background = Color(0xFF0E1116),
+                    surface = Color(0xFF161B22),
+                    surfaceVariant = Color(0xFF21262D)
+                )
+            } else {
+                lightColorScheme(
+                    primary = Color(0xFF0A66C2),
+                    secondary = Color(0xFF00897B),
+                    background = Color(0xFFF3F6FA),
+                    surface = Color(0xFFFFFFFF),
+                    surfaceVariant = Color(0xFFE7ECF3)
+                )
+            }
+
+            MaterialTheme(colorScheme = scheme) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    val sharedUris by incomingUrisState
+                    AppRoot(
+                        sharedUris = sharedUris,
+                        onClearShared = { incomingUrisState.value = emptyList() },
+                        onDriveReady = { activeDrive = it }
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                @Suppress("DEPRECATION")
+                val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                if (uri != null) {
+                    Diagnostics.info("ShareIn", "Received ACTION_SEND uri=$uri")
+                    incomingUrisState.value = listOf(uri)
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                @Suppress("DEPRECATION")
+                val list = intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                if (!list.isNullOrEmpty()) {
+                    Diagnostics.info("ShareIn", "Received ACTION_SEND_MULTIPLE count=${list.size}")
+                    incomingUrisState.value = list
+                }
+            }
+        }
+    }
+
     override fun onStop() {
         super.onStop()
-        drive?.clear()
+        activeDrive?.clearMemCache()
         Thread { Core.flush() }.start()
     }
-    override fun onCreate(state: Bundle?) {
-        super.onCreate(state)
-        setContent {
-            val scheme = if (isSystemInDarkTheme()) darkColorScheme(primary=Color(0xFF63D9CE))
-                else lightColorScheme(primary=Color(0xFF006E68))
-            MaterialTheme(colorScheme=scheme) {
-                Surface(Modifier.fillMaxSize()) {
-                    var client by remember { mutableStateOf<Drive?>(null) }
-                    var error by remember { mutableStateOf("") }
-                    var run by remember { mutableIntStateOf(0) }
-                    LaunchedEffect(run) {
-                        error = ""
-                        try {
-                            drive = withContext(Dispatchers.IO) { Core.connect(applicationContext) }
-                            client = drive
-                        } catch (e: Exception) { error = e.message ?: "启动失败" }
+}
+
+// MARK: - Root Session Manager & Adaptive Material 3 Shell
+
+@Composable
+private fun AppRoot(
+    sharedUris: List<Uri>,
+    onClearShared: () -> Unit,
+    onDriveReady: (Drive) -> Unit
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var sites by remember { mutableStateOf(SiteStore.loadSites(ctx)) }
+    var activeSiteId by remember { mutableStateOf(SiteStore.activeId(ctx)) }
+    var drive by remember { mutableStateOf<Drive?>(null) }
+    var connecting by remember { mutableStateOf(true) }
+    var errorMsg by remember { mutableStateOf("") }
+    var showAddSite by remember { mutableStateOf(false) }
+
+    val activeSite = sites.firstOrNull { it.id == activeSiteId } ?: sites.first()
+
+    fun connect(site: SiteConfig) {
+        connecting = true
+        errorMsg = ""
+        drive = null
+        scope.launch {
+            try {
+                val (d, newToken) = Core.connectSite(ctx, site)
+                if (newToken != null) {
+                    val updated = sites.map { if (it.id == site.id) it.copy(token = newToken) else it }
+                    sites = updated
+                    SiteStore.saveSites(ctx, updated)
+                }
+                drive = d
+                onDriveReady(d)
+                connecting = false
+                Diagnostics.info("Session", "Connected to ${site.name} (isLocal=${site.isLocal})")
+            } catch (e: Exception) {
+                connecting = false
+                errorMsg = e.message ?: "连接失败"
+                Diagnostics.error("Session", "Connect failed: $errorMsg")
+            }
+        }
+    }
+
+    LaunchedEffect(activeSiteId) {
+        connect(activeSite)
+    }
+
+    if (showAddSite) {
+        AddRemoteSiteDialog(
+            onDismiss = { showAddSite = false },
+            onAdd = { name, url, user, pass, tok ->
+                val newSite = SiteConfig(
+                    id = "remote-${java.util.UUID.randomUUID().toString().take(8)}",
+                    name = name.ifBlank { "远程 OpenList" },
+                    isLocal = false,
+                    baseURL = url.trim().trimEnd('/'),
+                    username = user.trim(),
+                    password = pass,
+                    token = tok.trim()
+                )
+                val updated = sites + newSite
+                sites = updated
+                SiteStore.saveSites(ctx, updated)
+                activeSiteId = newSite.id
+                SiteStore.setActiveId(ctx, newSite.id)
+                showAddSite = false
+            }
+        )
+    }
+
+    val currentDrive = drive
+    if (currentDrive != null) {
+        HomeScaffold(
+            drive = currentDrive,
+            sites = sites,
+            activeSiteId = activeSiteId,
+            sharedUris = sharedUris,
+            onClearShared = onClearShared,
+            onSelectSite = { id ->
+                activeSiteId = id
+                SiteStore.setActiveId(ctx, id)
+            },
+            onAddSite = { showAddSite = true },
+            onRemoveSite = { id ->
+                if (id != SiteConfig.localDefault.id) {
+                    val updated = sites.filterNot { it.id == id }
+                    sites = updated
+                    SiteStore.saveSites(ctx, updated)
+                    if (activeSiteId == id) {
+                        val fallback = updated.first().id
+                        activeSiteId = fallback
+                        SiteStore.setActiveId(ctx, fallback)
                     }
-                    val d = client
-                    if (d != null) Home(d)
-                    else Column(Modifier.safeDrawingPadding().padding(32.dp),verticalArrangement=Arrangement.Center) {
-                        if (error.isBlank()) Text("正在启动本机 OpenList…")
-                        else { Text(error); Button(onClick={ run++ }) { Text("重试") } }
+                }
+            }
+        )
+    } else {
+        Box(Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp), contentAlignment = Alignment.Center) {
+            ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    Modifier.padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Icon(
+                        if (connecting) Icons.Default.Cloud else Icons.Default.Warning,
+                        contentDescription = null,
+                        tint = if (connecting) MaterialTheme.colorScheme.primary else Color(0xFFFF9800),
+                        modifier = Modifier.size(48.dp)
+                    )
+                    Text(
+                        if (connecting) "正在连接 ${activeSite.name}…" else "连接未就绪",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (connecting) {
+                        CircularProgressIndicator()
+                    } else {
+                        Text(errorMsg, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                        Button(onClick = { connect(activeSite) }, modifier = Modifier.fillMaxWidth()) {
+                            Icon(Icons.Default.Refresh, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("重试连接")
+                        }
+                        OutlinedButton(onClick = { showAddSite = true }, modifier = Modifier.fillMaxWidth()) {
+                            Icon(Icons.Default.Dns, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("连接远程 OpenList 站点")
+                        }
+                        TextButton(onClick = {
+                            val file = Diagnostics.exportReportFile(ctx, "Site=${activeSite.name} | Error=$errorMsg")
+                            val tempDrive = Drive(ctx, "http://127.0.0.1:5244", "", "diag", "diag", true)
+                            tempDrive.shareFile(ctx, file)
+                        }) {
+                            Text("导出诊断日志")
+                        }
                     }
                 }
             }
@@ -68,244 +268,1265 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@Composable private fun Home(d: Drive) {
-    val prefs = LocalContext.current.getSharedPreferences("drive",0)
-    var source by remember { mutableStateOf(prefs.getString("source","").orEmpty()) }
-    var fill by remember { mutableStateOf(prefs.getBoolean("fill",false)) }
+@Composable
+private fun HomeScaffold(
+    drive: Drive,
+    sites: List<SiteConfig>,
+    activeSiteId: String,
+    sharedUris: List<Uri>,
+    onClearShared: () -> Unit,
+    onSelectSite: (String) -> Unit,
+    onAddSite: () -> Unit,
+    onRemoveSite: (String) -> Unit
+) {
+    val ctx = LocalContext.current
+    val prefs = remember { ctx.getSharedPreferences("drive", 0) }
+    val scope = rememberCoroutineScope()
+
+    var albumRoot by remember { mutableStateOf(prefs.getString("source", "").orEmpty()) }
+    var thumbBudgetMB by remember { mutableIntStateOf(prefs.getInt("thumbBudgetMB", 256)) }
+    var allowFullThumb by remember { mutableStateOf(prefs.getBoolean("fill", true)) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
-    var path by rememberSaveable { mutableStateOf("/") }
-    var admin by remember { mutableStateOf(false) }
-    var viewer by remember { mutableStateOf<Pair<Entry,Entry?>?>(null) }
-    var album by remember { mutableStateOf<List<Pair<Entry,Entry?>>>(emptyList()) }
-    val tabs = listOf("文件","时光","设置")
-    val current = viewer
-    if (current != null) {
-        fun close() { viewer = null; album = emptyList() }
-        androidx.compose.ui.window.Dialog(onDismissRequest={ close() },
-            properties=androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth=false)) {
-            Surface(Modifier.fillMaxSize()) {
-                key(current.first.path) {
-                    Viewer(d,current.first,current.second, { offset ->
-                        val index=album.indexOfFirst { it.first.path == current.first.path }
-                        if(index >= 0) album.getOrNull(index+offset)?.let { viewer=it }
-                    }) { close() }
+    var currentPath by rememberSaveable { mutableStateOf("/") }
+    var showAdmin by remember { mutableStateOf(false) }
+
+    var playingVideo by remember { mutableStateOf<Entry?>(null) }
+    var viewerLaunch by remember { mutableStateOf<Pair<List<Entry>, Int>?>(null) }
+    var shareUploadStatus by remember { mutableStateOf<String?>(null) }
+
+    // Incoming shared files upload destination picker
+    if (sharedUris.isNotEmpty()) {
+        FolderPickerDialog(
+            drive = drive,
+            title = "上传 ${sharedUris.size} 个分享文件到",
+            onDismiss = onClearShared,
+            onSelect = { dstDir ->
+                val toUpload = sharedUris.toList()
+                onClearShared()
+                shareUploadStatus = "准备上传 ${toUpload.size} 个文件…"
+                scope.launch {
+                    var ok = 0
+                    for ((i, uri) in toUpload.withIndex()) {
+                        shareUploadStatus = "正在上传 (${i + 1}/${toUpload.size})…"
+                        runCatching { drive.uploadUri(ctx, uri, dstDir) {} }
+                            .onSuccess { ok++ }
+                            .onFailure { Diagnostics.error("ShareIn", "Upload failed: ${it.message}") }
+                    }
+                    shareUploadStatus = if (ok > 0) "已成功上传 $ok 个文件到 $dstDir" else "上传失败，请检查权限或存储"
+                    delay(2600)
+                    shareUploadStatus = null
                 }
             }
-        }
+        )
     }
-    if (admin) {
-        BackHandler { admin = false }
-        Column(Modifier.safeDrawingPadding()) {
-            TextButton(onClick={ admin=false }) { Text("完成 · 本机管理") }
-            Admin(d)
+
+    if (showAdmin) {
+        BackHandler { showAdmin = false }
+        Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = { showAdmin = false }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
+                Text("本机存储与 Crypt 管理", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            }
+            AdminWebView(drive)
         }
         return
     }
-    BackHandler(enabled=current == null && tab == 0 && path != "/") { path = path.substringBeforeLast('/').ifEmpty { "/" } }
-    Column(Modifier.safeDrawingPadding()) {
-        Row(Modifier.fillMaxWidth().padding(16.dp),verticalAlignment=Alignment.CenterVertically) {
-            Text(if (tab == 1) "时光相册" else tabs[tab],style=MaterialTheme.typography.headlineMedium,modifier=Modifier.weight(1f))
-            Text("● 本机",color=MaterialTheme.colorScheme.primary)
+
+    playingVideo?.let { vid ->
+        Dialog(onDismissRequest = { playingVideo = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            VideoPlayerOverlay(drive = drive, entry = vid, onClose = { playingVideo = null })
         }
-        Box(Modifier.weight(1f).fillMaxWidth()) {
+    }
+
+    viewerLaunch?.let { (list, startIdx) ->
+        Dialog(onDismissRequest = { viewerLaunch = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            PhotoPagerOverlay(
+                drive = drive,
+                items = list,
+                initialIndex = startIdx,
+                allowFull = allowFullThumb,
+                budgetMB = thumbBudgetMB,
+                onClose = { viewerLaunch = null }
+            )
+        }
+    }
+
+    BackHandler(enabled = tab == 0 && currentPath != "/") {
+        currentPath = currentPath.substringBeforeLast('/').ifEmpty { "/" }
+    }
+
+    Scaffold(
+        bottomBar = {
+            NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                NavigationBarItem(
+                    selected = tab == 0,
+                    onClick = { tab = 0 },
+                    icon = { Icon(if (tab == 0) Icons.Filled.Folder else Icons.Outlined.Folder, "文件") },
+                    label = { Text("文件") }
+                )
+                NavigationBarItem(
+                    selected = tab == 1,
+                    onClick = { tab = 1 },
+                    icon = { Icon(if (tab == 1) Icons.Filled.PhotoLibrary else Icons.Outlined.PhotoLibrary, "时光") },
+                    label = { Text("时光") }
+                )
+                NavigationBarItem(
+                    selected = tab == 2,
+                    onClick = { tab = 2 },
+                    icon = { Icon(if (tab == 2) Icons.Filled.Settings else Icons.Outlined.Settings, "设置") },
+                    label = { Text("设置") }
+                )
+            }
+        }
+    ) { padding ->
+        Box(Modifier.fillMaxSize().padding(padding)) {
             when (tab) {
-                0 -> key(path) { Files(d,path,{ path=it },{ admin=true },{
-                    source=path; prefs.edit().putString("source",source).apply(); tab=1
-                }) { viewer=Pair(it,null) } }
-                1 -> if (source.isEmpty()) {
-                    TextButton(onClick={ tab=0 },modifier=Modifier.align(Alignment.Center)) { Text("在文件中选取 Crypt 解密目录") }
-                } else key(source) { Gallery(d,source,fill) { item,entries ->
-                    album=entries
-                    viewer=entries.first { it.first.path==item.path }
-                } }
-                else -> Column(Modifier.padding(18.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(16.dp)) {
-                    Text(d.base)
-                    Button(onClick={ admin=true }) { Text("管理存储与 Crypt") }
-                    Text("添加源存储和 Crypt 驱动，使用原加密参数。建议使用只读账户。")
-                    HorizontalDivider()
-                    Text("相册目录 · "+source.ifEmpty { "未选择" })
-                    Row(verticalAlignment=Alignment.CenterVertically) {
-                        Text("允许读取小图原件生成预览",Modifier.weight(1f))
-                        Switch(checked=fill,onCheckedChange={ fill=it; prefs.edit().putBoolean("fill",it).apply() })
+                0 -> FileBrowserScreen(
+                    drive = drive,
+                    path = currentPath,
+                    albumRoot = albumRoot,
+                    allowFull = allowFullThumb,
+                    budgetMB = thumbBudgetMB,
+                    onNavigate = { currentPath = it },
+                    onSetAlbum = { dir ->
+                        albumRoot = dir
+                        prefs.edit().putString("source", dir).apply()
+                    },
+                    onPlayVideo = { playingVideo = it },
+                    onOpenPhotos = { list, idx -> viewerLaunch = list to idx }
+                )
+                1 -> PhotosScreen(
+                    drive = drive,
+                    albumRoot = albumRoot,
+                    allowFull = allowFullThumb,
+                    budgetMB = thumbBudgetMB,
+                    onGoFiles = { tab = 0 },
+                    onOpenViewer = { list, idx -> viewerLaunch = list to idx }
+                )
+                2 -> SettingsScreen(
+                    drive = drive,
+                    sites = sites,
+                    activeSiteId = activeSiteId,
+                    albumRoot = albumRoot,
+                    thumbBudgetMB = thumbBudgetMB,
+                    allowFullThumb = allowFullThumb,
+                    onSelectSite = onSelectSite,
+                    onAddSite = onAddSite,
+                    onRemoveSite = onRemoveSite,
+                    onOpenAdmin = { showAdmin = true },
+                    onChangeBudget = { thumbBudgetMB = it; prefs.edit().putInt("thumbBudgetMB", it).apply() },
+                    onToggleFull = { allowFullThumb = it; prefs.edit().putBoolean("fill", it).apply() }
+                )
+            }
+
+            shareUploadStatus?.let { status ->
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    tonalElevation = 6.dp,
+                    shadowElevation = 6.dp,
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp)
+                ) {
+                    Row(Modifier.padding(horizontal = 18.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Text(status, style = MaterialTheme.typography.labelMedium)
                     }
-                    Text("默认只请求前 96 KiB。开启后，缺少预览的照片可能额外读取最多 8 MiB 原件。只查看，无备份。")
-                    TextButton(onClick={ d.clear() }) { Text("清除内存缩略图") }
-                    TextButton(onClick={ source=""; prefs.edit().remove("source").apply() }) { Text("移除相册入口") }
-                    Text("OpenList Drive · AGPL-3.0\ngithub.com/fufh28ncf29/OpenListDrive")
                 }
             }
         }
-        NavigationBar {
-            tabs.forEachIndexed { index,title ->
-                NavigationBarItem(selected=index==tab,onClick={tab=index},icon={Text(listOf("▤","◫","⚙")[index])},label={Text(title)})
+    }
+}
+
+// MARK: - File Browser Screen (Grid/List, Sidecar Pairing, Sort, Search, Upload, Multi-Select Copy/Move/Delete, Share-Out)
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@Composable
+private fun FileBrowserScreen(
+    drive: Drive,
+    path: String,
+    albumRoot: String,
+    allowFull: Boolean,
+    budgetMB: Int,
+    onNavigate: (String) -> Unit,
+    onSetAlbum: (String) -> Unit,
+    onPlayVideo: (Entry) -> Unit,
+    onOpenPhotos: (List<Entry>, Int) -> Unit
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var entries by remember(drive.siteId, path) { mutableStateOf<List<Entry>>(emptyList()) }
+    var nextPage by remember(drive.siteId, path) { mutableIntStateOf(1) }
+    var total by remember(drive.siteId, path) { mutableIntStateOf(0) }
+    var loading by remember(drive.siteId, path) { mutableStateOf(false) }
+    var errorMsg by remember(drive.siteId, path) { mutableStateOf("") }
+
+    var isGrid by rememberSaveable { mutableStateOf(true) }
+    var hideSidecars by rememberSaveable { mutableStateOf(true) }
+    var sortOption by rememberSaveable { mutableStateOf(SortOption.NAME) }
+    var sortDesc by rememberSaveable { mutableStateOf(false) }
+    var showSortMenu by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var showSearch by remember { mutableStateOf(false) }
+
+    var isSelecting by remember { mutableStateOf(false) }
+    var selectedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var pendingTransfer by remember { mutableStateOf<Pair<String, List<String>>?>(null) }
+    var statusToast by remember { mutableStateOf<String?>(null) }
+    var actionMenuEntry by remember { mutableStateOf<Entry?>(null) }
+
+    val gridState = rememberLazyGridState()
+    val listState = rememberLazyListState()
+
+    fun load(refresh: Boolean) {
+        if (loading) return
+        loading = true
+        errorMsg = ""
+        val target = if (refresh) 1 else nextPage
+        scope.launch {
+            try {
+                val batch = drive.list(path, target, refresh)
+                entries = if (refresh) batch.entries else (entries + batch.entries).distinctBy { it.path }
+                nextPage = batch.next
+                total = batch.total
+            } catch (e: Exception) {
+                errorMsg = e.message ?: "读取目录失败"
+            } finally {
+                loading = false
             }
         }
     }
+
+    LaunchedEffect(drive.siteId, path) {
+        if (entries.isEmpty()) load(true)
+    }
+
+    val uploadLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            var ok = 0
+            for ((i, uri) in uris.withIndex()) {
+                statusToast = "正在上传 (${i + 1}/${uris.size})…"
+                runCatching { drive.uploadUri(ctx, uri, path) {} }
+                    .onSuccess { ok++ }
+                    .onFailure { statusToast = "上传失败：${it.message}" }
+            }
+            if (ok > 0) {
+                statusToast = "已上传 $ok 个文件"
+                load(true)
+            }
+            delay(2400)
+            statusToast = null
+        }
+    }
+
+    val analysis = remember(entries, hideSidecars) { SidecarAnalyzer.analyze(entries, hideSidecars) }
+    val displayed = remember(analysis, searchQuery, sortOption, sortDesc) {
+        val base = if (searchQuery.isBlank()) analysis.visible
+        else analysis.visible.filter { it.name.contains(searchQuery, ignoreCase = true) }
+        SidecarAnalyzer.sort(base, sortOption, sortDesc)
+    }
+
+    val title = if (path == "/") drive.siteName else path.substringAfterLast('/')
+
+    Column(Modifier.fillMaxSize()) {
+        // Uniform aligned Top Bar (every icon button 40x40dp, identical baseline!)
+        Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp) {
+            Column {
+                Row(
+                    Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (path != "/" && !isSelecting) {
+                        IconButton(onClick = { onNavigate(path.substringBeforeLast('/').ifEmpty { "/" }) }, modifier = Modifier.size(40.dp)) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回上级")
+                        }
+                    } else {
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(
+                        if (isSelecting) "已选 ${selectedPaths.size} 项" else title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(horizontal = 4.dp)
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { uploadLauncher.launch(arrayOf("*/*")) }, modifier = Modifier.size(40.dp)) {
+                            Icon(Icons.Default.AddCircleOutline, "上传文件")
+                        }
+                        IconButton(onClick = { showSearch = !showSearch }, modifier = Modifier.size(40.dp)) {
+                            Icon(Icons.Default.Search, "搜索")
+                        }
+                        IconButton(onClick = { isGrid = !isGrid }, modifier = Modifier.size(40.dp)) {
+                            Icon(if (isGrid) Icons.Default.ViewList else Icons.Default.GridView, "切换视图")
+                        }
+                        Box {
+                            IconButton(onClick = { showSortMenu = true }, modifier = Modifier.size(40.dp)) {
+                                Icon(Icons.Default.MoreVert, "更多")
+                            }
+                            DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }) {
+                                DropdownMenuItem(
+                                    text = { Text(if (isSelecting) "退出多选" else "多选操作") },
+                                    leadingIcon = { Icon(Icons.Default.CheckCircleOutline, null) },
+                                    onClick = { isSelecting = !isSelecting; selectedPaths = emptySet(); showSortMenu = false }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(if (hideSidecars) "显示附属文件(NFO/Poster)" else "隐藏附属文件") },
+                                    leadingIcon = { Icon(Icons.Default.VisibilityOff, null) },
+                                    onClick = { hideSidecars = !hideSidecars; showSortMenu = false }
+                                )
+                                if (path != "/") {
+                                    DropdownMenuItem(
+                                        text = { Text("设为时光相册目录") },
+                                        leadingIcon = { Icon(Icons.Default.PhotoLibrary, null) },
+                                        onClick = { onSetAlbum(path); statusToast = "已设为时光相册"; showSortMenu = false }
+                                    )
+                                }
+                                HorizontalDivider()
+                                SortOption.entries.forEach { opt ->
+                                    DropdownMenuItem(
+                                        text = { Text("排序：${opt.label}${if (sortOption == opt) (if (sortDesc) " ↓" else " ↑") else ""}") },
+                                        onClick = {
+                                            if (sortOption == opt) sortDesc = !sortDesc else { sortOption = opt; sortDesc = opt == SortOption.SIZE || opt == SortOption.MODIFIED }
+                                            showSortMenu = false
+                                        }
+                                    )
+                                }
+                                HorizontalDivider()
+                                DropdownMenuItem(
+                                    text = { Text("强制刷新") },
+                                    leadingIcon = { Icon(Icons.Default.Refresh, null) },
+                                    onClick = { load(true); showSortMenu = false }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (showSearch) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("筛选当前目录文件名…") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+            }
+        }
+
+        if (analysis.hiddenCount > 0) {
+            Row(
+                Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Default.AutoAwesome, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    if (hideSidecars) "已用海报作为封面并隐藏 ${analysis.hiddenCount} 个 NFO/Thumb" else "已显示 ${analysis.hiddenCount} 个附属文件",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        if (loading && entries.isEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
+
+        Box(Modifier.weight(1f)) {
+            if (errorMsg.isNotEmpty() && entries.isEmpty()) {
+                Column(Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(errorMsg, color = MaterialTheme.colorScheme.error)
+                    Spacer(Modifier.height(10.dp))
+                    Button(onClick = { load(true) }) { Text("重试") }
+                }
+            } else if (isGrid) {
+                LazyVerticalGrid(
+                    state = gridState,
+                    columns = GridCells.Adaptive(152.dp),
+                    contentPadding = PaddingValues(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(displayed, key = { it.path }) { e ->
+                        val poster = analysis.posterByVideo[e.path]
+                        val selected = e.path in selectedPaths
+                        FileCard(
+                            drive = drive,
+                            entry = e,
+                            poster = poster,
+                            isAlbum = albumRoot == e.path,
+                            isSelecting = isSelecting,
+                            isSelected = selected,
+                            allowFull = allowFull,
+                            budgetMB = budgetMB,
+                            onClick = {
+                                if (isSelecting) {
+                                    selectedPaths = if (selected) selectedPaths - e.path else selectedPaths + e.path
+                                } else if (e.dir) {
+                                    onNavigate(e.path)
+                                } else if (e.video) {
+                                    onPlayVideo(e)
+                                } else if (e.photo) {
+                                    val photos = displayed.filter { !it.dir && it.photo }
+                                    onOpenPhotos(photos, photos.indexOfFirst { it.path == e.path }.coerceAtLeast(0))
+                                } else {
+                                    actionMenuEntry = e
+                                }
+                            },
+                            onLongClick = { actionMenuEntry = e }
+                        )
+                    }
+                    if (nextPage > 0) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            OutlinedButton(onClick = { load(false) }, modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                                Text("加载更多（${entries.size}/$total）")
+                            }
+                        }
+                    }
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(displayed, key = { it.path }) { e ->
+                        val poster = analysis.posterByVideo[e.path]
+                        val selected = e.path in selectedPaths
+                        ElevatedCard(
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth().combinedClickable(
+                                onClick = {
+                                    if (isSelecting) selectedPaths = if (selected) selectedPaths - e.path else selectedPaths + e.path
+                                    else if (e.dir) onNavigate(e.path)
+                                    else if (e.video) onPlayVideo(e)
+                                    else if (e.photo) {
+                                        val photos = displayed.filter { !it.dir && it.photo }
+                                        onOpenPhotos(photos, photos.indexOfFirst { it.path == e.path }.coerceAtLeast(0))
+                                    } else actionMenuEntry = e
+                                },
+                                onLongClick = { actionMenuEntry = e }
+                            )
+                        ) {
+                            Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                if (isSelecting) {
+                                    Icon(
+                                        if (selected) Icons.Default.CheckCircle else Icons.Outlined.Circle,
+                                        null,
+                                        tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                        modifier = Modifier.padding(end = 8.dp)
+                                    )
+                                }
+                                Box(Modifier.size(48.dp).clip(RoundedCornerShape(10.dp))) {
+                                    EntryVisual(drive, e, poster, isAlbum = albumRoot == e.path, allowFull = allowFull, budgetMB = budgetMB)
+                                }
+                                Spacer(Modifier.width(12.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(e.name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                    Text(
+                                        if (e.dir) "文件夹" else "${formatBytes(e.size)} · ${e.modified.take(10)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                IconButton(onClick = { actionMenuEntry = e }, modifier = Modifier.size(36.dp)) {
+                                    Icon(Icons.Default.MoreHoriz, "操作")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Multi-select Bottom Dock
+            if (isSelecting) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    tonalElevation = 8.dp,
+                    shadowElevation = 8.dp,
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp)
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        TextButton(onClick = {
+                            selectedPaths = if (selectedPaths.size == displayed.size) emptySet() else displayed.map { it.path }.toSet()
+                        }) { Text(if (selectedPaths.size == displayed.size) "全不选" else "全选") }
+                        TextButton(
+                            enabled = selectedPaths.isNotEmpty(),
+                            onClick = {
+                                val names = displayed.filter { it.path in selectedPaths }.map { it.name }
+                                pendingTransfer = "复制" to names
+                            }
+                        ) { Text("复制") }
+                        TextButton(
+                            enabled = selectedPaths.isNotEmpty(),
+                            onClick = {
+                                val names = displayed.filter { it.path in selectedPaths }.map { it.name }
+                                pendingTransfer = "移动" to names
+                            }
+                        ) { Text("移动") }
+                        TextButton(
+                            enabled = selectedPaths.isNotEmpty(),
+                            onClick = {
+                                val names = displayed.filter { it.path in selectedPaths }.map { it.name }
+                                scope.launch {
+                                    runCatching { drive.remove(path, names) }
+                                        .onSuccess { statusToast = "已删除 ${names.size} 项"; isSelecting = false; selectedPaths = emptySet(); load(true) }
+                                        .onFailure { statusToast = "删除失败：${it.message}" }
+                                }
+                            }
+                        ) { Text("删除", color = MaterialTheme.colorScheme.error) }
+                    }
+                }
+            }
+
+            statusToast?.let { msg ->
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    tonalElevation = 6.dp,
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = if (isSelecting) 72.dp else 16.dp)
+                ) {
+                    Text(msg, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+    }
+
+    // Long-press / overflow action sheet
+    actionMenuEntry?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { actionMenuEntry = null },
+            title = { Text(entry.name, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    if (!entry.dir) {
+                        TextButton(onClick = {
+                            actionMenuEntry = null
+                            statusToast = "正在下载 ${entry.name}…"
+                            scope.launch {
+                                runCatching { drive.downloadToFile(entry) {} }
+                                    .onSuccess { file -> statusToast = null; drive.shareFile(ctx, file) }
+                                    .onFailure { statusToast = "下载失败：${it.message}" }
+                            }
+                        }, modifier = Modifier.fillMaxWidth()) {
+                            Icon(Icons.Default.Share, null); Spacer(Modifier.width(10.dp)); Text("下载并分享 / 用其他应用打开", Modifier.weight(1f))
+                        }
+                    } else {
+                        TextButton(onClick = { actionMenuEntry = null; onSetAlbum(entry.path); statusToast = "已设为时光相册" }, modifier = Modifier.fillMaxWidth()) {
+                            Icon(Icons.Default.PhotoLibrary, null); Spacer(Modifier.width(10.dp)); Text("设为时光相册目录", Modifier.weight(1f))
+                        }
+                    }
+                    TextButton(onClick = { actionMenuEntry = null; pendingTransfer = "复制" to listOf(entry.name) }, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Default.ContentCopy, null); Spacer(Modifier.width(10.dp)); Text("复制到其他云盘 / 目录", Modifier.weight(1f))
+                    }
+                    TextButton(onClick = { actionMenuEntry = null; pendingTransfer = "移动" to listOf(entry.name) }, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.AutoMirrored.Filled.DriveFileMove, null); Spacer(Modifier.width(10.dp)); Text("移动到其他云盘 / 目录", Modifier.weight(1f))
+                    }
+                    TextButton(onClick = {
+                        actionMenuEntry = null
+                        scope.launch {
+                            runCatching { drive.remove(path, listOf(entry.name)) }
+                                .onSuccess { statusToast = "已删除"; load(true) }
+                                .onFailure { statusToast = "删除失败：${it.message}" }
+                        }
+                    }, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Default.DeleteOutline, null, tint = MaterialTheme.colorScheme.error)
+                        Spacer(Modifier.width(10.dp))
+                        Text("删除", Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { actionMenuEntry = null }) { Text("关闭") } }
+        )
+    }
+
+    pendingTransfer?.let { (mode, names) ->
+        FolderPickerDialog(
+            drive = drive,
+            title = "选择${mode}目标目录",
+            onDismiss = { pendingTransfer = null },
+            onSelect = { dstDir ->
+                pendingTransfer = null
+                scope.launch {
+                    runCatching {
+                        if (mode == "复制") drive.copy(path, dstDir, names) else drive.move(path, dstDir, names)
+                    }.onSuccess {
+                        statusToast = "已提交$mode ${names.size} 项至 $dstDir"
+                        isSelecting = false; selectedPaths = emptySet()
+                        if (mode == "移动") load(true)
+                    }.onFailure { statusToast = "${mode}失败：${it.message}" }
+                }
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun FileCard(
+    drive: Drive,
+    entry: Entry,
+    poster: Entry?,
+    isAlbum: Boolean,
+    isSelecting: Boolean,
+    isSelected: Boolean,
+    allowFull: Boolean,
+    budgetMB: Int,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    ElevatedCard(
+        shape = RoundedCornerShape(16.dp),
+        border = if (isSelected) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
+        modifier = Modifier.fillMaxWidth().combinedClickable(onClick = onClick, onLongClick = onLongClick)
+    ) {
+        Column(Modifier.padding(8.dp)) {
+            Box(Modifier.fillMaxWidth().aspectRatio(1.36f).clip(RoundedCornerShape(11.dp))) {
+                EntryVisual(drive, entry, poster, isAlbum, allowFull, budgetMB)
+                if (isSelecting) {
+                    Icon(
+                        if (isSelected) Icons.Default.CheckCircle else Icons.Outlined.Circle,
+                        null,
+                        tint = if (isSelected) MaterialTheme.colorScheme.primary else Color.White,
+                        modifier = Modifier.align(Alignment.TopEnd).padding(6.dp)
+                            .background(Color.Black.copy(alpha = 0.35f), CircleShape)
+                    )
+                }
+            }
+            Spacer(Modifier.height(7.dp))
+            Text(
+                entry.name,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.Medium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 2.dp)
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                if (entry.dir) (if (isAlbum) "时光相册目录" else "文件夹") else "${formatBytes(entry.size)} · ${entry.suffix.uppercase()}",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (isAlbum) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 2.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun EntryVisual(drive: Drive, entry: Entry, poster: Entry?, isAlbum: Boolean, allowFull: Boolean, budgetMB: Int) {
+    when {
+        entry.dir -> Box(
+            Modifier.fillMaxSize().background(
+                Brush.linearGradient(listOf(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f), MaterialTheme.colorScheme.secondary.copy(alpha = 0.10f)))
+            ),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                if (isAlbum) Icons.Default.PhotoLibrary else Icons.Default.Folder,
+                null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(38.dp)
+            )
+        }
+        poster != null -> Box(Modifier.fillMaxSize()) {
+            // Strictly uses paired poster image — skips video stream completely!
+            ThumbImage(drive, poster, allowFull = true, budgetMB = budgetMB)
+            PlayBadge(Modifier.align(Alignment.BottomEnd).padding(6.dp))
+        }
+        entry.photo -> ThumbImage(drive, entry, allowFull = allowFull, budgetMB = budgetMB)
+        entry.video -> Box(Modifier.fillMaxSize().background(Color(0xFF281F3D)), contentAlignment = Alignment.Center) {
+            Icon(Icons.Default.Movie, null, tint = Color(0xFFD0BCFF), modifier = Modifier.size(34.dp))
+            PlayBadge(Modifier.align(Alignment.BottomEnd).padding(6.dp))
+        }
+        else -> Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) {
+            Icon(
+                when {
+                    entry.audio -> Icons.Default.MusicNote
+                    entry.archive -> Icons.Default.FolderZip
+                    entry.document -> Icons.Default.Description
+                    else -> Icons.Default.InsertDriveFile
+                },
+                null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(30.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun PlayBadge(modifier: Modifier = Modifier) {
+    Row(
+        modifier.background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(999.dp)).padding(horizontal = 7.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(Icons.Default.PlayArrow, null, tint = Color.White, modifier = Modifier.size(12.dp))
+        Text("播放", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+// MARK: - Cloud Photos (River / Masonry Layout + Filters)
+
+@Composable
+private fun PhotosScreen(
+    drive: Drive,
+    albumRoot: String,
+    allowFull: Boolean,
+    budgetMB: Int,
+    onGoFiles: () -> Unit,
+    onOpenViewer: (List<Entry>, Int) -> Unit
+) {
+    if (albumRoot.isEmpty()) {
+        Box(Modifier.fillMaxSize().padding(28.dp), contentAlignment = Alignment.Center) {
+            ElevatedCard(shape = RoundedCornerShape(22.dp)) {
+                Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Icon(Icons.Default.PhotoLibrary, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(48.dp))
+                    Text("尚未设置时光相册目录", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text("前往「文件」页长按或点击菜单将任意照片目录设为时光相册。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Button(onClick = onGoFiles) { Text("前往文件选择") }
+                }
+            }
+        }
+        return
+    }
+
+    val all = remember(drive.siteId, albumRoot) { mutableStateListOf<Entry>() }
+    var busy by remember { mutableStateOf(false) }
+    var columns by rememberSaveable { mutableIntStateOf(2) }
+    var filterMode by rememberSaveable { mutableIntStateOf(0) } // 0=all, 1=photo, 2=video
+    var run by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(drive.siteId, albumRoot, run) {
+        busy = true
+        val queue = ArrayDeque(listOf(albumRoot))
+        val seen = mutableSetOf(albumRoot)
+        val found = linkedMapOf<String, Entry>()
+        var page = 1
+        try {
+            var steps = 0
+            while (queue.isNotEmpty() && steps < 30) {
+                val dir = queue.first()
+                val batch = drive.list(dir, page, run > 0 && page == 1)
+                steps++
+                for (e in batch.entries) {
+                    if (e.dir && !e.name.startsWith(".") && !e.name.startsWith("@") && seen.add(e.path)) {
+                        queue.addLast(e.path)
+                    } else if (e.photo || e.video) {
+                        found[e.path] = e
+                    }
+                }
+                if (batch.next == 0) { queue.removeFirst(); page = 1 } else page = batch.next
+                all.clear()
+                all.addAll(found.values.sortedByDescending { it.day + it.modified })
+            }
+        } finally {
+            busy = false
+        }
+    }
+
+    val filtered = remember(all.size, filterMode) {
+        when (filterMode) {
+            1 -> all.filter { it.photo }
+            2 -> all.filter { it.video }
+            else -> all.toList()
+        }
+    }
+    val groups = remember(filtered) { filtered.groupBy { it.day }.toSortedMap(reverseOrder()) }
+
+    Column(Modifier.fillMaxSize()) {
+        Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp) {
+            Row(
+                Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("时光相册", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                TextButton(onClick = { columns = if (columns >= 4) 2 else columns + 1 }) { Text("${columns}列") }
+                IconButton(onClick = { run++ }, modifier = Modifier.size(40.dp)) { Icon(Icons.Default.Refresh, "刷新") }
+            }
+        }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("全部", "照片", "视频").forEachIndexed { idx, label ->
+                FilterChip(selected = filterMode == idx, onClick = { filterMode = idx }, label = { Text(label) })
+            }
+        }
+        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+
+        LazyColumn(contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            groups.forEach { (date, items) ->
+                item(key = "hdr_$date") {
+                    Text(date, Modifier.padding(horizontal = 10.dp, vertical = 4.dp), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                }
+                item(key = "sec_$date") {
+                    val buckets = Array(columns) { mutableListOf<Entry>() }
+                    items.forEachIndexed { i, entry -> buckets[i % columns].add(entry) }
+                    val ratios = listOf(0.80f, 1.15f, 0.92f, 1.28f, 0.85f)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                        for (c in 0 until columns) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                buckets[c].forEachIndexed { idx, e ->
+                                    val r = ratios[(kotlin.math.abs(e.path.hashCode()) + idx) % ratios.size]
+                                    Box(
+                                        Modifier.fillMaxWidth().aspectRatio(1f / r).clip(RoundedCornerShape(6.dp))
+                                            .clickable { onOpenViewer(filtered, filtered.indexOfFirst { it.path == e.path }.coerceAtLeast(0)) }
+                                    ) {
+                                        if (e.photo) ThumbImage(drive, e, allowFull, budgetMB)
+                                        else Box(Modifier.fillMaxSize().background(Color(0xFF281F3D)), contentAlignment = Alignment.Center) {
+                                            Icon(Icons.Default.PlayCircleOutline, null, tint = Color.White, modifier = Modifier.size(30.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - OneDrive-Style Photo Viewer (HorizontalPager + Pinch Zoom + Bottom Filmstrip + Top Actions)
+
+@Composable
+private fun PhotoPagerOverlay(
+    drive: Drive,
+    items: List<Entry>,
+    initialIndex: Int,
+    allowFull: Boolean,
+    budgetMB: Int,
+    onClose: () -> Unit
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val pagerState = rememberPagerState(initialPage = initialIndex.coerceIn(0, maxOf(0, items.size - 1))) { items.size }
+    val stripState = rememberLazyListState()
+    var showInfo by remember { mutableStateOf(false) }
+    var statusMsg by remember { mutableStateOf<String?>(null) }
+
+    val current = items.getOrNull(pagerState.currentPage)
+
+    LaunchedEffect(pagerState.currentPage) {
+        stripState.animateScrollToItem(pagerState.currentPage)
+    }
+
+    Column(Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding()) {
+        // Uniform Top Header Bar
+        Row(
+            Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onClose, modifier = Modifier.size(40.dp)) {
+                Icon(Icons.Default.Close, "关闭", tint = Color.White)
+            }
+            Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(current?.day.orEmpty(), color = Color.White, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text("${pagerState.currentPage + 1} / ${items.size}", color = Color.White.copy(alpha = 0.65f), style = MaterialTheme.typography.labelSmall)
+            }
+            IconButton(onClick = {
+                val cur = current ?: return@IconButton
+                statusMsg = "正在下载…"
+                scope.launch {
+                    runCatching { drive.downloadToFile(cur) {} }
+                        .onSuccess { file -> statusMsg = null; drive.shareFile(ctx, file) }
+                        .onFailure { statusMsg = "下载失败：${it.message}" }
+                }
+            }, modifier = Modifier.size(40.dp)) {
+                Icon(Icons.Default.Download, "下载/分享", tint = Color.White)
+            }
+            IconButton(onClick = { showInfo = true }, modifier = Modifier.size(40.dp)) {
+                Icon(Icons.Default.Info, "详情", tint = Color.White)
+            }
+        }
+
+        // Swipeable Stage
+        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+            HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { idx ->
+                val e = items[idx]
+                var scale by remember(e.path) { mutableFloatStateOf(1f) }
+                if (e.video) {
+                    VideoPlayerStage(drive, e)
+                } else {
+                    Box(
+                        Modifier.fillMaxSize().pointerInput(e.path) {
+                            detectTransformGestures { _, _, zoom, _ ->
+                                scale = (scale * zoom).coerceIn(1f, 5f)
+                            }
+                        }.graphicsLayer { scaleX = scale; scaleY = scale },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        ThumbImage(drive, e, allowFull = true, budgetMB = budgetMB, large = true, contentScale = ContentScale.Fit)
+                    }
+                }
+            }
+            statusMsg?.let { msg ->
+                Surface(shape = RoundedCornerShape(999.dp), color = Color.White.copy(alpha = 0.18f), modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp)) {
+                    Text(msg, color = Color.White, modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp), style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+
+        // OneDrive-style Bottom Scrollable Thumbnail Filmstrip
+        if (items.size > 1) {
+            LazyRow(
+                state = stripState,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.fillMaxWidth().height(68.dp).background(Color.Black)
+            ) {
+                itemsIndexed(items, key = { _, e -> e.path }) { idx, e ->
+                    val selected = idx == pagerState.currentPage
+                    Box(
+                        Modifier.size(width = if (selected) 52.dp else 44.dp, height = 48.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .border(if (selected) 2.dp else 0.dp, Color.White, RoundedCornerShape(6.dp))
+                            .clickable { scope.launch { pagerState.scrollToPage(idx) } }
+                    ) {
+                        if (e.photo) ThumbImage(drive, e, allowFull = allowFull, budgetMB = budgetMB)
+                        else Box(Modifier.fillMaxSize().background(Color(0xFF281F3D)), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.PlayArrow, null, tint = Color.White, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showInfo && current != null) {
+        var exif by remember(current.path) { mutableStateOf<ExifMeta?>(null) }
+        LaunchedEffect(current.path) { exif = drive.fetchExif(current) }
+        AlertDialog(
+            onDismissRequest = { showInfo = false },
+            title = { Text("文件详细信息") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("名称：${current.name}", style = MaterialTheme.typography.bodySmall)
+                    Text("大小：${formatBytes(current.size)}", style = MaterialTheme.typography.bodySmall)
+                    Text("日期：${current.day}", style = MaterialTheme.typography.bodySmall)
+                    Text("路径：${current.path}", style = MaterialTheme.typography.bodySmall)
+                    exif?.let { ex ->
+                        if (ex.width > 0) Text("分辨率：${ex.width} × ${ex.height}", style = MaterialTheme.typography.bodySmall)
+                        if (ex.camera.isNotBlank()) Text("相机：${ex.camera}", style = MaterialTheme.typography.bodySmall)
+                        if (ex.exposure.isNotBlank()) Text("参数：${ex.exposure}", style = MaterialTheme.typography.bodySmall)
+                        if (ex.gpsLat != null && ex.gpsLon != null) Text("GPS：${"%.5f".format(ex.gpsLat)}, ${"%.5f".format(ex.gpsLon)}", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showInfo = false }) { Text("完成") } }
+        )
+    }
+}
+
+// MARK: - Non-Overlapping Video Player
+
+@Composable
+private fun VideoPlayerOverlay(drive: Drive, entry: Entry, onClose: () -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var msg by remember { mutableStateOf<String?>(null) }
+    Column(Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding()) {
+        Row(
+            Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onClose, modifier = Modifier.size(40.dp)) {
+                Icon(Icons.Default.Close, "关闭", tint = Color.White)
+            }
+            Column(Modifier.weight(1f).padding(horizontal = 6.dp)) {
+                Text(entry.name, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                Text(formatBytes(entry.size), color = Color.White.copy(alpha = 0.65f), style = MaterialTheme.typography.labelSmall)
+            }
+            IconButton(onClick = {
+                msg = "正在下载…"
+                scope.launch {
+                    runCatching { drive.downloadToFile(entry) {} }
+                        .onSuccess { f -> msg = null; drive.shareFile(ctx, f) }
+                        .onFailure { msg = "下载失败：${it.message}" }
+                }
+            }, modifier = Modifier.size(40.dp)) {
+                Icon(Icons.Default.Download, "下载/分享", tint = Color.White)
+            }
+        }
+        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+            VideoPlayerStage(drive, entry)
+            msg?.let {
+                Surface(shape = RoundedCornerShape(999.dp), color = Color.White.copy(alpha = 0.2f), modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp)) {
+                    Text(it, color = Color.White, modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VideoPlayerStage(drive: Drive, entry: Entry) {
+    AndroidView(
+        factory = { ctx ->
+            VideoView(ctx).apply {
+                setMediaController(MediaController(ctx).also { it.setAnchorView(this) })
+                setVideoURI(Uri.parse(drive.link(entry).toString()))
+                start()
+            }
+        },
+        modifier = Modifier.fillMaxSize(),
+        onRelease = { it.stopPlayback() }
+    )
+}
+
+// MARK: - Settings, Storage Breakdown & Diagnostics Export
+
+@Composable
+private fun SettingsScreen(
+    drive: Drive,
+    sites: List<SiteConfig>,
+    activeSiteId: String,
+    albumRoot: String,
+    thumbBudgetMB: Int,
+    allowFullThumb: Boolean,
+    onSelectSite: (String) -> Unit,
+    onAddSite: () -> Unit,
+    onRemoveSite: (String) -> Unit,
+    onOpenAdmin: () -> Unit,
+    onChangeBudget: (Int) -> Unit,
+    onToggleFull: (Boolean) -> Unit
+) {
+    val ctx = LocalContext.current
+    var thumbBytes by remember { mutableLongStateOf(drive.thumbCacheBytes()) }
+    var dlBytes by remember { mutableLongStateOf(drive.downloadsCacheBytes()) }
+    val coreBytes = remember { drive.coreDataBytes() }
+    var toast by remember { mutableStateOf<String?>(null) }
+
+    Column(Modifier.fillMaxSize()) {
+        Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp) {
+            Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("设置", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            }
+        }
+        Column(
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("OpenList 站点管理", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    sites.forEach { s ->
+                        Row(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                                .clickable { onSelectSite(s.id) }
+                                .padding(vertical = 8.dp, horizontal = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(if (s.isLocal) Icons.Default.PhoneAndroid else Icons.Default.Dns, null, tint = if (s.id == activeSiteId) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(s.name, fontWeight = FontWeight.Medium)
+                                Text(if (s.isLocal) "本机内置 OpenList v4.2.10" else s.baseURL, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            if (s.id == activeSiteId) Icon(Icons.Default.CheckCircle, null, tint = Color(0xFF4CAF50))
+                            if (!s.isLocal) {
+                                IconButton(onClick = { onRemoveSite(s.id) }, modifier = Modifier.size(32.dp)) {
+                                    Icon(Icons.Default.DeleteOutline, "删除", modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = onAddSite, modifier = Modifier.weight(1f)) { Text("添加远程站点") }
+                        if (drive.isLocal) Button(onClick = onOpenAdmin, modifier = Modifier.weight(1f)) { Text("管理存储/Crypt") }
+                    }
+                }
+            }
+
+            ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("时光相册与缓存", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text("相册目录：${albumRoot.ifEmpty { "未设置" }}", style = MaterialTheme.typography.bodySmall)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("允许无缩略图时补载小图 (≤12MB)", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                        Switch(checked = allowFullThumb, onCheckedChange = onToggleFull)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(128, 256, 512).forEach { mb ->
+                            FilterChip(selected = thumbBudgetMB == mb, onClick = { onChangeBudget(mb) }, label = { Text("${mb}MB") })
+                        }
+                    }
+                }
+            }
+
+            ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("本地存储占用", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text("缩略图缓存：${formatBytes(thumbBytes)}", style = MaterialTheme.typography.bodySmall)
+                    Text("临时下载文件：${formatBytes(dlBytes)}", style = MaterialTheme.typography.bodySmall)
+                    Text("本机内核数据：${formatBytes(coreBytes)}", style = MaterialTheme.typography.bodySmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { drive.clearDiskThumbCache(); thumbBytes = drive.thumbCacheBytes(); toast = "已清理缩略图缓存" }, modifier = Modifier.weight(1f)) { Text("清缩略图") }
+                        OutlinedButton(onClick = { drive.clearDownloadsCache(); dlBytes = drive.downloadsCacheBytes(); toast = "已清理临时下载" }, modifier = Modifier.weight(1f)) { Text("清下载") }
+                    }
+                }
+            }
+
+            ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("错误诊断与日志导出", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    if (Diagnostics.previousCrashSummary != null) {
+                        Text("检测到上次异常退出记录，可立即导出分析报告。", color = Color(0xFFFF9800), style = MaterialTheme.typography.bodySmall)
+                    }
+                    Button(onClick = {
+                        val file = Diagnostics.exportReportFile(ctx, "ActiveSite=${drive.siteName}\nAlbumRoot=$albumRoot\nThumbBudgetMB=$thumbBudgetMB")
+                        drive.shareFile(ctx, file)
+                    }, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Default.Share, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("一键导出诊断日志包（已脱敏）")
+                    }
+                }
+            }
+
+            toast?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary) }
+            Text("OpenList Drive v0.2.2 · github.com/fufh28ncf29/OpenListDrive", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+// MARK: - Shared Helpers (ThumbImage, FolderPickerDialog, AddRemoteSiteDialog, AdminWebView)
+
+@Composable
+private fun ThumbImage(
+    drive: Drive,
+    entry: Entry,
+    allowFull: Boolean,
+    budgetMB: Int,
+    large: Boolean = false,
+    contentScale: ContentScale = ContentScale.Crop
+) {
+    var bmp by remember(entry.key, large) { mutableStateOf<Bitmap?>(null) }
+    var failed by remember(entry.key, large) { mutableStateOf(false) }
+
+    LaunchedEffect(entry.key, allowFull, large) {
+        failed = false
+        bmp = runCatching { drive.bitmap(entry, large, allowFull, budgetMB) }.getOrNull()
+        if (bmp == null) failed = true
+    }
+
+    val b = bmp
+    if (b != null) {
+        Image(b.asImageBitmap(), entry.name, Modifier.fillMaxSize(), contentScale = contentScale)
+    } else {
+        Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) {
+            if (failed) Icon(Icons.Default.BrokenImage, null, tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f))
+            else CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+        }
+    }
+}
+
+@Composable
+private fun FolderPickerDialog(
+    drive: Drive,
+    title: String,
+    onDismiss: () -> Unit,
+    onSelect: (String) -> Unit
+) {
+    var current by remember { mutableStateOf("/") }
+    var dirs by remember { mutableStateOf<List<Entry>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+
+    LaunchedEffect(current) {
+        loading = true
+        dirs = runCatching { drive.list(current, 1, false).entries.filter { it.dir } }.getOrDefault(emptyList())
+        loading = false
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title, style = MaterialTheme.typography.titleMedium) },
+        text = {
+            Column(Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
+                Text("当前：$current", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                if (current != "/") {
+                    TextButton(onClick = { current = current.substringBeforeLast('/').ifEmpty { "/" } }) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("返回上一级")
+                    }
+                }
+                if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                LazyColumn(Modifier.weight(1f, fill = false)) {
+                    items(dirs, key = { it.path }) { d ->
+                        Row(
+                            Modifier.fillMaxWidth().clickable { current = d.path }.padding(vertical = 10.dp, horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.Folder, null, tint = MaterialTheme.colorScheme.primary)
+                            Spacer(Modifier.width(10.dp))
+                            Text(d.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { Button(onClick = { onSelect(current) }) { Text("选定此处") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+    )
+}
+
+@Composable
+private fun AddRemoteSiteDialog(onDismiss: () -> Unit, onAdd: (String, String, String, String, String) -> Unit) {
+    var name by remember { mutableStateOf("") }
+    var url by remember { mutableStateOf("") }
+    var user by remember { mutableStateOf("admin") }
+    var pass by remember { mutableStateOf("") }
+    var tok by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("添加远程 OpenList 站点") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(name, { name = it }, label = { Text("名称（如 群晖 NAS）") }, singleLine = true)
+                OutlinedTextField(url, { url = it }, label = { Text("http(s)://地址:5244") }, singleLine = true)
+                OutlinedTextField(user, { user = it }, label = { Text("用户名") }, singleLine = true)
+                OutlinedTextField(pass, { pass = it }, label = { Text("密码") }, singleLine = true)
+                OutlinedTextField(tok, { tok = it }, label = { Text("或直接填 Token（可选）") }, singleLine = true)
+            }
+        },
+        confirmButton = { Button(enabled = url.isNotBlank(), onClick = { onAdd(name, url, user, pass, tok) }) { Text("连接") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+    )
 }
 
 @SuppressLint("SetJavaScriptEnabled")
-@Composable private fun Admin(d: Drive) {
-    AndroidView(factory={ ctx ->
-        WebView(ctx).apply {
-            settings.javaScriptEnabled=true
-            settings.domStorageEnabled=true
-            settings.allowFileAccess=false
-            settings.allowContentAccess=false
-            settings.cacheMode=WebSettings.LOAD_NO_CACHE
-            webViewClient=object:WebViewClient() {
-                override fun shouldOverrideUrlLoading(view:WebView,request:WebResourceRequest): Boolean =
-                    !request.url.toString().startsWith(d.base+"/")
-            }
-            val html = "<script>localStorage.setItem('token',"+JSONObject.quote(d.token)+");location.replace('/@manage/storages')</script>"
-            loadDataWithBaseURL(d.base+"/",html,"text/html","utf-8",null)
-        }
-    },modifier=Modifier.fillMaxSize(),onRelease={
-        it.stopLoading()
-        WebStorage.getInstance().deleteOrigin(d.base)
-        it.destroy()
-    })
-}
-
-@Composable private fun Files(d:Drive,path:String,open:(String)->Unit,admin:()->Unit,select:()->Unit,preview:(Entry)->Unit) {
-    val items = remember { mutableStateListOf<Entry>() }
-    var page by remember { mutableIntStateOf(1) }
-    var run by remember { mutableIntStateOf(0) }
-    var busy by remember { mutableStateOf(true) }
-    var error by remember { mutableStateOf("") }
-    LaunchedEffect(run) {
-        busy = true; error = ""
-        try {
-            val batch=d.list(path,page,page==1 && run>0)
-            items.addAll(batch.entries)
-            page=batch.next
-        } catch(e:Exception) { error=e.message ?: "读取失败" } finally { busy=false }
-    }
-    LazyColumn {
-        item {
-            Row(verticalAlignment=Alignment.CenterVertically) {
-                if(path!="/") TextButton(onClick={open(path.substringBeforeLast('/').ifEmpty { "/" })}) { Text("上级") }
-                Text(path,Modifier.weight(1f).padding(12.dp),maxLines=1,overflow=TextOverflow.Ellipsis)
-                TextButton(enabled=!busy,onClick={items.clear();page=1;run++}) {Text("刷新")}
-            }
-            if(path=="/") TextButton(onClick=admin) { Text("添加或管理存储") }
-            else TextButton(onClick=select) { Text("设为时光相册") }
-        }
-        items(items) { e ->
-            ListItem(headlineContent={Text(e.name)},leadingContent={Text(if(e.dir) "▰" else if(e.video) "▶" else "◇")},
-                modifier=Modifier.clickable(enabled=e.dir||e.photo||e.video) { if(e.dir) open(e.path) else preview(e) })
-        }
-        item {
-            if(error.isNotEmpty()) Text(error)
-            if(busy) LinearProgressIndicator()
-            else if(page>0) TextButton(onClick={run++}) {Text("继续读取")}
-        }
-    }
-}
-
-@Composable private fun Gallery(d:Drive,source:String,fill:Boolean,open:(Entry,List<Pair<Entry,Entry?>>)->Unit) {
-    val queue = remember { ArrayDeque(listOf(source)) }
-    val seen = remember { mutableSetOf(source) }
-    val all = remember { linkedMapOf<String,Entry>() }
-    val movies = remember { mutableMapOf<String,Entry>() }
-    var dates by remember { mutableStateOf<Map<String,List<Entry>>>(emptyMap()) }
-    var run by remember { mutableIntStateOf(0) }
-    var page by remember { mutableIntStateOf(1) }
-    var busy by remember { mutableStateOf(true) }
-    var error by remember { mutableStateOf("") }
-    LaunchedEffect(run) {
-        busy=true; error=""
-        try {
-            for(i in 1..12) {
-                val dir=queue.firstOrNull() ?: break
-                val batch=d.list(dir,page,run>0 && page==1)
-                for(e in batch.entries) {
-                    if(e.dir) {
-                        if(!e.name.startsWith(".") && !e.name.startsWith("@") && seen.add(e.path)) queue.addLast(e.path)
-                    } else if(e.photo || e.video) {
-                        all[e.path]=e
-                        if(e.suffix=="mov" && e.size in 1L..18874368L) movies[e.stem]=e
-                    }
+@Composable
+private fun AdminWebView(d: Drive) {
+    AndroidView(
+        factory = { ctx ->
+            WebView(ctx).apply {
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                settings.allowFileAccess = false
+                settings.allowContentAccess = false
+                settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+                        !request.url.toString().startsWith(d.base + "/")
                 }
-                if(batch.next==0) { queue.removeFirst(); page=1 } else page=batch.next
+                val html = "<script>localStorage.setItem('token'," + JSONObject.quote(d.token) + ");location.replace('/@manage/storages')</script>"
+                loadDataWithBaseURL(d.base + "/", html, "text/html", "utf-8", null)
             }
-        } catch(e:Exception) { error=e.message ?: "目录读取失败" }
-        finally {
-            val paired=all.values.filter { it.photo }.mapNotNull { movies[it.stem]?.path }.toSet()
-            dates=all.values.filterNot { it.path in paired }.sortedByDescending { it.modified }
-                .groupBy { it.day }.toSortedMap(reverseOrder())
-            busy=false
+        },
+        modifier = Modifier.fillMaxSize(),
+        onRelease = {
+            it.stopLoading()
+            WebStorage.getInstance().deleteOrigin(d.base)
+            it.destroy()
         }
-    }
-    LazyVerticalGrid(columns=GridCells.Adaptive(96.dp),horizontalArrangement=Arrangement.spacedBy(2.dp),verticalArrangement=Arrangement.spacedBy(2.dp)) {
-        item(span={GridItemSpan(maxLineSpan)}) {
-            TextButton(enabled=!busy,onClick={queue.clear();queue.add(source);seen.clear();seen.add(source);movies.clear();all.clear();dates=emptyMap();page=1;run++}) {
-                Text("刷新 · $source",maxLines=1)
-            }
-        }
-        dates.forEach { (date,entries) ->
-            item(span={GridItemSpan(maxLineSpan)}) { Text(date,Modifier.padding(10.dp),style=MaterialTheme.typography.titleMedium) }
-            items(entries,key={it.path}) { e ->
-                val paired=if(e.photo) movies[e.stem] else null
-                Box(Modifier.aspectRatio(1f).background(MaterialTheme.colorScheme.surfaceVariant).clickable {
-                    open(e,dates.values.flatten().map { it to if(it.photo) movies[it.stem] else null })
-                },contentAlignment=Alignment.Center) {
-                    Picture(d,e,false,fill)
-                    if(e.video) Text("▶",Modifier.align(Alignment.BottomEnd).background(Color.Black.copy(alpha=.5f)),color=Color.White)
-                    if(paired!=null) Text("◎",Modifier.align(Alignment.TopStart).background(Color.Black.copy(alpha=.5f)),color=Color.White)
-                }
-            }
-        }
-        item(span={GridItemSpan(maxLineSpan)}) {
-            Column {
-                if(error.isNotEmpty()) Text(error)
-                if(busy) LinearProgressIndicator()
-                else if(queue.isNotEmpty()) TextButton(onClick={run++}) {Text("继续读取目录")}
-                else if(dates.isEmpty()) Text("暂无可显示的照片或视频")
-            }
-        }
-    }
-}
-
-@Composable private fun Picture(d:Drive,e:Entry,large:Boolean,fill:Boolean) {
-    var image by remember(e.key) { mutableStateOf<Bitmap?>(null) }
-    var pending by remember(e.key) { mutableStateOf(e.photo) }
-    LaunchedEffect(e.key,fill) {
-        if(e.photo || d.thumbnail(e) != null) image=runCatching {d.bitmap(e,large,fill)}.getOrNull()
-        pending=false
-    }
-    val b=image
-    var zoom by remember(e.key) { mutableStateOf(false) }
-    val picture = if(large) Modifier.fillMaxSize().pointerInput(e.key) {
-        detectTapGestures(onDoubleTap={ zoom = !zoom })
-    }.graphicsLayer { scaleX=if(zoom) 2f else 1f; scaleY=scaleX } else Modifier.fillMaxSize()
-    if(b!=null) Image(b.asImageBitmap(),e.name,picture,contentScale=if(large) ContentScale.Fit else ContentScale.Crop)
-    else if(pending) CircularProgressIndicator(Modifier.size(20.dp))
-    else Text(if(large) "无法预览（上限 48 MiB）" else (if(e.video) "▶ " else "◇ ")+e.name,Modifier.padding(6.dp),maxLines=2,overflow=TextOverflow.Ellipsis,style=MaterialTheme.typography.labelSmall)
-}
-
-@Composable private fun Viewer(d:Drive,e:Entry,paired:Entry?,step:(Int)->Unit,close:()->Unit) {
-    var movie by remember { mutableStateOf(if(e.video) e else null) }
-    Column(Modifier.safeDrawingPadding()) {
-        Row(verticalAlignment=Alignment.CenterVertically) {
-            TextButton(onClick=close) {Text("关闭")}
-            Text(e.name,Modifier.weight(1f),maxLines=1,overflow=TextOverflow.Ellipsis)
-            if(paired!=null) TextButton(onClick={movie=if(movie==null) paired else null}) {Text(if(movie==null) "实况" else "照片")}
-        }
-        Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center) {
-            val current=movie
-            if(current!=null) AndroidView(factory={ ctx ->
-                VideoView(ctx).apply {
-                    setMediaController(MediaController(ctx))
-                    setVideoPath(d.link(current).toString())
-                    start()
-                }
-            },onRelease={it.stopPlayback()})
-            else Box(Modifier.fillMaxSize().pointerInput(e.path) {
-                var delta=0f
-                detectHorizontalDragGestures(onDragStart={delta=0f}, onDragEnd={
-                    if(kotlin.math.abs(delta)>60.dp.toPx()) step(if(delta<0) 1 else -1)
-                }) { _, distance -> delta += distance }
-            },contentAlignment=Alignment.Center) { Picture(d,e,true,false) }
-        }
-    }
+    )
 }
