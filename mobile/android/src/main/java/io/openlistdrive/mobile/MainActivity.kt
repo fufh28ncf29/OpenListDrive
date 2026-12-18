@@ -142,7 +142,7 @@ class MainActivity : ComponentActivity() {
                 override fun shouldOverrideUrlLoading(view:WebView,request:WebResourceRequest): Boolean =
                     !request.url.toString().startsWith(d.base+"/")
             }
-            val html = "<script>localStorage.setItem('token',"+JSONObject.quote(d.token)+");location.replace('/manage/storages')</script>"
+            val html = "<script>localStorage.setItem('token',"+JSONObject.quote(d.token)+");location.replace('/@manage/storages')</script>"
             loadDataWithBaseURL(d.base+"/",html,"text/html","utf-8",null)
         }
     },modifier=Modifier.fillMaxSize(),onRelease={
@@ -234,6 +234,7 @@ class MainActivity : ComponentActivity() {
                 val paired=if(e.photo) movies[e.stem] else null
                 Box(Modifier.aspectRatio(1f).background(MaterialTheme.colorScheme.surfaceVariant).clickable {open(e,paired)},contentAlignment=Alignment.Center) {
                     Picture(d,e,false,fill)
+                    if(e.video) Text("▶",Modifier.align(Alignment.BottomEnd).background(Color.Black.copy(alpha=.5f)),color=Color.White)
                     if(paired!=null) Text("◎",Modifier.align(Alignment.TopStart).background(Color.Black.copy(alpha=.5f)),color=Color.White)
                 }
             }
@@ -253,7 +254,7 @@ class MainActivity : ComponentActivity() {
     var image by remember(e.key) { mutableStateOf<Bitmap?>(null) }
     var pending by remember(e.key) { mutableStateOf(e.photo) }
     LaunchedEffect(e.key,fill) {
-        if(e.photo) image=runCatching {d.bitmap(e,large,fill)}.getOrNull()
+        if(e.photo || d.thumbnail(e) != null) image=runCatching {d.bitmap(e,large,fill)}.getOrNull()
         pending=false
     }
     val b=image

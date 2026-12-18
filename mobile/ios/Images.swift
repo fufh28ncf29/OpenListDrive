@@ -68,6 +68,14 @@ actor Images {
         defer { active -= 1 }
         let limit = large ? 48*1024*1024 : 96*1024
         try Task.checkCancellation()
+        if !large, let url = item.thumbnail(base),
+           let data = try? await Read(limit:96*1024).fetch(url,prefix:false),
+           let image = decode(data,large:false,whole:true) {
+            cache.setObject(image,forKey:item.key as NSString,cost:Int(image.size.width*image.size.height)*4)
+            return image
+        }
+        guard item.photo else { throw DriveError("无视频缩略图") }
+        try Task.checkCancellation()
         let url = item.proxy(base)
         let data = try? await Read(limit:limit).fetch(url,prefix:!large)
         try Task.checkCancellation()
@@ -76,6 +84,7 @@ actor Images {
             let body = try await Read(limit:8*1024*1024).fetch(url,prefix:false)
             image = decode(body,large:false,whole:true)
         }
+        try Task.checkCancellation()
         guard let image else { throw DriveError("无法解码，或图片超过读取上限") }
         if !large { cache.setObject(image,forKey:item.key as NSString,cost:Int(image.size.width*image.size.height)*4) }
         return image

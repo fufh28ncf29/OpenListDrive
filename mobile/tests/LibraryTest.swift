@@ -9,6 +9,13 @@ import Foundation
         precondition(entry.day == "2023-12-15")
         let url = entry.proxy(base)
         precondition(url.path == "/p" + entry.id && url.absoluteString.contains("a%2B:b"))
+        var thumb = entry
+        thumb.thumb = "/d/album/.thumbnails/photo.webp"
+        precondition(thumb.thumbnail(base)?.host == "127.0.0.1")
+        for untrusted in ["//example.net/d/x","http://127.0.0.1:80/d/x","/api/me","data:text/plain,x"] {
+            thumb.thumb = untrusted
+            precondition(thumb.thumbnail(base) == nil)
+        }
         var state = Cursor(root:"/中文 #&%")
         state.accept(Page(content:[make("dir",true),entry,make("@eaDir",true)],total:101))
         precondition(state.page == 2 && state.queue.count == 2)

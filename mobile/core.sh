@@ -4,7 +4,8 @@ root=$PWD
 mkdir -p core
 export OPENLIST_VERSION=v4.2.10 OPENLIST_GIT_COMMIT=7c26f1012c2951441233dce4ef309753fc76165d
 cd bindings/openlist-lib
-curl -fLsS --retry 3 "https://codeload.github.com/OpenListTeam/OpenList/tar.gz/$OPENLIST_GIT_COMMIT" -o "$RUNNER_TEMP/core.tar.gz"
+echo 'Fetching pinned OpenList source'
+curl -fLsS --retry 3 --retry-all-errors "https://codeload.github.com/OpenListTeam/OpenList/tar.gz/$OPENLIST_GIT_COMMIT" -o "$RUNNER_TEMP/core.tar.gz"
 tar xzf "$RUNNER_TEMP/core.tar.gz" --strip-components=1
 # 4.2.10 uses OpenListTeam/times directly. No legacy times replacement.
 # go-highway v0.0.12 lists a local codegen tool as v0.0.0. Its replace
@@ -12,12 +13,15 @@ tar xzf "$RUNNER_TEMP/core.tar.gz" --strip-components=1
 go mod edit -exclude=github.com/ajroetker/go-highway/hwy/goat@v0.0.0
 cd scripts
 chmod +x *.sh
-curl -fsSL --retry 4 https://api.github.com/repos/OpenListTeam/OpenList-Frontend/releases/tags/v4.2.10 -o "$RUNNER_TEMP/frontend.json"
+echo 'Resolving pinned web release'
+curl -fsSL --retry 4 --retry-all-errors -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/OpenListTeam/OpenList-Frontend/releases/tags/v4.2.10 -o "$RUNNER_TEMP/frontend.json"
+unset GH_TOKEN
 export OPENLIST_WEB_VERSION=$(jq -r .tag_name "$RUNNER_TEMP/frontend.json")
 asset=$(jq -ec '[.assets[]|select(.name|test("^openlist-frontend-dist-v.*tar.gz$"))][0] // error("frontend missing")' "$RUNNER_TEMP/frontend.json")
 url=$(jq -r .browser_download_url <<<"$asset")
 test "${url#https://github.com/OpenListTeam/OpenList-Frontend/releases/download/}" != "$url"
-curl -fsSL --retry 4 "$url" -o "$RUNNER_TEMP/dist.tar.gz"
+echo 'Downloading frontend archive'
+curl -fsSL --retry 4 --retry-all-errors "$url" -o "$RUNNER_TEMP/dist.tar.gz"
 digest=$(jq -r .digest <<<"$asset")
 test "$digest" = "sha256:$(shasum -a 256 "$RUNNER_TEMP/dist.tar.gz" | cut -d' ' -f1)"
 mkdir -p ../public/dist

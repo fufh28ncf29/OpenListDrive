@@ -106,7 +106,7 @@ struct Admin: UIViewRepresentable {
         config.userContentController.addUserScript(WKUserScript(source:script,injectionTime:.atDocumentStart,forMainFrameOnly:true))
         let view = WKWebView(frame:.zero,configuration:config)
         view.navigationDelegate = context.coordinator
-        view.load(URLRequest(url:drive.base.appendingPathComponent("manage/storages")))
+        view.load(URLRequest(url:drive.base.appendingPathComponent("@manage/storages")))
         return view
     }
     func updateUIView(_ view: WKWebView,context:Context) {}
@@ -241,11 +241,13 @@ struct Tile: View {
                     VStack { Image(systemName:item.video ? "play.circle.fill":"photo"); Text(item.name).font(.caption2).lineLimit(1).truncationMode(.middle) }
                         .foregroundStyle(.secondary).padding(4)
                 }
-            }.clipped().overlay(alignment:.topLeading) {
+            }.clipped().overlay(alignment:.bottomTrailing) {
+                if item.video && image != nil { Image(systemName:"play.fill").padding(5).background(.thinMaterial) }
+            }.overlay(alignment:.topLeading) {
                 if live { Image(systemName:"livephoto").padding(4).background(.thinMaterial) }
             }
             .task(id:item.key + String(fill)) {
-                guard item.photo else { return }
+                guard item.photo || item.thumbnail(base) != nil else { return }
                 image = try? await Images.shared.load(item,base:base,large:false,allowFull:fill)
             }.onDisappear { image = nil }
     }

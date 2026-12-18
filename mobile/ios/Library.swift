@@ -6,8 +6,9 @@ struct Entry: Decodable, Identifiable, Hashable {
     let size: Int64
     let modified: String?
     let sign: String?
+    var thumb: String? = nil
     var folder = "/"
-    enum CodingKeys: CodingKey { case name, is_dir, size, modified, sign }
+    enum CodingKeys: CodingKey { case name, is_dir, size, modified, sign, thumb }
     var id: String { (folder == "/" ? "" : folder) + "/" + name }
     var ext: String { (name as NSString).pathExtension.lowercased() }
     var video: Bool { ["mov","mp4","m4v","webm","mkv","3gp"].contains(ext) }
@@ -21,6 +22,12 @@ struct Entry: Decodable, Identifiable, Hashable {
         return String(modified?.prefix(10) ?? "未知日期")
     }
     var key: String { "\(id)\n\(size)\n\(modified ?? "")" }
+    func thumbnail(_ base: URL) -> URL? {
+        guard let thumb, !thumb.isEmpty, let u = URL(string:thumb,relativeTo:base)?.absoluteURL,
+              u.host == base.host, u.port == base.port, u.scheme == base.scheme,
+              u.user == nil, u.password == nil, u.path.hasPrefix("/d/") else { return nil }
+        return u
+    }
     func proxy(_ base: URL) -> URL {
         var u = URLComponents(url: base, resolvingAgainstBaseURL: false)!
         u.path = "/p" + id

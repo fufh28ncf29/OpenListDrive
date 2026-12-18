@@ -42,7 +42,7 @@ object Core : Event, LogCallback {
     @Synchronized fun flush() { if (ready) runCatching { Openlistlib.forceDBSync() } }
 }
 
-data class Entry(val path: String, val dir: Boolean, val size: Long, val sign: String, val modified: String) {
+data class Entry(val path: String, val dir: Boolean, val size: Long, val sign: String, val modified: String, val thumb: String) {
     val name = path.substringAfterLast('/')
     val suffix = name.substringAfterLast('.', "").lowercase()
     val stem = path.substringBeforeLast('.').lowercase()
@@ -65,6 +65,12 @@ class Drive(val base: String, val token: String) {
         override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
     }
     fun clear() = cache.evictAll()
+    fun thumbnail(e:Entry): HttpUrl? {
+        if (e.thumb.isBlank()) return null
+        val target = base.toHttpUrl().resolve(e.thumb) ?: return null
+        return target.takeIf { it.scheme=="http" && it.host=="127.0.0.1" && it.port==base.toHttpUrl().port &&
+            it.username.isEmpty() && it.password.isEmpty() && it.encodedPath.startsWith("/d/") }
+    }
     fun link(e: Entry) = base.toHttpUrl().newBuilder().addPathSegment("p")
         .addPathSegments(e.path.removePrefix("/")).addQueryParameter("force","1")
         .addQueryParameter("d","1").addQueryParameter("sign",e.sign).build()
@@ -84,14 +90,14 @@ class Drive(val base: String, val token: String) {
                     val name = item.getString("name")
                     if (name.isEmpty() || name in listOf(".","..") || '/' in name) continue
                     add(Entry(path.trimEnd('/') + "/" + name, item.getBoolean("is_dir"),
-                        item.optLong("size"), item.optString("sign"), item.optString("modified")))
+                        item.optLong("size"), item.optString("sign"), item.optString("modified"),item.optString("thumb")))
                 }
             }
             Batch(entries, if (entries.isEmpty() || page*100 >= data.optInt("total")) 0 else page+1)
         }
     }
-    private suspend fun bytes(e: Entry, max: Int, partial: Boolean): ByteArray? {
-        val req = Request.Builder().url(link(e))
+    private suspend fun bytes(e: Entry, max: Int, partial: Boolean, url: HttpUrl = link(e)): ByteArray? {
+        val req = Request.Builder().url(url)
         if (partial) req.header("Range","bytes=0-${max-1}")
         client.newCall(req.build()).execute().use { response ->
             val body = response.body ?: return null
@@ -109,8 +115,12 @@ class Drive(val base: String, val token: String) {
         permits.withPermit {
             if (!large) cache.get(e.key)?.let { return@withPermit it }
             val limit = if (large) 48*1024*1024 else 96*1024
-            val data = bytes(e,limit,!large)
-            val preview = if (!large && data != null && data.size.toLong() != e.size)
+            val thumb = if (large) null else thumbnail(e)?.let { url ->
+                runCatching { bytes(e,limit,false,url) }.getOrNull()
+            }
+            if (thumb == null && !e.photo) return@withPermit null
+            val data = thumb ?: bytes(e,limit,!large)
+            val preview = if (thumb == null && !large && data != null && data.size.toLong() != e.size)
                 runCatching { ExifInterface(ByteArrayInputStream(data)).thumbnail }.getOrNull() else data
             val payload = preview ?: if (fill && !large && e.size in (limit+1L)..8388608L)
                 bytes(e,8388608,false) else null

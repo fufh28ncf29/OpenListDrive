@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: mobile-packages-${{ github.ref }}
+  group: drive-packages-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   packages:
@@ -55,6 +55,7 @@ jobs:
         if: steps.lib.outputs.cache-hit != 'true'
         run: bash mobile/core.sh ${{ matrix.platform }}
         env:
+          GH_TOKEN: ${{ github.token }}
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
       - uses: actions/cache/save@v4
         if: steps.lib.outputs.cache-hit != 'true'
