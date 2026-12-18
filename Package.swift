@@ -30,7 +30,10 @@ let package = Package(
         ),
         .target(
             name: "OpenListService",
-            dependencies: ["OpenListCore", "OpenListSDK"]
+            dependencies: ["OpenListCore", "OpenListSDK"],
+            linkerSettings: [
+                .linkedFramework("Network")
+            ]
         ),
         .target(
             name: "OpenListSyncEngine",

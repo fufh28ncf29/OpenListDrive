@@ -193,6 +193,54 @@ public actor MetadataDatabase {
             ON dir_index_entries(site_id, dir_path, is_dir DESC, name COLLATE NOCASE ASC);
         CREATE INDEX IF NOT EXISTS idx_dir_entries_name
             ON dir_index_entries(site_id, name COLLATE NOCASE);
+
+        CREATE TABLE IF NOT EXISTS photo_sources (
+            id TEXT PRIMARY KEY,
+            site_id TEXT NOT NULL,
+            remote_path TEXT NOT NULL,
+            title TEXT NOT NULL,
+            added_at REAL NOT NULL,
+            last_scanned_at REAL,
+            asset_count INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(site_id, remote_path)
+        );
+
+        CREATE TABLE IF NOT EXISTS photo_assets (
+            id TEXT PRIMARY KEY,
+            site_id TEXT NOT NULL,
+            source_id TEXT NOT NULL,
+            remote_path TEXT NOT NULL,
+            parent_dir TEXT NOT NULL,
+            name TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            media_type TEXT NOT NULL,
+            taken_at REAL NOT NULL,
+            remote_modified REAL,
+            width INTEGER NOT NULL DEFAULT 0,
+            height INTEGER NOT NULL DEFAULT 0,
+            duration_seconds REAL NOT NULL DEFAULT 0,
+            camera_make TEXT,
+            camera_model TEXT,
+            lens_model TEXT,
+            focal_length TEXT,
+            aperture TEXT,
+            iso INTEGER,
+            shutter_speed TEXT,
+            gps_lat REAL,
+            gps_lon REAL,
+            paired_video_path TEXT,
+            thumb_cache_key TEXT NOT NULL,
+            remote_thumb_url TEXT,
+            is_favorite INTEGER NOT NULL DEFAULT 0,
+            provider TEXT,
+            UNIQUE(site_id, remote_path)
+        );
+        CREATE INDEX IF NOT EXISTS idx_photo_assets_timeline
+            ON photo_assets(site_id, taken_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_photo_assets_folder
+            ON photo_assets(site_id, parent_dir, taken_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_photo_assets_source
+            ON photo_assets(source_id);
         """)
     }
 
@@ -904,6 +952,293 @@ public actor MetadataDatabase {
         } else if let db {
             try Self.execRaw(db, "DELETE FROM dir_index_entries; DELETE FROM dir_index_meta;")
         }
+    }
+
+    public func invalidateDirectoryCache(siteID: UUID, dirPath: String) throws {
+        let norm = OpenListPath.normalize(dirPath)
+        let s1 = try prepare("DELETE FROM dir_index_meta WHERE site_id = ?1 AND dir_path = ?2;")
+        defer { sqlite3_finalize(s1) }
+        bindText(s1, 1, siteID.uuidString)
+        bindText(s1, 2, norm)
+        _ = sqlite3_step(s1)
+    }
+
+    // MARK: - Cloud Photos Library Persistence (Synology Photos-grade Timeline & Folder Store)
+
+    public func savePhotoSource(_ source: PhotoSourceConfig) throws {
+        let sql = """
+        INSERT INTO photo_sources (id, site_id, remote_path, title, added_at, last_scanned_at, asset_count)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        ON CONFLICT(site_id, remote_path) DO UPDATE SET
+            title = excluded.title,
+            last_scanned_at = COALESCE(excluded.last_scanned_at, photo_sources.last_scanned_at),
+            asset_count = excluded.asset_count;
+        """
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, source.id.uuidString)
+        bindText(stmt, 2, source.siteID.uuidString)
+        bindText(stmt, 3, OpenListPath.normalize(source.remotePath))
+        bindText(stmt, 4, source.title)
+        sqlite3_bind_double(stmt, 5, source.addedAt.timeIntervalSince1970)
+        bindOptionalDate(stmt, 6, source.lastScannedAt)
+        sqlite3_bind_int64(stmt, 7, Int64(source.assetCount))
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw DatabaseError.stepFailed(lastErrorMessage())
+        }
+    }
+
+    public func fetchPhotoSources(siteID: UUID? = nil) throws -> [PhotoSourceConfig] {
+        let sql = siteID != nil
+            ? "SELECT id, site_id, remote_path, title, added_at, last_scanned_at, asset_count FROM photo_sources WHERE site_id = ?1 ORDER BY added_at ASC;"
+            : "SELECT id, site_id, remote_path, title, added_at, last_scanned_at, asset_count FROM photo_sources ORDER BY added_at ASC;"
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+        if let siteID { bindText(stmt, 1, siteID.uuidString) }
+        var result: [PhotoSourceConfig] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let idStr = readText(stmt, 0), let id = UUID(uuidString: idStr),
+                  let siteStr = readText(stmt, 1), let sID = UUID(uuidString: siteStr),
+                  let path = readText(stmt, 2),
+                  let title = readText(stmt, 3) else { continue }
+            result.append(PhotoSourceConfig(
+                id: id,
+                siteID: sID,
+                remotePath: path,
+                title: title,
+                addedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 4)),
+                lastScannedAt: readOptionalDate(stmt, 5),
+                assetCount: Int(sqlite3_column_int64(stmt, 6))
+            ))
+        }
+        return result
+    }
+
+    public func deletePhotoSource(id: UUID) throws {
+        let s1 = try prepare("DELETE FROM photo_assets WHERE source_id = ?1;")
+        defer { sqlite3_finalize(s1) }
+        bindText(s1, 1, id.uuidString)
+        _ = sqlite3_step(s1)
+
+        let s2 = try prepare("DELETE FROM photo_sources WHERE id = ?1;")
+        defer { sqlite3_finalize(s2) }
+        bindText(s2, 1, id.uuidString)
+        _ = sqlite3_step(s2)
+    }
+
+    public func upsertPhotoAssets(_ assets: [PhotoAsset]) throws {
+        guard let db, !assets.isEmpty else { return }
+        try Self.execRaw(db, "BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            let sql = """
+            INSERT INTO photo_assets (
+                id, site_id, source_id, remote_path, parent_dir, name, size, media_type,
+                taken_at, remote_modified, width, height, duration_seconds,
+                camera_make, camera_model, lens_model, focal_length, aperture, iso, shutter_speed,
+                gps_lat, gps_lon, paired_video_path, thumb_cache_key, remote_thumb_url, is_favorite, provider
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17, ?18, ?19, ?20,
+                ?21, ?22, ?23, ?24, ?25, ?26, ?27
+            )
+            ON CONFLICT(site_id, remote_path) DO UPDATE SET
+                source_id = excluded.source_id,
+                parent_dir = excluded.parent_dir,
+                name = excluded.name,
+                size = excluded.size,
+                media_type = excluded.media_type,
+                taken_at = excluded.taken_at,
+                remote_modified = excluded.remote_modified,
+                width = CASE WHEN excluded.width > 0 THEN excluded.width ELSE photo_assets.width END,
+                height = CASE WHEN excluded.height > 0 THEN excluded.height ELSE photo_assets.height END,
+                duration_seconds = CASE WHEN excluded.duration_seconds > 0 THEN excluded.duration_seconds ELSE photo_assets.duration_seconds END,
+                camera_make = COALESCE(excluded.camera_make, photo_assets.camera_make),
+                camera_model = COALESCE(excluded.camera_model, photo_assets.camera_model),
+                lens_model = COALESCE(excluded.lens_model, photo_assets.lens_model),
+                focal_length = COALESCE(excluded.focal_length, photo_assets.focal_length),
+                aperture = COALESCE(excluded.aperture, photo_assets.aperture),
+                iso = COALESCE(excluded.iso, photo_assets.iso),
+                shutter_speed = COALESCE(excluded.shutter_speed, photo_assets.shutter_speed),
+                gps_lat = COALESCE(excluded.gps_lat, photo_assets.gps_lat),
+                gps_lon = COALESCE(excluded.gps_lon, photo_assets.gps_lon),
+                paired_video_path = COALESCE(excluded.paired_video_path, photo_assets.paired_video_path),
+                thumb_cache_key = excluded.thumb_cache_key,
+                remote_thumb_url = COALESCE(excluded.remote_thumb_url, photo_assets.remote_thumb_url),
+                provider = COALESCE(excluded.provider, photo_assets.provider);
+            """
+            let stmt = try prepare(sql)
+            defer { sqlite3_finalize(stmt) }
+
+            for a in assets {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                bindText(stmt, 1, a.id)
+                bindText(stmt, 2, a.siteID.uuidString)
+                bindText(stmt, 3, a.sourceID.uuidString)
+                bindText(stmt, 4, a.remotePath)
+                bindText(stmt, 5, a.parentDir)
+                bindText(stmt, 6, a.name)
+                sqlite3_bind_int64(stmt, 7, a.size)
+                bindText(stmt, 8, a.mediaType.rawValue)
+                sqlite3_bind_double(stmt, 9, a.takenAt.timeIntervalSince1970)
+                bindOptionalDate(stmt, 10, a.remoteModified)
+                sqlite3_bind_int(stmt, 11, Int32(a.width))
+                sqlite3_bind_int(stmt, 12, Int32(a.height))
+                sqlite3_bind_double(stmt, 13, a.durationSeconds)
+                bindOptionalText(stmt, 14, a.cameraMake)
+                bindOptionalText(stmt, 15, a.cameraModel)
+                bindOptionalText(stmt, 16, a.lensModel)
+                bindOptionalText(stmt, 17, a.focalLength)
+                bindOptionalText(stmt, 18, a.aperture)
+                if let iso = a.iso { sqlite3_bind_int(stmt, 19, Int32(iso)) } else { sqlite3_bind_null(stmt, 19) }
+                bindOptionalText(stmt, 20, a.shutterSpeed)
+                if let lat = a.gpsLatitude { sqlite3_bind_double(stmt, 21, lat) } else { sqlite3_bind_null(stmt, 21) }
+                if let lon = a.gpsLongitude { sqlite3_bind_double(stmt, 22, lon) } else { sqlite3_bind_null(stmt, 22) }
+                bindOptionalText(stmt, 23, a.pairedVideoPath)
+                bindText(stmt, 24, a.thumbCacheKey)
+                bindOptionalText(stmt, 25, a.remoteThumbURL)
+                sqlite3_bind_int(stmt, 26, a.isFavorite ? 1 : 0)
+                bindOptionalText(stmt, 27, a.provider)
+                guard sqlite3_step(stmt) == SQLITE_DONE else {
+                    throw DatabaseError.stepFailed(lastErrorMessage())
+                }
+            }
+            try Self.execRaw(db, "COMMIT;")
+        } catch {
+            try? Self.execRaw(db, "ROLLBACK;")
+            throw error
+        }
+    }
+
+    public func fetchPhotoAssets(
+        siteID: UUID,
+        sourceID: UUID? = nil,
+        limit: Int = 50000
+    ) throws -> [PhotoAsset] {
+        let sql = sourceID != nil
+            ? """
+            SELECT id, site_id, source_id, remote_path, parent_dir, name, size, media_type,
+                   taken_at, remote_modified, width, height, duration_seconds,
+                   camera_make, camera_model, lens_model, focal_length, aperture, iso, shutter_speed,
+                   gps_lat, gps_lon, paired_video_path, thumb_cache_key, remote_thumb_url, is_favorite, provider
+            FROM photo_assets
+            WHERE site_id = ?1 AND source_id = ?2
+            ORDER BY taken_at DESC
+            LIMIT ?3;
+            """
+            : """
+            SELECT id, site_id, source_id, remote_path, parent_dir, name, size, media_type,
+                   taken_at, remote_modified, width, height, duration_seconds,
+                   camera_make, camera_model, lens_model, focal_length, aperture, iso, shutter_speed,
+                   gps_lat, gps_lon, paired_video_path, thumb_cache_key, remote_thumb_url, is_favorite, provider
+            FROM photo_assets
+            WHERE site_id = ?1
+            ORDER BY taken_at DESC
+            LIMIT ?2;
+            """
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, siteID.uuidString)
+        if let sourceID {
+            bindText(stmt, 2, sourceID.uuidString)
+            sqlite3_bind_int(stmt, 3, Int32(limit))
+        } else {
+            sqlite3_bind_int(stmt, 2, Int32(limit))
+        }
+        var results: [PhotoAsset] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let asset = readPhotoAssetRow(stmt) {
+                results.append(asset)
+            }
+        }
+        return results
+    }
+
+    public func fetchExistingPhotoSignatures(sourceID: UUID) throws -> [String: (size: Int64, modified: TimeInterval?)] {
+        let stmt = try prepare("SELECT remote_path, size, remote_modified FROM photo_assets WHERE source_id = ?1;")
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, sourceID.uuidString)
+        var map: [String: (size: Int64, modified: TimeInterval?)] = [:]
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let path = readText(stmt, 0) else { continue }
+            let sz = sqlite3_column_int64(stmt, 1)
+            let mod = sqlite3_column_type(stmt, 2) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 2)
+            map[path] = (sz, mod)
+        }
+        return map
+    }
+
+    public func togglePhotoFavorite(id: String) throws -> Bool {
+        let sel = try prepare("SELECT is_favorite FROM photo_assets WHERE id = ?1;")
+        defer { sqlite3_finalize(sel) }
+        bindText(sel, 1, id)
+        let current = sqlite3_step(sel) == SQLITE_ROW ? sqlite3_column_int(sel, 0) != 0 : false
+        let next = !current
+        let upd = try prepare("UPDATE photo_assets SET is_favorite = ?1 WHERE id = ?2;")
+        defer { sqlite3_finalize(upd) }
+        sqlite3_bind_int(upd, 1, next ? 1 : 0)
+        bindText(upd, 2, id)
+        _ = sqlite3_step(upd)
+        return next
+    }
+
+    public func updatePhotoSourceScanStats(sourceID: UUID, scannedAt: Date) throws -> Int {
+        let cntStmt = try prepare("SELECT COUNT(*) FROM photo_assets WHERE source_id = ?1;")
+        defer { sqlite3_finalize(cntStmt) }
+        bindText(cntStmt, 1, sourceID.uuidString)
+        let count = sqlite3_step(cntStmt) == SQLITE_ROW ? Int(sqlite3_column_int64(cntStmt, 0)) : 0
+
+        let upd = try prepare("UPDATE photo_sources SET last_scanned_at = ?1, asset_count = ?2 WHERE id = ?3;")
+        defer { sqlite3_finalize(upd) }
+        sqlite3_bind_double(upd, 1, scannedAt.timeIntervalSince1970)
+        sqlite3_bind_int64(upd, 2, Int64(count))
+        bindText(upd, 3, sourceID.uuidString)
+        _ = sqlite3_step(upd)
+        return count
+    }
+
+    private func readPhotoAssetRow(_ stmt: OpaquePointer) -> PhotoAsset? {
+        guard let siteStr = readText(stmt, 1), let siteID = UUID(uuidString: siteStr),
+              let srcStr = readText(stmt, 2), let sourceID = UUID(uuidString: srcStr),
+              let remotePath = readText(stmt, 3),
+              let parentDir = readText(stmt, 4),
+              let name = readText(stmt, 5),
+              let typeRaw = readText(stmt, 7), let mediaType = PhotoMediaType(rawValue: typeRaw),
+              let thumbKey = readText(stmt, 23) else {
+            return nil
+        }
+        let iso: Int? = sqlite3_column_type(stmt, 18) == SQLITE_NULL ? nil : Int(sqlite3_column_int(stmt, 18))
+        let lat: Double? = sqlite3_column_type(stmt, 20) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 20)
+        let lon: Double? = sqlite3_column_type(stmt, 21) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 21)
+        return PhotoAsset(
+            siteID: siteID,
+            sourceID: sourceID,
+            remotePath: remotePath,
+            parentDir: parentDir,
+            name: name,
+            size: sqlite3_column_int64(stmt, 6),
+            mediaType: mediaType,
+            takenAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 8)),
+            remoteModified: readOptionalDate(stmt, 9),
+            width: Int(sqlite3_column_int(stmt, 10)),
+            height: Int(sqlite3_column_int(stmt, 11)),
+            durationSeconds: sqlite3_column_double(stmt, 12),
+            cameraMake: readText(stmt, 13),
+            cameraModel: readText(stmt, 14),
+            lensModel: readText(stmt, 15),
+            focalLength: readText(stmt, 16),
+            aperture: readText(stmt, 17),
+            iso: iso,
+            shutterSpeed: readText(stmt, 19),
+            gpsLatitude: lat,
+            gpsLongitude: lon,
+            pairedVideoPath: readText(stmt, 22),
+            thumbCacheKey: thumbKey,
+            remoteThumbURL: readText(stmt, 24),
+            isFavorite: sqlite3_column_int(stmt, 25) != 0,
+            provider: readText(stmt, 26)
+        )
     }
 
     private func readDirIndexEntry(_ stmt: OpaquePointer) -> RemoteFileItem? {

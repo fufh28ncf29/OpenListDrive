@@ -265,11 +265,13 @@ struct SettingsView: View {
             }
 
         case .cache:
+            let breakdown = coordinator.storageBreakdown
             Form {
-                Section("本地高速目录索引（推荐开启）") {
+                Section("本地高速目录索引（同时加速「全部文件」、时光相册与 rclone 访达挂载）") {
                     Toggle("启用 SQLite 本地目录索引（秒开已访问/已索引子文件夹与本地秒搜）", isOn: $coordinator.settings.enableLocalDirectoryIndex)
                     Stepper("索引后台自动刷新周期：\(Int(coordinator.settings.localIndexTTLSeconds)) 秒", value: $coordinator.settings.localIndexTTLSeconds, in: 30...3600, step: 30)
                     LabeledContent("当前站点已索引", value: "\(coordinator.localIndexDirectoryCount) 个目录 · \(coordinator.localIndexItemCount) 个项目")
+                    LabeledContent("SQLite 索引库磁盘占用", value: Formatters.byteCount(breakdown.indexDatabaseBytes))
                     HStack(spacing: 10) {
                         Button(coordinator.isBuildingLocalIndex ? "停止建立索引" : "立即索引当前站点") {
                             if coordinator.isBuildingLocalIndex {
@@ -278,6 +280,7 @@ struct SettingsView: View {
                                 coordinator.startLocalDirectoryIndexing(fromPath: "/")
                             }
                         }
+                        .buttonStyle(.borderedProminent)
                         Button("清空本地索引", role: .destructive) {
                             Task { await coordinator.clearLocalDirectoryIndex() }
                         }
@@ -289,30 +292,53 @@ struct SettingsView: View {
                     Toggle("无同名海报/缩略图的视频自动提取视频首帧缩略图", isOn: $coordinator.settings.enableVideoFrameThumbnails)
                 }
 
-                Section("文件缓存空间") {
-                    LabeledContent("当前本地缓存占用", value: Formatters.byteCount(coordinator.cacheUsageBytes))
+                Section("本地存储分项透明占用（总计 \(Formatters.byteCount(breakdown.totalBytes))）") {
+                    HStack {
+                        LabeledContent("1. SQLite 目录与相册索引库", value: Formatters.byteCount(breakdown.indexDatabaseBytes))
+                        Button("清空") { Task { await coordinator.clearLocalDirectoryIndex() } }
+                            .controlSize(.small)
+                    }
+                    HStack {
+                        LabeledContent("2. rclone 挂载 VFS 磁盘缓存", value: Formatters.byteCount(breakdown.rcloneVfsCacheBytes))
+                        Button("清理") { Task { await coordinator.clearRcloneVfsCache() } }
+                            .controlSize(.small)
+                    }
+                    HStack {
+                        LabeledContent("3. 相册与媒体缩略图缓存", value: Formatters.byteCount(breakdown.mediaAndPhotoThumbBytes))
+                        Button("清理") { Task { await coordinator.clearMediaAndPhotoThumbCache() } }
+                            .controlSize(.small)
+                    }
+                    HStack {
+                        LabeledContent("4. 离线文件与同步缓存", value: Formatters.byteCount(breakdown.syncFileCacheBytes))
+                        Button("安全清理") { Task { await coordinator.clearSafeCacheForAllSites() } }
+                            .controlSize(.small)
+                    }
                     Slider(value: $coordinator.settings.cacheLimitGB, in: 1...200, step: 1) {
                         Text("缓存上限：\(Int(coordinator.settings.cacheLimitGB)) GB")
                     }
                     Stepper("自动释放未固定缓存天数：\(coordinator.settings.autoEvictUnpinnedDays) 天", value: $coordinator.settings.autoEvictUnpinnedDays, in: 1...90)
                     HStack {
-                        Button("安全清理已同步缓存") {
-                            Task { await coordinator.clearSafeCacheForAllSites() }
+                        Button("刷新磁盘占用统计") {
+                            Task { await coordinator.refreshStorageBreakdown() }
                         }
-                        Text("自动跳过未上传文件及离线固定文件")
+                        Button("在访达打开本地数据目录") {
+                            NSWorkspace.shared.open(coordinator.container.rootURL)
+                        }
+                        Text("安全清理始终跳过未上传文件及离线固定文件")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
             }
             .formStyle(.grouped)
+            .onAppear { Task { await coordinator.refreshStorageBreakdown() } }
             .onChange(of: coordinator.settings) { _, _ in
                 Task { await coordinator.saveSettings() }
             }
 
         case .finder:
             VStack(alignment: .leading, spacing: 14) {
-                Text("零内核扩展方案：内置自动调优 rclone 极速挂载引擎（默认采用 `rclone nfsmount`，无需 macFUSE / 无需苹果开发者签名 / 无需修改系统安全策略），支持多线程分片预读、Full VFS 磁盘缓存与后台异步写回；并保留原生访达 WebDAV 作为备选方案。")
+                Text("零内核扩展方案：内置访达专调 rclone 挂载引擎 + 薄本地 WebDAV 索引/防垃圾过滤桥（自动内存吞掉 .DS_Store / ._* / Spotlight 噪声、直接从 SQLite 本地索引毫秒响应目录、1M 起步自适应分片 + 零预读彻底杜绝打开文件夹跑满带宽）。若需更佳 POSIX 兼容性，可安装零内核扩展的 FUSE-T。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
 

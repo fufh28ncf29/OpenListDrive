@@ -548,6 +548,53 @@ public actor OpenListClient {
 
     // MARK: - Streaming Download with Range Resume & Atomic Local Write
 
+    /// Lightweight HTTP Range byte reader (e.g., 64KB header fetch for EXIF & embedded thumbnail extraction
+    /// without downloading full 10MB+ images over OpenList `crypt` or cloud mounts).
+    public func downloadRange(
+        item: RemoteFileItem,
+        offset: Int64 = 0,
+        length: Int64 = 65536
+    ) async throws -> Data {
+        guard length > 0 else { return Data() }
+        let proxyURL = try buildProxyStreamURL(remotePath: item.path, sign: item.sign)
+        let preferProxy = Self.requiresDriverProxy(provider: item.provider)
+            || (item.provider?.lowercased().contains("crypt") == true)
+        let primaryURL: URL
+        if !preferProxy, let raw = item.rawURL, !raw.isEmpty, let u = URL(string: raw) {
+            primaryURL = u
+        } else {
+            primaryURL = proxyURL
+        }
+
+        let endByte = item.size > 0 ? min(item.size - 1, offset + length - 1) : (offset + length - 1)
+        func fetch(url: URL) async throws -> (Data, HTTPURLResponse) {
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            req.timeoutInterval = 20
+            req.setValue("bytes=\(offset)-\(max(offset, endByte))", forHTTPHeaderField: "Range")
+            if url.host == baseURL.host, let token = authToken, !token.isEmpty {
+                req.setValue(token, forHTTPHeaderField: "Authorization")
+            }
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse else {
+                throw OpenListError.networkError("无效的 HTTP 响应")
+            }
+            return (data, http)
+        }
+
+        var (data, http) = try await fetch(url: primaryURL)
+        if [401, 403, 410, 412, 416].contains(http.statusCode), primaryURL != proxyURL {
+            (data, http) = try await fetch(url: proxyURL)
+        }
+        guard http.statusCode == 200 || http.statusCode == 206 else {
+            throw OpenListError.serverError(code: http.statusCode, message: "Range 读取失败 HTTP \(http.statusCode)")
+        }
+        if data.count > Int(length) {
+            return data.prefix(Int(length))
+        }
+        return data
+    }
+
     /// Streams a remote file to a temporary `.openlistdrive.tmp` file (supporting HTTP Range resume when available),
     /// verifies size & backend checksum, and atomically replaces `destinationURL`.
     public func downloadFileStream(

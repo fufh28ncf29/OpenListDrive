@@ -39,9 +39,9 @@ public enum RcloneMountPreset: String, Codable, CaseIterable, Identifiable, Send
 
     public var displayName: String {
         switch self {
-        case .streaming: return "影音流畅（默认 · Full 缓存 + 多线程预读）"
-        case .lightCache: return "轻量省空间（Writes 缓存 · 极低磁盘占用）"
-        case .highThroughput: return "高速大文件（激进预读 + 大分片 · 4K 原盘）"
+        case .streaming: return "访达 + 影音均衡（默认 · 1M 起步自适应分片 · 防缩略图跑满带宽）"
+        case .lightCache: return "轻量省空间（Writes 缓存 · 极低磁盘与流量占用）"
+        case .highThroughput: return "4K 影音高吞吐（4M→128M 分片 + 32M 预读 · 适合专用播放器）"
         }
     }
 

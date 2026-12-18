@@ -10,6 +10,7 @@ import SwiftUI
 
 public enum SidebarSection: Hashable, Identifiable {
     case files
+    case photos
     case cinema
     case favorites
     case recents
@@ -36,6 +37,7 @@ public final class AppCoordinator {
     public let appUpdateManager: AppUpdateManager
     public let syncEngine: SyncEngine?
     public let transferEngine: TransferEngine?
+    public let photoLibrary: PhotoLibraryService
 
     // Published UI state
     public var settings: AppSettings = AppSettings()
@@ -85,6 +87,7 @@ public final class AppCoordinator {
     public var uploadSpeedBps: Double = 0
     public var downloadSpeedBps: Double = 0
     public var cacheUsageBytes: Int64 = 0
+    public var storageBreakdown: LocalStorageBreakdown = .zero
 
     // Native Finder WebDAV & Auto-Tuned rclone Mounts (Zero Developer-Signing Required!)
     public let rcloneMountManager = RcloneMountManager()
@@ -119,6 +122,7 @@ public final class AppCoordinator {
         self.processManager = OpenListProcessManager(container: container)
         self.kernelUpdateManager = KernelUpdateManager(container: container, processManager: processManager)
         self.appUpdateManager = AppUpdateManager()
+        self.photoLibrary = PhotoLibraryService(database: self.database, thumbsDir: container.photoThumbsDirectoryURL)
 
         if let db = self.database {
             self.syncEngine = SyncEngine(database: db, container: container)
@@ -131,6 +135,10 @@ public final class AppCoordinator {
 
     public var selectedSite: SiteProfile? {
         sites.first { $0.id == selectedSiteID } ?? sites.first
+    }
+
+    public func activeOpenListClient(for siteID: UUID) -> OpenListClient? {
+        clients[siteID]
     }
 
     public var currentPathIsReadOnlyProtected: Bool {
@@ -811,6 +819,7 @@ public final class AppCoordinator {
 
             if let self {
                 await self.refreshLocalIndexStats(siteID: targetSiteID)
+                await self.refreshStorageBreakdown()
                 self.isBuildingLocalIndex = false
                 self.localIndexProgressText = ""
                 if !Task.isCancelled {
@@ -833,6 +842,7 @@ public final class AppCoordinator {
             invalidateDirectoryCache(siteID: site.id)
             try? await database?.clearLocalIndex(siteID: site.id)
             await refreshLocalIndexStats(siteID: site.id)
+            await refreshStorageBreakdown()
             bannerInfo = "已清空当前站点的本地目录索引"
         }
     }
@@ -1236,9 +1246,11 @@ public final class AppCoordinator {
                 engine: settings.rcloneMacEngine,
                 readOnly: readOnly,
                 cacheBaseDir: cacheBase,
-                logsDir: container.logsDirectoryURL
+                logsDir: container.logsDirectoryURL,
+                database: database
             )
             activeRcloneMounts = await rcloneMountManager.activeMounts()
+            await refreshStorageBreakdown()
             bannerInfo = "已通过 rclone 极速挂载「\(site.name)」至 \(mounted.mountPoint)（\(mounted.plan.summaryLine)）"
             NSWorkspace.shared.open(URL(fileURLWithPath: mounted.mountPoint))
         } catch {
@@ -1429,8 +1441,39 @@ public final class AppCoordinator {
                 totalFreed += res.freedBytes
             }
         }
-        cacheUsageBytes = await syncEngine.cacheManager.cacheUsageBytes()
+        await refreshStorageBreakdown()
         bannerInfo = "已安全清理 \(totalEvicted) 个缓存文件（释放 \(Formatters.byteCount(totalFreed))），已保护 \(totalProtected) 个未上传/离线文件"
+    }
+
+    public func refreshStorageBreakdown() async {
+        let containerRef = container
+        let breakdown = await Task.detached(priority: .utility) {
+            containerRef.computeStorageBreakdown()
+        }.value
+        storageBreakdown = breakdown
+        cacheUsageBytes = breakdown.totalBytes
+    }
+
+    public func clearRcloneVfsCache() async {
+        if !activeRcloneMounts.isEmpty {
+            bannerError = "请先安全卸载所有运行中的 rclone 挂载卷，再清理 VFS 磁盘缓存。"
+            return
+        }
+        let dir = container.rcloneVfsCacheURL
+        let before = SharedContainer.directoryOrFilesSize(at: dir)
+        try? FileManager.default.removeItem(at: dir)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        await refreshStorageBreakdown()
+        bannerInfo = "已清理 rclone VFS 磁盘缓存（释放 \(Formatters.byteCount(before))）"
+    }
+
+    public func clearMediaAndPhotoThumbCache() async {
+        let dir = container.photoThumbsDirectoryURL
+        let before = SharedContainer.directoryOrFilesSize(at: dir)
+        try? FileManager.default.removeItem(at: dir)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        await refreshStorageBreakdown()
+        bannerInfo = "已清理相册与媒体缩略图缓存（释放 \(Formatters.byteCount(before))），浏览时将按需重新生成"
     }
 
     // MARK: - Settings & Updates
@@ -1508,9 +1551,7 @@ public final class AppCoordinator {
             conflicts = (try? await database.fetchConflicts(includeResolved: false)) ?? []
             auditLogs = (try? await database.fetchAuditLogs(limit: 150)) ?? []
         }
-        if let syncEngine {
-            cacheUsageBytes = await syncEngine.cacheManager.cacheUsageBytes()
-        }
+        await refreshStorageBreakdown()
         databaseBackups = processManager.configManager.listBackups()
         refreshMountedWebDAVVolumes()
     }

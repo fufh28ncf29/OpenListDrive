@@ -5,6 +5,7 @@ struct MainWindowView: View {
     @Bindable var coordinator: AppCoordinator
     let onOpenSettings: () -> Void
     @ViewState private var showAddSiteSheet = false
+    @ViewState private var showStoragePopover = false
 
     var body: some View {
         NavigationSplitView {
@@ -82,6 +83,16 @@ struct MainWindowView: View {
             Section("云盘空间") {
                 Label("全部文件", systemImage: "folder.fill")
                     .tag(SidebarSection.files)
+                HStack {
+                    Label("时光相册", systemImage: "photo.on.rectangle.angled")
+                    Spacer()
+                    if !coordinator.photoLibrary.assets.isEmpty {
+                        Text("\(coordinator.photoLibrary.assets.count)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .tag(SidebarSection.photos)
                 Label("媒体中心", systemImage: "film.stack.fill").tag(SidebarSection.cinema)
                 Label("收藏夹", systemImage: "star.fill")
                     .tag(SidebarSection.favorites)
@@ -204,6 +215,78 @@ struct MainWindowView: View {
         .listStyle(.sidebar)
         .safeAreaInset(edge: .bottom) {
             VStack(spacing: 8) {
+                // Always-visible Local Index & Transparent 4-Part Storage Footprint Card
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: coordinator.isBuildingLocalIndex ? "bolt.horizontal.circle.fill" : "internaldrive.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                        Text("本地索引与存储")
+                            .font(.caption.weight(.semibold))
+                        Spacer()
+                        Button {
+                            showStoragePopover.toggle()
+                            Task { await coordinator.refreshStorageBreakdown() }
+                        } label: {
+                            Text(Formatters.byteCount(coordinator.storageBreakdown.totalBytes))
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .buttonStyle(.plain)
+                        .help("点击查看 4 项本地存储明细并按项清理")
+                    }
+
+                    if coordinator.isBuildingLocalIndex {
+                        Text(coordinator.localIndexProgressText.isEmpty ? "正在后台建立全站 SQLite 索引…" : coordinator.localIndexProgressText)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                            .controlSize(.small)
+                    } else {
+                        Text("已索引 \(coordinator.localIndexDirectoryCount) 目录 · \(coordinator.localIndexItemCount) 项")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    HStack(spacing: 6) {
+                        Button {
+                            if coordinator.isBuildingLocalIndex {
+                                coordinator.stopLocalDirectoryIndexing()
+                            } else {
+                                coordinator.startLocalDirectoryIndexing(fromPath: "/")
+                            }
+                        } label: {
+                            Label(
+                                coordinator.isBuildingLocalIndex ? "停止索引" : "全站索引",
+                                systemImage: coordinator.isBuildingLocalIndex ? "stop.fill" : "bolt.fill"
+                            )
+                            .font(.caption2.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                        .disabled(coordinator.selectedSite?.isWebDAV == true)
+
+                        Button {
+                            showStoragePopover = true
+                            Task { await coordinator.refreshStorageBreakdown() }
+                        } label: {
+                            Text("占用明细")
+                                .font(.caption2.weight(.medium))
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .padding(10)
+                .adaptiveGlassSurface(cornerRadius: 12)
+                .popover(isPresented: $showStoragePopover, arrowEdge: .trailing) {
+                    storageBreakdownPopover
+                }
+
                 let cap = coordinator.aggregatedCloudCapacity
                 if cap.total > 0 {
                     VStack(alignment: .leading, spacing: 5) {
@@ -269,9 +352,103 @@ struct MainWindowView: View {
         }
     }
 
+    private var storageBreakdownPopover: some View {
+        let b = coordinator.storageBreakdown
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("本地存储与索引明细")
+                    .font(.headline)
+                Spacer()
+                Text("合计 \(Formatters.byteCount(b.totalBytes))")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+            }
+
+            storageRow(
+                title: "SQLite 目录与相册索引库",
+                subtitle: "已索引 \(coordinator.localIndexDirectoryCount) 目录 · \(coordinator.localIndexItemCount) 项（加速访达与搜索）",
+                bytes: b.indexDatabaseBytes,
+                buttonTitle: "清空索引"
+            ) {
+                Task { await coordinator.clearLocalDirectoryIndex() }
+            }
+
+            storageRow(
+                title: "rclone 挂载 VFS 磁盘缓存",
+                subtitle: "仅缓存已访问分片（已限制上限并防缩略图跑满带宽）",
+                bytes: b.rcloneVfsCacheBytes,
+                buttonTitle: "清理 VFS"
+            ) {
+                Task { await coordinator.clearRcloneVfsCache() }
+            }
+
+            storageRow(
+                title: "相册与媒体中心缩略图缓存",
+                subtitle: "360px 轻量缩略图与海报本地缓存（毫秒开图）",
+                bytes: b.mediaAndPhotoThumbBytes,
+                buttonTitle: "清理缩略图"
+            ) {
+                Task { await coordinator.clearMediaAndPhotoThumbCache() }
+            }
+
+            storageRow(
+                title: "离线文件与同步缓存",
+                subtitle: "清理时自动跳过未上传与离线固定文件",
+                bytes: b.syncFileCacheBytes,
+                buttonTitle: "安全清理"
+            ) {
+                Task { await coordinator.clearSafeCacheForAllSites() }
+            }
+
+            HStack {
+                Button("刷新统计") {
+                    Task { await coordinator.refreshStorageBreakdown() }
+                }
+                .controlSize(.small)
+                Spacer()
+                Button("在访达中打开数据目录") {
+                    NSWorkspace.shared.open(coordinator.container.rootURL)
+                }
+                .controlSize(.small)
+            }
+        }
+        .padding(16)
+        .frame(width: 380)
+    }
+
+    private func storageRow(
+        title: String,
+        subtitle: String,
+        bytes: Int64,
+        buttonTitle: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(title).font(.callout.weight(.medium))
+                    Text(Formatters.byteCount(bytes))
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer()
+            Button(buttonTitle, action: action)
+                .controlSize(.small)
+        }
+        .padding(8)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
     @ViewBuilder
     private var detailContent: some View {
         switch coordinator.selectedSection {
+        case .photos:
+            PhotosView(coordinator: coordinator)
         case .cinema:
             CinemaView(coordinator: coordinator)
         case .files:

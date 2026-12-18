@@ -695,6 +695,14 @@ struct FileBrowserView: View {
         if item.isDir {
             Button("打开目录") { openItem(item) }
             if coordinator.selectedSite?.isWebDAV == false {
+                Button("添加到时光相册并扫描") {
+                    guard let siteID = coordinator.selectedSiteID else { return }
+                    let client = coordinator.activeOpenListClient(for: siteID)
+                    coordinator.selectedSection = .photos
+                    Task {
+                        await coordinator.photoLibrary.addSource(siteID: siteID, remotePath: item.path, title: item.name, client: client)
+                    }
+                }
                 Button("添加到媒体库…") { coordinator.cinemaPath = item.path; coordinator.selectedSection = .cinema }
             }
             Button("递归下载整个文件夹到…") { pickSaveAndDownload(item) }

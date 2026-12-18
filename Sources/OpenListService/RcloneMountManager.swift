@@ -74,45 +74,49 @@ public enum RcloneAutoTuner {
         switch preset {
         case .lightCache:
             cacheMode = "writes"
-            presetDiskCapMB = 5120
-            chunkMB = 16
-            chunkLimitMB = 256
-            readAheadMB = ramGB <= 8 ? 32 : (ramGB <= 16 ? 64 : 128)
-            bufferMB = ramGB <= 8 ? 16 : 32
-            multiThreadStreams = 2
-            multiThreadCutoffMB = 128
+            presetDiskCapMB = 4096
+            chunkMB = 1
+            chunkLimitMB = 32
+            readAheadMB = 0
+            bufferMB = 4
+            multiThreadStreams = 1
+            multiThreadCutoffMB = 256
             transfers = 2
             dirCacheTime = "24h"
 
         case .highThroughput:
             cacheMode = "full"
-            presetDiskCapMB = 51200
-            chunkMB = 32
-            chunkLimitMB = 1024
-            readAheadMB = ramGB <= 8 ? 128 : (ramGB <= 16 ? 256 : 512)
-            bufferMB = ramGB <= 8 ? 32 : 64
-            multiThreadStreams = (ramGB > 16 && hw.cpuCount >= 8) ? 6 : 4
-            multiThreadCutoffMB = 32
-            transfers = 6
+            presetDiskCapMB = 30720
+            chunkMB = 4
+            chunkLimitMB = 128
+            readAheadMB = ramGB <= 8 ? 16 : 32
+            bufferMB = ramGB <= 8 ? 16 : 32
+            multiThreadStreams = (ramGB > 16 && hw.cpuCount >= 8) ? 4 : 3
+            multiThreadCutoffMB = 64
+            transfers = 4
             dirCacheTime = "72h"
 
         case .streaming:
+            // macOS Finder-safe adaptive profile: 1MB initial chunk + 0 read-ahead prevents Finder/QuickLook
+            // 4KB header probes from triggering multi-GB bandwidth storms, while sequential video playback
+            // automatically ramps chunk sizes 1M -> 2M -> 4M -> 8M -> 16M -> 64M!
             cacheMode = "full"
-            presetDiskCapMB = 20480
-            chunkMB = 16
-            chunkLimitMB = 512
-            readAheadMB = ramGB <= 8 ? 64 : (ramGB <= 16 ? 128 : 256)
-            bufferMB = ramGB <= 8 ? 16 : (ramGB <= 16 ? 32 : 64)
-            multiThreadStreams = ramGB <= 8 ? 2 : 4
-            multiThreadCutoffMB = 64
-            transfers = 4
+            presetDiskCapMB = 12288
+            chunkMB = 1
+            chunkLimitMB = 64
+            readAheadMB = 0
+            bufferMB = ramGB <= 8 ? 8 : 16
+            multiThreadStreams = ramGB <= 8 ? 2 : 3
+            multiThreadCutoffMB = 128
+            transfers = 3
             dirCacheTime = "72h"
         }
 
         let maxCacheMB = max(Int64(1024), min(presetDiskCapMB, safeDiskCapMB))
         let cacheGB = Double(maxCacheMB) / 1024.0
         let engineShort = engine == .nfsmount ? "NFS" : "FUSE-T"
-        let summary = "\(engineShort) · \(preset.shortName) · cache=\(cacheMode)(\(String(format: "%.1f", cacheGB))G) · chunk=\(chunkMB)M→\(chunkLimitMB)M · ahead=\(readAheadMB)M · \(multiThreadStreams)线程"
+        let aheadLabel = readAheadMB > 0 ? "ahead=\(readAheadMB)M" : "按需零预读"
+        let summary = "\(engineShort) · \(preset.shortName) · cache=\(cacheMode)(\(String(format: "%.1f", cacheGB))G) · chunk=\(chunkMB)M→\(chunkLimitMB)M · \(aheadLabel) · 索引桥加速"
 
         return RcloneTunedPlan(
             preset: preset,
@@ -127,7 +131,7 @@ public enum RcloneAutoTuner {
             multiThreadCutoffMB: multiThreadCutoffMB,
             transfers: transfers,
             dirCacheTime: dirCacheTime,
-            attrTimeout: "30s",
+            attrTimeout: "5m",
             vfsWriteBack: "5s",
             summaryLine: summary
         )
@@ -174,7 +178,6 @@ public enum RcloneAutoTuner {
             "--vfs-cache-poll-interval", "1m",
             "--vfs-read-chunk-size", "\(plan.vfsReadChunkSizeMB)M",
             "--vfs-read-chunk-size-limit", "\(plan.vfsReadChunkSizeLimitMB)M",
-            "--vfs-read-ahead", "\(plan.vfsReadAheadMB)M",
             "--buffer-size", "\(plan.bufferSizeMB)M",
             "--multi-thread-streams", "\(plan.multiThreadStreams)",
             "--multi-thread-cutoff", "\(plan.multiThreadCutoffMB)M",
@@ -183,15 +186,27 @@ public enum RcloneAutoTuner {
             "--attr-timeout", plan.attrTimeout,
             "--vfs-write-back", plan.vfsWriteBack,
             "--vfs-read-wait", "10ms",
+            "--vfs-fast-fingerprint",
             "--no-modtime",
+            "--no-checksum",
+            "--exclude", ".DS_Store",
+            "--exclude", "._*",
+            "--exclude", ".Spotlight-V100/**",
+            "--exclude", ".Trashes/**",
+            "--exclude", ".fseventsd/**",
+            "--exclude", ".TemporaryItems/**",
             "--rc",
             "--rc-addr", "127.0.0.1:\(rcPort)",
             "--log-level", "INFO",
             "--log-file", logFilePath
         ]
 
+        if plan.vfsReadAheadMB > 0 {
+            args.append(contentsOf: ["--vfs-read-ahead", "\(plan.vfsReadAheadMB)M"])
+        }
+
         if plan.engine == .fuseT {
-            args.append(contentsOf: ["--volname", sanitizeMountFolderName(volumeName)])
+            args.append(contentsOf: ["--volname", sanitizeMountFolderName(volumeName), "-o", "noappledouble", "-o", "noapplexattr"])
         }
 
         if readOnly {
@@ -227,6 +242,7 @@ public actor RcloneMountManager {
     private struct RunningMount {
         let info: ActiveRcloneMacMount
         let process: Process
+        let bridge: LocalWebDAVBridge?
         let rcUser: String
         let rcPass: String
         let logFilePath: String
@@ -296,7 +312,8 @@ public actor RcloneMountManager {
         engine: RcloneMacMountEngine = .nfsmount,
         readOnly: Bool = false,
         cacheBaseDir: URL,
-        logsDir: URL
+        logsDir: URL,
+        database: MetadataDatabase? = nil
     ) async throws -> ActiveRcloneMacMount {
         guard let rcloneBin = Self.locateRcloneBinary() else {
             throw NSError(domain: "OpenListDrive.Rclone", code: -1, userInfo: [
@@ -357,12 +374,25 @@ public actor RcloneMountManager {
             rcPort: rcPort
         )
 
+        // Start thin Local WebDAV Index & Junk-Filter Bridge in front of OpenList /dav!
+        // Intercepts .DS_Store / ._* / Spotlight noise in memory and serves indexed directories from SQLite in <2ms!
+        var bridge: LocalWebDAVBridge?
+        var effectiveWebDAVURL = webDAVURL
+        do {
+            let b = LocalWebDAVBridge(siteID: site.id, upstreamWebDAVURL: webDAVURL, database: database)
+            _ = try await b.start()
+            bridge = b
+            effectiveWebDAVURL = b.localWebDAVURL
+        } catch {
+            DiagnosticLogger.shared.warning("RcloneMount", "Local WebDAV bridge unavailable, falling back to direct OpenList WebDAV: \(error.localizedDescription)")
+        }
+
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: rcloneBin)
         proc.arguments = args
         var env = ProcessInfo.processInfo.environment
         env["RCLONE_CONFIG_OPENLIST_TYPE"] = "webdav"
-        env["RCLONE_CONFIG_OPENLIST_URL"] = webDAVURL.absoluteString
+        env["RCLONE_CONFIG_OPENLIST_URL"] = effectiveWebDAVURL.absoluteString
         env["RCLONE_CONFIG_OPENLIST_VENDOR"] = "other"
         if !site.username.isEmpty {
             env["RCLONE_CONFIG_OPENLIST_USER"] = site.username
@@ -376,12 +406,18 @@ public actor RcloneMountManager {
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
 
-        try proc.run()
+        do {
+            try proc.run()
+        } catch {
+            bridge?.stop()
+            throw error
+        }
 
         // Wait up to 12 seconds for mountPoint to show up in active OS mount table
         var mounted = false
         for _ in 0..<60 {
             if !proc.isRunning {
+                bridge?.stop()
                 let tail = Self.readLogTail(logFile)
                 throw NSError(domain: "OpenListDrive.Rclone", code: Int(proc.terminationStatus), userInfo: [
                     NSLocalizedDescriptionKey: "rclone 挂载启动失败 (exit=\(proc.terminationStatus))\(tail.isEmpty ? "" : "：\(tail)")"
@@ -397,6 +433,7 @@ public actor RcloneMountManager {
         if !mounted {
             let tail = Self.readLogTail(logFile)
             proc.terminate()
+            bridge?.stop()
             throw NSError(domain: "OpenListDrive.Rclone", code: -3, userInfo: [
                 NSLocalizedDescriptionKey: "rclone 挂载超时未就绪\(tail.isEmpty ? "" : "：\(tail)")"
             ])
@@ -412,8 +449,13 @@ public actor RcloneMountManager {
             mountedAt: Date(),
             rcPort: rcPort
         )
-        mounts[mountID] = RunningMount(info: info, process: proc, rcUser: rcUser, rcPass: rcPass, logFilePath: logFile)
+        mounts[mountID] = RunningMount(info: info, process: proc, bridge: bridge, rcUser: rcUser, rcPass: rcPass, logFilePath: logFile)
         DiagnosticLogger.shared.info("RcloneMount", "Mounted \(info.mountPoint) -> \(info.remoteRootPath) (\(plan.summaryLine))")
+
+        // Prewarm root directory listing asynchronously via RC so first Finder open is instant!
+        Task {
+            _ = await self.postRC(port: rcPort, user: rcUser, pass: rcPass, endpoint: "/vfs/refresh", body: ["_async": true])
+        }
         return info
     }
 
@@ -466,6 +508,11 @@ public actor RcloneMountManager {
         }
     }
 
+    public func bridgeStats(for mountID: UUID) async -> LocalWebDAVBridgeStats {
+        guard let bridge = mounts[mountID]?.bridge else { return .zero }
+        return await bridge.stats()
+    }
+
     public func unmount(mountID: UUID) async {
         guard let entry = mounts.removeValue(forKey: mountID) else { return }
         if entry.process.isRunning {
@@ -480,6 +527,7 @@ public actor RcloneMountManager {
         if entry.process.isRunning {
             entry.process.terminate()
         }
+        entry.bridge?.stop()
         DiagnosticLogger.shared.info("RcloneMount", "Unmounted \(entry.info.mountPoint)")
     }
 
