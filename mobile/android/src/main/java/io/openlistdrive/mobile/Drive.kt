@@ -103,7 +103,7 @@ object Diagnostics {
     }
 
     @Synchronized
-    fun recentLines(limit: Int = 200): List<String> = ring.takeLast(limit).reversed()
+    fun recentLines(limit: Int = 200): List<String> = ring.toList().takeLast(limit).reversed()
 
     fun clearCrash() {
         crashFile?.delete()
