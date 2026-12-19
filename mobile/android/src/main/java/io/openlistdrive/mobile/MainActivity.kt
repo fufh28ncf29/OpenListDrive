@@ -321,17 +321,13 @@ private fun HomeScaffold(
     }
 
     if (showAdmin) {
-        BackHandler { showAdmin = false }
-        Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(onClick = { showAdmin = false }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
-                Text("本机存储与 Crypt 管理", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        AdminScreen(
+            drive = drive,
+            onClose = {
+                Thread { Core.flush() }.start()
+                showAdmin = false
             }
-            AdminWebView(drive)
-        }
+        )
         return
     }
 
@@ -1506,28 +1502,159 @@ private fun AddRemoteSiteDialog(onDismiss: () -> Unit, onAdd: (String, String, S
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun AdminWebView(d: Drive) {
-    AndroidView(
-        factory = { ctx ->
-            WebView(ctx).apply {
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                settings.allowFileAccess = false
-                settings.allowContentAccess = false
-                settings.cacheMode = WebSettings.LOAD_NO_CACHE
-                webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                        !request.url.toString().startsWith(d.base + "/")
-                }
-                val html = "<script>localStorage.setItem('token'," + JSONObject.quote(d.token) + ");location.replace('/@manage/storages')</script>"
-                loadDataWithBaseURL(d.base + "/", html, "text/html", "utf-8", null)
-            }
-        },
-        modifier = Modifier.fillMaxSize(),
-        onRelease = {
-            it.stopLoading()
-            WebStorage.getInstance().deleteOrigin(d.base)
-            it.destroy()
+private fun AdminScreen(drive: Drive, onClose: () -> Unit) {
+    val ctx = LocalContext.current
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var filePathCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+    var pageProgress by remember { mutableIntStateOf(0) }
+    var toastMsg by remember { mutableStateOf<String?>(null) }
+
+    val fileChooserLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        filePathCallback?.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+        filePathCallback = null
+    }
+
+    BackHandler {
+        val wv = webViewRef
+        if (wv != null && wv.canGoBack()) {
+            wv.goBack()
+        } else {
+            onClose()
         }
-    )
+    }
+
+    Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
+        Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp) {
+            Row(
+                Modifier.fillMaxWidth().height(54.dp).padding(horizontal = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onClose, modifier = Modifier.size(40.dp)) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "完成并返回")
+                }
+                Text(
+                    "存储与配置管理",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(horizontal = 4.dp)
+                )
+                IconButton(onClick = { webViewRef?.reload() }, modifier = Modifier.size(40.dp)) {
+                    Icon(Icons.Default.Refresh, "刷新")
+                }
+                IconButton(onClick = {
+                    val clipboard = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                    clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("OpenList Token", drive.token))
+                    runCatching {
+                        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("${drive.base}/@manage/storages")))
+                    }
+                    toastMsg = "已复制 Token 并在系统浏览器打开"
+                }, modifier = Modifier.size(40.dp)) {
+                    Icon(Icons.Default.OpenInBrowser, "在系统浏览器打开")
+                }
+                TextButton(onClick = onClose) { Text("完成") }
+            }
+        }
+
+        if (pageProgress in 1..99) {
+            LinearProgressIndicator(progress = { pageProgress / 100f }, modifier = Modifier.fillMaxWidth())
+        }
+
+        toastMsg?.let { msg ->
+            LaunchedEffect(msg) {
+                delay(2400)
+                toastMsg = null
+            }
+            Text(
+                msg,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant).padding(horizontal = 14.dp, vertical = 6.dp)
+            )
+        }
+
+        AndroidView(
+            factory = { context ->
+                WebView(context).apply {
+                    webViewRef = this
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.databaseEnabled = true
+                    settings.allowFileAccess = true
+                    settings.allowContentAccess = true
+                    settings.useWideViewPort = true
+                    settings.loadWithOverviewMode = true
+                    settings.setSupportZoom(true)
+                    settings.builtInZoomControls = true
+                    settings.displayZoomControls = false
+                    settings.textZoom = 92
+                    settings.cacheMode = WebSettings.LOAD_DEFAULT
+                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                            pageProgress = newProgress
+                        }
+
+                        override fun onShowFileChooser(
+                            webView: WebView?,
+                            callback: ValueCallback<Array<Uri>>?,
+                            fileChooserParams: FileChooserParams?
+                        ): Boolean {
+                            filePathCallback?.onReceiveValue(null)
+                            filePathCallback = callback
+                            return try {
+                                // Always pass */* because HTML accept=".json" is an extension (not a MIME type) which Android SAF greys out!
+                                fileChooserLauncher.launch(arrayOf("*/*"))
+                                true
+                            } catch (e: Exception) {
+                                filePathCallback = null
+                                Diagnostics.error("AdminWebView", "File chooser failed: ${e.message}")
+                                false
+                            }
+                        }
+                    }
+
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                            val target = request.url.toString()
+                            if (target.startsWith(drive.base)) return false
+                            runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, request.url)) }
+                            return true
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            super.onPageFinished(view, url)
+                            // Inject gentle mobile viewport & responsive padding so OpenList admin modals & buttons fit Android screens cleanly
+                            val js = """
+                                (function(){
+                                  var m = document.querySelector('meta[name=viewport]');
+                                  if (!m) { m = document.createElement('meta'); m.name='viewport'; document.head.appendChild(m); }
+                                  m.content = 'width=device-width, initial-scale=1.0, maximum-scale=3.0, user-scalable=yes';
+                                  if (!document.getElementById('old-mobile-css')) {
+                                    var s = document.createElement('style');
+                                    s.id = 'old-mobile-css';
+                                    s.textContent = 'body { overflow-x: auto !important; } .hope-modal__content, [role="dialog"] { max-width: 96vw !important; max-height: 86vh !important; overflow-y: auto !important; }';
+                                    document.head.appendChild(s);
+                                  }
+                                })();
+                            """.trimIndent()
+                            view?.evaluateJavascript(js, null)
+                        }
+                    }
+
+                    val html = "<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head><body><script>localStorage.setItem('token'," + JSONObject.quote(drive.token) + ");location.replace('/@manage/storages');</script></body></html>"
+                    loadDataWithBaseURL(drive.base + "/", html, "text/html", "utf-8", null)
+                }
+            },
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            onRelease = {
+                filePathCallback?.onReceiveValue(null)
+                filePathCallback = null
+                it.stopLoading()
+                it.destroy()
+            }
+        )
+    }
 }
