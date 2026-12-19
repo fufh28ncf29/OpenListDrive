@@ -13,6 +13,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.WindowCompat
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
@@ -60,6 +61,10 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val isDark = isSystemInDarkTheme()
+            SideEffect {
+                WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = !isDark
+                WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightNavigationBars = !isDark
+            }
             val scheme = if (isDark) {
                 darkColorScheme(
                     primary = Color(0xFF56CCF2),
@@ -1574,87 +1579,74 @@ private fun AdminScreen(drive: Drive, onClose: () -> Unit) {
             )
         }
 
-        AndroidView(
-            factory = { context ->
-                WebView(context).apply {
-                    webViewRef = this
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.databaseEnabled = true
-                    settings.allowFileAccess = true
-                    settings.allowContentAccess = true
-                    settings.useWideViewPort = true
-                    settings.loadWithOverviewMode = true
-                    settings.setSupportZoom(true)
-                    settings.builtInZoomControls = true
-                    settings.displayZoomControls = false
-                    settings.textZoom = 92
-                    settings.cacheMode = WebSettings.LOAD_DEFAULT
-                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            AndroidView(
+                factory = { context ->
+                    WebView(context).apply {
+                        // CRITICAL: Without explicit MATCH_PARENT layoutParams, Compose AndroidView lets WebView
+                        // measure as WRAP_CONTENT (~90px tall), slicing the OpenList admin page right below the header!
+                        layoutParams = android.view.ViewGroup.LayoutParams(
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                        webViewRef = this
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.databaseEnabled = true
+                        settings.allowFileAccess = true
+                        settings.allowContentAccess = true
+                        settings.useWideViewPort = true
+                        settings.loadWithOverviewMode = true
+                        settings.setSupportZoom(true)
+                        settings.builtInZoomControls = true
+                        settings.displayZoomControls = false
+                        settings.cacheMode = WebSettings.LOAD_DEFAULT
+                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
 
-                    webChromeClient = object : WebChromeClient() {
-                        override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                            pageProgress = newProgress
-                        }
+                        webChromeClient = object : WebChromeClient() {
+                            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                pageProgress = newProgress
+                            }
 
-                        override fun onShowFileChooser(
-                            webView: WebView?,
-                            callback: ValueCallback<Array<Uri>>?,
-                            fileChooserParams: FileChooserParams?
-                        ): Boolean {
-                            filePathCallback?.onReceiveValue(null)
-                            filePathCallback = callback
-                            return try {
-                                // Always pass */* because HTML accept=".json" is an extension (not a MIME type) which Android SAF greys out!
-                                fileChooserLauncher.launch(arrayOf("*/*"))
-                                true
-                            } catch (e: Exception) {
-                                filePathCallback = null
-                                Diagnostics.error("AdminWebView", "File chooser failed: ${e.message}")
-                                false
+                            override fun onShowFileChooser(
+                                webView: WebView?,
+                                callback: ValueCallback<Array<Uri>>?,
+                                fileChooserParams: FileChooserParams?
+                            ): Boolean {
+                                filePathCallback?.onReceiveValue(null)
+                                filePathCallback = callback
+                                return try {
+                                    fileChooserLauncher.launch(arrayOf("*/*"))
+                                    true
+                                } catch (e: Exception) {
+                                    filePathCallback = null
+                                    Diagnostics.error("AdminWebView", "File chooser failed: ${e.message}")
+                                    false
+                                }
                             }
                         }
-                    }
 
-                    webViewClient = object : WebViewClient() {
-                        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                            val target = request.url.toString()
-                            if (target.startsWith(drive.base)) return false
-                            runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, request.url)) }
-                            return true
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                                val target = request.url.toString()
+                                if (target.startsWith(drive.base)) return false
+                                runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, request.url)) }
+                                return true
+                            }
                         }
 
-                        override fun onPageFinished(view: WebView?, url: String?) {
-                            super.onPageFinished(view, url)
-                            // Inject gentle mobile viewport & responsive padding so OpenList admin modals & buttons fit Android screens cleanly
-                            val js = """
-                                (function(){
-                                  var m = document.querySelector('meta[name=viewport]');
-                                  if (!m) { m = document.createElement('meta'); m.name='viewport'; document.head.appendChild(m); }
-                                  m.content = 'width=device-width, initial-scale=1.0, maximum-scale=3.0, user-scalable=yes';
-                                  if (!document.getElementById('old-mobile-css')) {
-                                    var s = document.createElement('style');
-                                    s.id = 'old-mobile-css';
-                                    s.textContent = 'body { overflow-x: auto !important; } .hope-modal__content, [role="dialog"] { max-width: 96vw !important; max-height: 86vh !important; overflow-y: auto !important; }';
-                                    document.head.appendChild(s);
-                                  }
-                                })();
-                            """.trimIndent()
-                            view?.evaluateJavascript(js, null)
-                        }
+                        val html = "<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head><body><script>localStorage.setItem('token'," + JSONObject.quote(drive.token) + ");location.replace('/@manage/storages');</script></body></html>"
+                        loadDataWithBaseURL(drive.base + "/", html, "text/html", "utf-8", null)
                     }
-
-                    val html = "<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head><body><script>localStorage.setItem('token'," + JSONObject.quote(drive.token) + ");location.replace('/@manage/storages');</script></body></html>"
-                    loadDataWithBaseURL(drive.base + "/", html, "text/html", "utf-8", null)
+                },
+                modifier = Modifier.fillMaxSize(),
+                onRelease = {
+                    filePathCallback?.onReceiveValue(null)
+                    filePathCallback = null
+                    it.stopLoading()
+                    it.destroy()
                 }
-            },
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            onRelease = {
-                filePathCallback?.onReceiveValue(null)
-                filePathCallback = null
-                it.stopLoading()
-                it.destroy()
-            }
-        )
+            )
+        }
     }
 }
