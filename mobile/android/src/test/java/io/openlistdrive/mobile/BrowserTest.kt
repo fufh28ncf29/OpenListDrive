@@ -45,4 +45,32 @@ class BrowserTest {
         assertEquals("01:02", videoTime(62001))
         assertEquals("1:02:03", videoTime(3723000))
     }
+    @Test fun encryptedRestartAndInvalidation() {
+        val root = java.nio.file.Files.createTempDirectory("drive-cache").toFile()
+        try {
+            val key = javax.crypto.KeyGenerator.getInstance("AES").generateKey()
+            fun cache(site: String) = DirectoryCache(root, site) { key }
+            val firstDrive = cache("site")
+            val epoch = firstDrive.generation
+            val batch = Folder(Batch(listOf(entry("/private-name.jpg").copy(sign = "private-signature")), 0, 1), 1)
+            firstDrive.save("/", batch, epoch)
+            val file = root.walkTopDown().single { it.isFile }
+            assertFalse(file.readBytes().decodeToString().contains("private-"))
+            kotlinx.coroutines.runBlocking {
+                assertEquals(batch, cache("site").read("/"))
+                assertNull(cache("site").read("/other"))
+                assertNull(cache("other").read("/"))
+                file.writeBytes(file.readBytes().dropLast(1).toByteArray())
+                assertNull(cache("site").read("/"))
+                firstDrive.invalidate()
+                assertFalse(firstDrive.rememberFolder("/", batch, epoch))
+                firstDrive.save("/", batch, epoch)
+                assertNull(cache("site").read("/"))
+                firstDrive.save("/", batch.copy(time = 1L), firstDrive.generation)
+                assertNull(cache("site").read("/"))
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 }

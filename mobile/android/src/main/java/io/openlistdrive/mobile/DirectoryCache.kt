@@ -39,7 +39,10 @@ internal class FolderHistory {
 
 // Memory holds loaded pages. Persist only the first page, including signed URLs,
 // authenticated against the site and path. Keystore failures mean a cache miss.
-internal class DirectoryCache(cacheDir: File, site: String) {
+internal class DirectoryCache(
+    cacheDir: File, site: String,
+    keyProvider: () -> SecretKey = ::directoryKey
+) {
     val memory = FolderHistory()
     private val root = File(cacheDir, "directories-v1")
     private val prefix = digest(site) + "-"
@@ -49,16 +52,7 @@ internal class DirectoryCache(cacheDir: File, site: String) {
     private fun digest(value: String) = MessageDigest.getInstance("SHA-256")
         .digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
 
-    private val key by lazy {
-        val alias = "io.openlistdrive.directory.v1"
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        ks.getKey(alias, null) as? SecretKey ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").run {
-            init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
-            generateKey()
-        }
-    }
+    private val key by lazy(keyProvider)
 
     suspend fun read(path: String): Folder? = withContext(Dispatchers.IO) {
         runCatching {
@@ -85,12 +79,14 @@ internal class DirectoryCache(cacheDir: File, site: String) {
     }
 
     // Called on IO. Prevent an older request from repopulating after a mutation.
+    @Synchronized fun rememberFolder(path: String, folder: Folder, epoch: Long): Boolean {
+        if (epoch != generation) return false
+        memory.put(path, folder)
+        return true
+    }
+
     fun save(path: String, folder: Folder, epoch: Long) {
-        synchronized(this) {
-            if (epoch != generation) return
-            memory.put(path, folder)
-        }
-        if (folder.pages != 1 || folder.batch.entries.size > 100) return
+        if (epoch != generation || folder.pages != 1 || folder.batch.entries.size > 100) return
         runCatching {
             val f = File(root, prefix + digest(path))
             val bytes = ByteArrayOutputStream()
@@ -127,5 +123,16 @@ internal class DirectoryCache(cacheDir: File, site: String) {
         generation++
         memory.clear()
         root.listFiles()?.filter { it.name.startsWith(prefix) }?.forEach { it.delete() }
+    }
+}
+
+private fun directoryKey(): SecretKey {
+    val alias = "io.openlistdrive.directory.v1"
+    val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    return ks.getKey(alias, null) as? SecretKey ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").run {
+        init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
+        generateKey()
     }
 }

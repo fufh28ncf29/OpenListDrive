@@ -427,8 +427,20 @@ class Drive(
 ) {
     internal val directories = DirectoryCache(appContext.cacheDir, if (isLocal) siteId else "$siteId|$base|$token")
     internal suspend fun validateRoot() {
-        val page = list("/", 1, false)
-        directories.memory.put("/", Folder(page, 1))
+        // A warm authenticated site only needs a session check before presenting
+        // its cached root. The browser revalidates the listing in the background.
+        if (token.isNotBlank() && directories.read("/") != null) {
+            val request = Request.Builder().url("$base/api/me").header("Authorization", token).build()
+            client.newCall(request).execute().use { response ->
+                if (response.isSuccessful) {
+                    val json = runCatching { JSONObject(response.body?.string().orEmpty()) }.getOrNull()
+                    if (json?.optInt("code") == 200 && json.optJSONObject("data") != null) return
+                }
+            }
+        }
+        val root = Folder(list("/", 1, false), 1)
+        directories.memory.put("/", root)
+        directories.save("/", root, directories.generation)
     }
 
     private val client = OkHttpClient.Builder()

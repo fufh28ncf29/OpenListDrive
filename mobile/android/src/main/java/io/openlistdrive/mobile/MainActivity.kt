@@ -39,6 +39,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -514,21 +516,24 @@ private fun FileBrowserScreen(
                 if (opening && folder == null) folder = cache.read(path)
                 val old = folder
                 val append = !refresh && !opening && old != null && old.batch.next > 0
+                var firstPage: Folder? = null
                 val result = if (append && old != null) {
                     old.append(drive.list(path, old.batch.next, false))
                 } else {
                     // Keep the visible page set and scroll position until revalidation completes.
                     var updated = Folder(drive.list(path, 1, refresh), 1)
+                    firstPage = updated
                     while (updated.pages < (old?.pages ?: 1) && updated.batch.next > 0) {
                         updated = updated.append(drive.list(path, updated.batch.next, false))
                     }
                     updated
                 }
                 ensureActive()
-                if (epoch == cache.generation) {
+                if (cache.rememberFolder(path, result, epoch)) {
                     folder = result
-                    cache.memory.put(path, result)
-                    withContext(Dispatchers.IO) { cache.save(path, result, epoch) }
+                    firstPage?.let { first ->
+                        withContext(Dispatchers.IO) { cache.save(path, first, epoch) }
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -1210,13 +1215,18 @@ private fun PhotoPagerOverlay(
                 } else {
                     var scale by remember(e.path, active) { mutableFloatStateOf(1f) }
                     var offset by remember(e.path, active) { mutableStateOf(Offset.Zero) }
+                    var viewport by remember { mutableStateOf(IntSize.Zero) }
                     val transform = rememberTransformableState { zoom, pan, _ ->
                         scale = (scale * zoom).coerceIn(1f, 5f)
                         if (scale <= 1.01f) { scale = 1f; offset = Offset.Zero }
-                        else offset += pan
+                        else {
+                            val dx = viewport.width * (scale - 1f) / 2
+                            val dy = viewport.height * (scale - 1f) / 2
+                            offset = Offset((offset.x + pan.x).coerceIn(-dx, dx), (offset.y + pan.y).coerceIn(-dy, dy))
+                        }
                     }
                     Box(
-                        Modifier.fillMaxSize().clipToBounds()
+                        Modifier.fillMaxSize().clipToBounds().onSizeChanged { viewport = it }
                             .pointerInput(e.path, active) {
                                 detectTapGestures(onDoubleTap = {
                                     scale = if (scale > 1f) 1f else 2.5f
