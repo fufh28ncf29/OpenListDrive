@@ -14,7 +14,7 @@ final class MobileDiagnostics: @unchecked Sendable {
     private var ringLines: [String] = []
     private(set) var detectedPreviousCrashReport: String?
 
-    private static var staticCrashDirPath: UnsafeMutablePointer<CChar>?
+    private(set) var previousStage: String?
 
     private init() {
         let appSupport = (try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true))
@@ -24,7 +24,7 @@ final class MobileDiagnostics: @unchecked Sendable {
         self.logsDir = dir
         self.logFileURL = dir.appendingPathComponent("openlistdrive-ios.log")
         self.sessionMarkerURL = dir.appendingPathComponent("session.active")
-        Self.staticCrashDirPath = strdup(dir.path)
+
     }
 
     func installHandlersAndCheckPreviousSession() {
@@ -34,16 +34,13 @@ final class MobileDiagnostics: @unchecked Sendable {
             let recentTail = readLogTail(maxLines: 80)
             let stamp = Self.fileTimestamp()
             let analysisURL = logsDir.appendingPathComponent("crash-analysis-\(stamp).log")
-            let isLC = Self.isLikelyLiveContainer()
+            previousStage = String(prevMarker.prefix(140))
             let report = """
             === OpenList Drive iOS 自动异常退出分析报告 ===
             生成时间: \(ISO8601DateFormatter().string(from: Date()))
             上次会话信息: \(prevMarker.trimmingCharacters(in: .whitespacesAndNewlines))
             运行环境: \(Self.environmentSummary())
-            疑似原因分析:
-            - 上一次会话未正常进入后台或退出（可能发生未捕获异常、系统低内存回收 OOM、或 \(isLC ? "LiveContainer 宿主与 Go 运行时信号冲突" : "本机 OpenList 核心异常终止")）。
-            - 建议：若在 LiveContainer 中运行，优先使用「远程 OpenList 站点」或检查下方最近日志。
-
+            上次运行未留下正常退出标记。最后阶段只用于定位，强制关闭、内存回收与崩溃都可能留下此记录。
             --- 上次异常前最近 80 条运行日志 ---
             \(recentTail)
             """
@@ -55,40 +52,7 @@ final class MobileDiagnostics: @unchecked Sendable {
         let marker = "Started \(ISO8601DateFormatter().string(from: Date())) | \(Self.environmentSummary())"
         try? marker.write(to: sessionMarkerURL, atomically: true, encoding: .utf8)
 
-        // 2. Skip overriding LiveContainer's own exception/signal hooks (prevents instant crash on guest launch!)
-        if !Self.isLikelyLiveContainer() {
-            NSSetUncaughtExceptionHandler { exception in
-                let text = """
-                === Uncaught NSException ===
-                Time: \(ISO8601DateFormatter().string(from: Date()))
-                Name: \(exception.name.rawValue)
-                Reason: \(exception.reason ?? "unknown")
-                Stack:
-                \(exception.callStackSymbols.joined(separator: "\n"))
-                """
-                MobileDiagnostics.writeEmergencyCrash(text)
-            }
-
-            let signals: [Int32] = [SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE]
-            for sig in signals {
-                signal(sig) { s in
-                    let msg = "=== Fatal POSIX Signal \(s) ===\nNote: Caught fatal signal during execution.\n"
-                    if let dirPtr = MobileDiagnostics.staticCrashDirPath {
-                        let path = String(cString: dirPtr) + "/crash-signal-\(s).log"
-                        let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
-                        if fd >= 0 {
-                            msg.withCString { ptr in _ = write(fd, ptr, strlen(ptr)) }
-                            close(fd)
-                        }
-                    }
-                    signal(s, SIG_DFL)
-                    raise(s)
-                }
-            }
-        } else {
-            info("Lifecycle", "LiveContainer host detected; preserving host exception & signal handlers")
-        }
-
+        // Do not replace fatal signal handlers owned by the host or the Go runtime.
         info("Lifecycle", "App launched | \(Self.environmentSummary())")
     }
 
@@ -102,10 +66,10 @@ final class MobileDiagnostics: @unchecked Sendable {
         try? marker.write(to: sessionMarkerURL, atomically: true, encoding: .utf8)
     }
 
-    private static func writeEmergencyCrash(_ text: String) {
-        guard let dirPtr = staticCrashDirPath else { return }
-        let path = String(cString: dirPtr) + "/crash-exception-\(fileTimestamp()).log"
-        try? redact(text).write(toFile: path, atomically: true, encoding: .utf8)
+    func phase(_ stage: String) {
+        let marker = stage + " · " + ISO8601DateFormatter().string(from: Date())
+        try? marker.write(to: sessionMarkerURL, atomically: true, encoding: .utf8)
+        info("Engine", stage)
     }
 
     func info(_ tag: String, _ message: String) { append(level: "INFO", tag: tag, message: message) }

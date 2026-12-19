@@ -38,3 +38,9 @@ jobs:
           path: out/
           if-no-files-found: error
           compression-level: 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenListDrive-ios-livecontainer
+          path: out-lc/
+          if-no-files-found: error
+          compression-level: 0

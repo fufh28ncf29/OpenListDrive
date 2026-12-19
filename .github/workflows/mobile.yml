@@ -79,7 +79,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: matrix.platform == 'ios'
         with:
-          name: OpenListDrive-ios-lite
-          path: out-lite/
+          name: OpenListDrive-ios-livecontainer
+          path: out-lc/
           if-no-files-found: error
           compression-level: 0

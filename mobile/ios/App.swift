@@ -30,7 +30,7 @@ final class SessionManager: ObservableObject {
 
     init() {
         let loaded = SiteStore.loadSites()
-        let initialSites = Server.isLiteBuild ? loaded.filter { !$0.isLocal } : loaded
+        let initialSites = loaded.contains(where: { $0.isLocal }) ? loaded : [SiteConfig.localDefault] + loaded
         let savedID = UserDefaults.standard.string(forKey: "activeSiteID") ?? initialSites.first?.id ?? SiteConfig.localDefault.id
         self.sites = initialSites
         self.activeSiteID = initialSites.contains(where: { $0.id == savedID }) ? savedID : (initialSites.first?.id ?? "")
@@ -42,12 +42,6 @@ final class SessionManager: ObservableObject {
 
     func connectCurrent() {
         connectTask?.cancel()
-        if Server.isLiteBuild && sites.isEmpty {
-            isConnecting = false
-            activeDrive = nil
-            errorMessage = "当前为 LiveContainer 轻量兼容版（不含 Go 内核，启动 100% 稳定）。请点击下方添加远程 OpenList 站点（如 macOS / Windows / 群晖 NAS / VPS）。"
-            return
-        }
         let site = activeSite
         isConnecting = true
         errorMessage = nil
@@ -123,6 +117,13 @@ struct OpenListDriveMobileApp: App {
         WindowGroup {
             RootShellView(session: session, albumRoot: $albumRoot)
                 .task {
+                    #if LIVE_CONTAINER
+                    if session.activeSite.isLocal {
+                        let stage = MobileDiagnostics.shared.previousStage
+                        session.errorMessage = stage.map { "上次会话最后记录：" + $0 } ?? "完整内核已随包安装，点击下方按钮在本机启动。"
+                        return
+                    }
+                    #endif
                     session.connectCurrent()
                 }
                 .onChange(of: scenePhase) { _, phase in
@@ -297,15 +298,23 @@ private struct RootShellView: View {
         .liquidGlassCard(cornerRadius: 14)
     }
 
+    private var waitingForCore: Bool {
+        #if LIVE_CONTAINER
+        session.activeSite.isLocal && !session.isConnecting
+        #else
+        false
+        #endif
+    }
+
     private var startupView: some View {
         ZStack {
             AmbientGlassBackdrop()
             VStack(spacing: 20) {
-                Image(systemName: session.isConnecting ? "cloud.fill" : "exclamationmark.triangle.fill")
+                Image(systemName: session.isConnecting || waitingForCore ? "cloud.fill" : "exclamationmark.triangle.fill")
                     .font(.system(size: 54))
                     .foregroundStyle(session.isConnecting ? Color.accentColor : Color.orange)
 
-                Text(session.isConnecting ? "正在连接 \(session.activeSite.name)..." : "连接未就绪")
+                Text(session.isConnecting ? "正在连接 \(session.activeSite.name)..." : waitingForCore ? "本机 OpenList" : "连接未就绪")
                     .font(.title3.weight(.semibold))
 
                 if session.isConnecting {
@@ -323,20 +332,11 @@ private struct RootShellView: View {
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
 
-                    if MobileDiagnostics.isLikelyLiveContainer() && session.activeSite.isLocal {
-                        Text("提示：检测到当前运行在 LiveContainer 宿主环境中。若本机 Go 内核受宿主限制，建议优先添加「远程 OpenList 站点」（如群晖 NAS / VPS），免启动本机内核，100% 稳定流畅。")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                            .multilineTextAlignment(.center)
-                            .padding(10)
-                            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
-                    }
-
                     VStack(spacing: 10) {
                         Button {
                             session.connectCurrent()
                         } label: {
-                            Label("重试连接", systemImage: "arrow.clockwise")
+                            Label(waitingForCore ? "启动本机服务" : "重试连接", systemImage: waitingForCore ? "power" : "arrow.clockwise")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
@@ -622,7 +622,7 @@ private struct AddRemoteSiteSheet: View {
                         .autocorrectionDisabled()
                 }
                 Section {
-                    Text("远程模式不会启动本机 Go 内核，内存占用极低，且在 LiveContainer 中 100% 稳定运行。")
+                    Text("远程模式直接连接已部署的 OpenList 站点。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

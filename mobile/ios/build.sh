@@ -27,7 +27,7 @@ xcrun --sdk iphoneos swiftc -target arm64-apple-ios17.0 -sdk "$(xcrun --sdk ipho
   -framework CoreFoundation -framework UIKit -framework MobileCoreServices -framework QuickLook \
   -framework AVFoundation -framework AVKit -framework ImageIO -framework WebKit -framework CryptoKit \
   -lsqlite3 -lresolv -lz -lc++ \
-  -Xlinker -no_adhoc_codesign mobile/ios/*.swift -o "$app/OpenListDrive"
+  -Xlinker -no_adhoc_codesign mobile/ios/*.swift mobile/ios/Core/Engine.swift -o "$app/OpenListDrive"
 xcrun lipo "$app/OpenListDrive" -verify_arch arm64
 otool -L "$app/OpenListDrive"
 if otool -L "$app/OpenListDrive" | grep -E 'Openlistlib.framework|@rpath/[^ ]+\.framework'; then exit 1; fi
@@ -45,33 +45,55 @@ codesign -dvv "$check_dir/Drive.app" 2>&1 | grep -Fx 'Identifier=test.resign.dri
 
 (cd out && shasum -a 256 *.ipa > SHA256SUMS)
 
-# Also build a pure-Swift LITE client IPA (ZERO Go runtime / ZERO Openlistlib)
-# Guaranteed 100% compatible with LiveContainer (which crashes on Go c-archive __mod_init_func during dlopen)!
-mkdir -p out-lite PayloadLite/OpenListDrive.app
-lite_app=PayloadLite/OpenListDrive.app
-cp mobile/ios/Info.plist "$lite_app/"
-cp mobile/LICENSE "$lite_app/"
-plutil -replace CFBundleVersion -string "${GITHUB_RUN_NUMBER:-1}" "$lite_app/Info.plist"
-plutil -replace CFBundleDisplayName -string "OpenList Lite" "$lite_app/Info.plist"
-plutil -replace CFBundleIdentifier -string "io.openlistdrive.mobile.lite" "$lite_app/Info.plist"
-plutil -lint "$lite_app/Info.plist"
-for icon in 120:60x60@2x 180:60x60@3x 152:76x76@2x; do
-  sips -s format png -z "${icon%:*}" "${icon%:*}" Resources/AppIcon.icns --out "$lite_app/AppIcon${icon#*:}.png"
+# The LC host loads its guest as a library. Keep the Go archive and constructors
+# in a separate framework, and resolve the single C entry point only on demand.
+mkdir -p out-lc
+lcRoot=$(mktemp -d)
+lc="$lcRoot/Payload/OpenListDrive.app"
+engine="$lc/Frameworks/DriveEngine.framework"
+mkdir -p "$engine"
+cp "$app"/{Info.plist,LICENSE,versions.txt,AppIcon*.png} "$lc/"
+plutil -replace CFBundleDisplayName -string "OpenList Drive LC" "$lc/Info.plist"
+cat > "$engine/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>DriveEngine</string>
+<key>CFBundleExecutable</key><string>DriveEngine</string>
+<key>CFBundleIdentifier</key><string>io.openlistdrive.mobile.engine</string>
+<key>CFBundlePackageType</key><string>FMWK</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>0.3.0</string>
+<key>MinimumOSVersion</key><string>17.0</string>
+<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+</dict></plist>
+PLIST
+flags=(-target arm64-apple-ios17.0 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -swift-version 5 -Osize -whole-module-optimization -Xlinker -no_adhoc_codesign)
+xcrun --sdk iphoneos swiftc "${flags[@]}" -emit-library -module-name DriveEngine \
+  -Xlinker -install_name -Xlinker @rpath/DriveEngine.framework/DriveEngine \
+  -F "$(dirname "$fw")" -framework Openlistlib -framework Security -framework SystemConfiguration \
+  -framework CoreFoundation -framework UIKit -framework MobileCoreServices -lsqlite3 -lresolv -lz -lc++ \
+  mobile/ios/Core/Engine.swift -o "$engine/DriveEngine"
+xcrun --sdk iphoneos swiftc "${flags[@]}" -enable-bare-slash-regex -D LIVE_CONTAINER \
+  -framework Security -framework SystemConfiguration -framework CoreFoundation -framework UIKit \
+  -framework MobileCoreServices -framework QuickLook -framework AVFoundation -framework AVKit \
+  -framework ImageIO -framework WebKit -framework CryptoKit -lsqlite3 -lz -lc++ \
+  mobile/ios/*.swift -o "$lc/OpenListDrive"
+for binary in "$lc/OpenListDrive" "$engine/DriveEngine"; do
+  xcrun lipo "$binary" -verify_arch arm64
+  if codesign -dv "$binary" 2>/dev/null; then codesign --remove-signature "$binary"; fi
 done
-xcrun --sdk iphoneos swiftc -target arm64-apple-ios17.0 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
-  -swift-version 5 -enable-bare-slash-regex -Osize -whole-module-optimization -D LITE_CLIENT \
-  -framework Security -framework SystemConfiguration \
-  -framework CoreFoundation -framework UIKit -framework MobileCoreServices -framework QuickLook \
-  -framework AVFoundation -framework AVKit -framework ImageIO -framework WebKit -framework CryptoKit \
-  -lsqlite3 -lz -lc++ \
-  -Xlinker -no_adhoc_codesign mobile/ios/*.swift -o "$lite_app/OpenListDrive"
-xcrun lipo "$lite_app/OpenListDrive" -verify_arch arm64
-if otool -L "$lite_app/OpenListDrive" | grep -E 'Openlistlib.framework|@rpath/[^ ]+\.framework'; then exit 1; fi
-if codesign -dv "$lite_app/OpenListDrive" 2>/dev/null; then codesign --remove-signature "$lite_app/OpenListDrive"; fi
-rm -rf out-lite/OpenListDrive-lite-unsigned.ipa PayloadLite_tmp
-mkdir -p PayloadLite_tmp/Payload
-mv "$lite_app" PayloadLite_tmp/Payload/OpenListDrive.app
-(cd PayloadLite_tmp && zip -qry ../out-lite/OpenListDrive-lite-unsigned.ipa Payload)
-rm -rf PayloadLite PayloadLite_tmp
-python3 mobile/tests/ipa.py out-lite/OpenListDrive-lite-unsigned.ipa
-(cd out-lite && shasum -a 256 *.ipa > SHA256SUMS)
+otool -L "$lc/OpenListDrive" > "$lcRoot/linked"
+if grep -E 'DriveEngine|Openlistlib' "$lcRoot/linked"; then exit 1; fi
+nm -gU "$engine/DriveEngine" > "$lcRoot/symbols"
+grep -F ' _OLDCoreCommandV1' "$lcRoot/symbols"
+# Explicitly verify that the small host executable did not absorb the archive.
+test "$(stat -f %z "$lc/OpenListDrive")" -lt 25000000
+test "$(stat -f %z "$engine/DriveEngine")" -gt 25000000
+out="$PWD/out-lc/OpenListDrive-LC-full.ipa"
+(cd "$lcRoot" && zip -qry "$out" Payload)
+python3 mobile/tests/ipa.py "$out" --lc
+plutil -replace CFBundleIdentifier -string "test.resign.lc" "$lc/Info.plist"
+codesign --force --sign - --timestamp=none "$engine"
+codesign --force --sign - --timestamp=none "$lc"
+codesign --verify --deep --strict --verbose=2 "$lc"
+(cd out-lc && shasum -a 256 *.ipa > SHA256SUMS)
