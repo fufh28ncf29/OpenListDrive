@@ -262,13 +262,13 @@ object Core : Event, LogCallback {
         }
         val d = Drive(context.applicationContext, cleanBase, tok, site.id, site.name, false)
         try {
-            d.list("/", 1, false)
+            d.validateRoot()
             d to (if (tok != site.token) tok else null)
         } catch (e: Exception) {
             if (site.username.isNotBlank() && site.password.isNotEmpty()) {
                 val fresh = loginRemote(cleanBase, site.username, site.password)
                 val retry = Drive(context.applicationContext, cleanBase, fresh, site.id, site.name, false)
-                retry.list("/", 1, false)
+                retry.validateRoot()
                 retry to fresh
             } else throw e
         }
@@ -425,6 +425,12 @@ class Drive(
     val siteName: String,
     val isLocal: Boolean
 ) {
+    internal val directories = DirectoryCache(appContext.cacheDir, if (isLocal) siteId else "$siteId|$base|$token")
+    internal suspend fun validateRoot() {
+        val page = list("/", 1, false)
+        directories.memory.put("/", Folder(page, 1))
+    }
+
     private val client = OkHttpClient.Builder()
         .followRedirects(!isLocal)
         .callTimeout(90, TimeUnit.SECONDS)
@@ -545,18 +551,22 @@ class Drive(
 
     suspend fun copy(srcDir: String, dstDir: String, names: List<String>) = withContext(Dispatchers.IO) {
         postJson("/api/fs/copy", JSONObject().put("src_dir", srcDir).put("dst_dir", dstDir).put("names", JSONArray(names)))
+        directories.invalidate()
     }
 
     suspend fun move(srcDir: String, dstDir: String, names: List<String>) = withContext(Dispatchers.IO) {
         postJson("/api/fs/move", JSONObject().put("src_dir", srcDir).put("dst_dir", dstDir).put("names", JSONArray(names)))
+        directories.invalidate()
     }
 
     suspend fun remove(dir: String, names: List<String>) = withContext(Dispatchers.IO) {
         postJson("/api/fs/remove", JSONObject().put("dir", dir).put("names", JSONArray(names)))
+        directories.invalidate()
     }
 
     suspend fun makeDirectory(path: String) = withContext(Dispatchers.IO) {
         postJson("/api/fs/mkdir", JSONObject().put("path", path))
+        directories.invalidate()
     }
 
     /** Streams a remote file directly to cache storage (zero full-file RAM buffering!). */
@@ -636,6 +646,7 @@ class Drive(
             val json = JSONObject(raw)
             check(json.optInt("code") == 200) { json.optString("message", "上传失败") }
         }
+        directories.invalidate()
         onProgress(1f)
         fileName
     }

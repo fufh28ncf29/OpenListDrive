@@ -2,7 +2,7 @@
 set -euo pipefail
 mkdir -p out mobile/android/src/main/assets
 cp mobile/LICENSE core/versions.txt mobile/android/src/main/assets/
-gradle --no-daemon -p mobile/android assembleDebug
+gradle --no-daemon -p mobile/android testDebugUnitTest assembleDebug
 cp "$(find mobile/android/build/outputs/apk/debug -name '*.apk' -print -quit)" out/OpenListDrive-arm64-debug.apk
 tools=$(ls -d "$ANDROID_HOME"/build-tools/35.* | tail -1)
 "$tools/apksigner" verify --verbose out/*.apk

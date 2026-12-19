@@ -13,8 +13,12 @@ final class Server: @unchecked Sendable {
     private var command: Command?
     private var handle: UnsafeMutableRawPointer?
 
-    private func load() throws {
-        guard command == nil else { return }
+    private func load(_ dataPath: String) throws {
+        if command != nil {
+            MobileDiagnostics.shared.phase("初始化 OpenList")
+            try invoke(0, dataPath)
+            return
+        }
         #if LIVE_CONTAINER
         // Set this before loading the framework. Swift startup is too late for a statically linked archive.
         let previous = getenv("GODEBUG").map { String(cString: $0) }
@@ -35,11 +39,11 @@ final class Server: @unchecked Sendable {
         handle = library
         guard let symbol = dlsym(library, "OLDCoreCommandV1") else { throw DriveError("本机内核接口版本不匹配") }
         command = unsafeBitCast(symbol, to: Command.self)
-        // Ensure the runtime has initialized before restoring the host environment.
-        _ = try invoke(2)
         #else
         command = driveCoreCommand
         #endif
+        MobileDiagnostics.shared.phase("初始化 OpenList")
+        try invoke(0, dataPath)
     }
 
     @discardableResult private func invoke(_ op: Int32, _ value: String = "") throws -> String {
@@ -75,9 +79,7 @@ final class Server: @unchecked Sendable {
                         values.isExcludedFromBackup = true
                         try privateDir.setResourceValues(values)
                         diag.phase("载入本机框架")
-                        try self.load()
-                        diag.phase("初始化 OpenList")
-                        try self.invoke(0, dir.path)
+                        try self.load(dir.path)
                         self.ready = true
                     }
                     diag.phase("启动回环服务")

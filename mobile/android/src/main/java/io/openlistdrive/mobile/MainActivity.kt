@@ -6,8 +6,6 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
 import android.webkit.*
-import android.widget.MediaController
-import android.widget.VideoView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -15,7 +13,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.WindowCompat
 import androidx.compose.foundation.*
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.*
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.lazy.grid.*
@@ -33,6 +32,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -329,8 +329,13 @@ private fun HomeScaffold(
         AdminScreen(
             drive = drive,
             onClose = {
-                Thread { Core.flush() }.start()
-                showAdmin = false
+                scope.launch {
+                    withContext(Dispatchers.IO) {
+                        drive.directories.invalidate()
+                        Core.flush()
+                    }
+                    showAdmin = false
+                }
             }
         )
         return
@@ -385,7 +390,7 @@ private fun HomeScaffold(
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             when (tab) {
-                0 -> FileBrowserScreen(
+                0 -> key(drive, currentPath) { FileBrowserScreen(
                     drive = drive,
                     path = currentPath,
                     albumRoot = albumRoot,
@@ -398,7 +403,7 @@ private fun HomeScaffold(
                     },
                     onPlayVideo = { playingVideo = it },
                     onOpenPhotos = { list, idx -> viewerLaunch = list to idx }
-                )
+                ) }
                 1 -> PhotosScreen(
                     drive = drive,
                     albumRoot = albumRoot,
@@ -459,16 +464,25 @@ private fun FileBrowserScreen(
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var entries by remember(drive.siteId, path) { mutableStateOf<List<Entry>>(emptyList()) }
-    var nextPage by remember(drive.siteId, path) { mutableIntStateOf(1) }
-    var total by remember(drive.siteId, path) { mutableIntStateOf(0) }
-    var loading by remember(drive.siteId, path) { mutableStateOf(false) }
-    var errorMsg by remember(drive.siteId, path) { mutableStateOf("") }
+    val cache = drive.directories
+    val saved = remember { cache.memory[path] }
+    var folder by remember { mutableStateOf(saved) }
+    val entries = folder?.batch?.entries.orEmpty()
+    val nextPage = folder?.batch?.next ?: 0
+    val total = folder?.batch?.total ?: 0
+    var loading by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf("") }
+    var request by remember { mutableStateOf<Job?>(null) }
 
-    var isGrid by rememberSaveable { mutableStateOf(true) }
-    var hideSidecars by rememberSaveable { mutableStateOf(true) }
-    var sortOption by rememberSaveable { mutableStateOf(SortOption.NAME) }
-    var sortDesc by rememberSaveable { mutableStateOf(false) }
+    val prefs = remember { ctx.getSharedPreferences("browser", 0) }
+    var isGrid by remember { mutableStateOf(prefs.getBoolean("grid", true)) }
+    var hideSidecars by remember { mutableStateOf(prefs.getBoolean("hide", true)) }
+    var sortOption by remember { mutableStateOf(SortOption.entries.getOrNull(prefs.getInt("sort", 0)) ?: SortOption.NAME) }
+    var sortDesc by remember { mutableStateOf(prefs.getBoolean("desc", false)) }
+    LaunchedEffect(isGrid, hideSidecars, sortOption, sortDesc) {
+        prefs.edit().putBoolean("grid", isGrid).putBoolean("hide", hideSidecars)
+            .putInt("sort", sortOption.ordinal).putBoolean("desc", sortDesc).apply()
+    }
     var showSortMenu by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var showSearch by remember { mutableStateOf(false) }
@@ -479,30 +493,55 @@ private fun FileBrowserScreen(
     var statusToast by remember { mutableStateOf<String?>(null) }
     var actionMenuEntry by remember { mutableStateOf<Entry?>(null) }
 
-    val gridState = rememberLazyGridState()
-    val listState = rememberLazyListState()
+    val gridState = rememberLazyGridState(saved?.grid?.first ?: 0, saved?.grid?.second ?: 0)
+    val listState = rememberLazyListState(saved?.list?.first ?: 0, saved?.list?.second ?: 0)
+    DisposableEffect(Unit) {
+        onDispose {
+            cache.memory.position(path,
+                gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset,
+                listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset)
+        }
+    }
 
-    fun load(refresh: Boolean) {
-        if (loading) return
+    fun load(refresh: Boolean, opening: Boolean = false) {
+        if (loading && !refresh) return
+        if (refresh) request?.cancel()
         loading = true
         errorMsg = ""
-        val target = if (refresh) 1 else nextPage
-        scope.launch {
+        val epoch = cache.generation
+        request = scope.launch {
             try {
-                val batch = drive.list(path, target, refresh)
-                entries = if (refresh) batch.entries else (entries + batch.entries).distinctBy { it.path }
-                nextPage = batch.next
-                total = batch.total
+                if (opening && folder == null) folder = cache.read(path)
+                val old = folder
+                val append = !refresh && !opening && old != null && old.batch.next > 0
+                val result = if (append && old != null) {
+                    old.append(drive.list(path, old.batch.next, false))
+                } else {
+                    // Keep the visible page set and scroll position until revalidation completes.
+                    var updated = Folder(drive.list(path, 1, refresh), 1)
+                    while (updated.pages < (old?.pages ?: 1) && updated.batch.next > 0) {
+                        updated = updated.append(drive.list(path, updated.batch.next, false))
+                    }
+                    updated
+                }
+                ensureActive()
+                if (epoch == cache.generation) {
+                    folder = result
+                    cache.memory.put(path, result)
+                    withContext(Dispatchers.IO) { cache.save(path, result, epoch) }
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 errorMsg = e.message ?: "读取目录失败"
             } finally {
-                loading = false
+                if (isActive) loading = false
             }
         }
     }
 
-    LaunchedEffect(drive.siteId, path) {
-        if (entries.isEmpty()) load(true)
+    LaunchedEffect(Unit) {
+        if (saved?.fresh() != true) load(false, opening = true)
     }
 
     val uploadLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -638,7 +677,10 @@ private fun FileBrowserScreen(
             }
         }
 
-        if (loading && entries.isEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (loading && folder == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (errorMsg.isNotEmpty() && entries.isNotEmpty()) {
+            TextButton(onClick = { load(true) }) { Text("目录未能更新，正在显示旧内容 · 点此重试") }
+        }
 
         Box(Modifier.weight(1f)) {
             if (errorMsg.isNotEmpty() && entries.isEmpty()) {
@@ -741,6 +783,11 @@ private fun FileBrowserScreen(
                                     Icon(Icons.Default.MoreHoriz, "操作")
                                 }
                             }
+                        }
+                    }
+                    if (nextPage > 0) item {
+                        OutlinedButton(onClick = { load(false) }, enabled = !loading, modifier = Modifier.fillMaxWidth()) {
+                            Text("加载更多（${entries.size}/$total）")
                         }
                     }
                 }
@@ -1003,14 +1050,16 @@ private fun PhotosScreen(
         return
     }
 
-    val all = remember(drive.siteId, albumRoot) { mutableStateListOf<Entry>() }
+    var all by remember(drive, albumRoot) { mutableStateOf<List<Entry>>(emptyList()) }
+    var problem by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var columns by rememberSaveable { mutableIntStateOf(2) }
     var filterMode by rememberSaveable { mutableIntStateOf(0) } // 0=all, 1=photo, 2=video
     var run by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(drive.siteId, albumRoot, run) {
+    LaunchedEffect(drive, albumRoot, run) {
         busy = true
+        problem = null
         val queue = ArrayDeque(listOf(albumRoot))
         val seen = mutableSetOf(albumRoot)
         val found = linkedMapOf<String, Entry>()
@@ -1029,15 +1078,20 @@ private fun PhotosScreen(
                     }
                 }
                 if (batch.next == 0) { queue.removeFirst(); page = 1 } else page = batch.next
-                all.clear()
-                all.addAll(found.values.sortedByDescending { it.day + it.modified })
+                if (run == 0 && steps % 4 == 1) all = found.values.sortedByDescending { it.day + it.modified }
             }
+            all = found.values.sortedByDescending { it.day + it.modified }
+            if (queue.isNotEmpty()) problem = "已读取前 30 页，可选择更小的相册目录"
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            problem = "相册读取中断，请刷新重试"
         } finally {
             busy = false
         }
     }
 
-    val filtered = remember(all.size, filterMode) {
+    val filtered = remember(all, filterMode) {
         when (filterMode) {
             1 -> all.filter { it.photo }
             2 -> all.filter { it.video }
@@ -1064,31 +1118,24 @@ private fun PhotosScreen(
         }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
 
-        LazyColumn(contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            groups.forEach { (date, items) ->
-                item(key = "hdr_$date") {
-                    Text(date, Modifier.padding(horizontal = 10.dp, vertical = 4.dp), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+        problem?.let { Text(it, Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.labelMedium) }
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(columns),
+            contentPadding = PaddingValues(4.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            groups.forEach { (date, group) ->
+                item(key = "hdr_$date", span = { GridItemSpan(maxLineSpan) }) {
+                    Text(date, Modifier.padding(horizontal = 10.dp, vertical = 8.dp), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 }
-                item(key = "sec_$date") {
-                    val buckets = Array(columns) { mutableListOf<Entry>() }
-                    items.forEachIndexed { i, entry -> buckets[i % columns].add(entry) }
-                    val ratios = listOf(0.80f, 1.15f, 0.92f, 1.28f, 0.85f)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                        for (c in 0 until columns) {
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                buckets[c].forEachIndexed { idx, e ->
-                                    val r = ratios[(kotlin.math.abs(e.path.hashCode()) + idx) % ratios.size]
-                                    Box(
-                                        Modifier.fillMaxWidth().aspectRatio(1f / r).clip(RoundedCornerShape(6.dp))
-                                            .clickable { onOpenViewer(filtered, filtered.indexOfFirst { it.path == e.path }.coerceAtLeast(0)) }
-                                    ) {
-                                        if (e.photo) ThumbImage(drive, e, allowFull, budgetMB)
-                                        else Box(Modifier.fillMaxSize().background(Color(0xFF281F3D)), contentAlignment = Alignment.Center) {
-                                            Icon(Icons.Default.PlayCircleOutline, null, tint = Color.White, modifier = Modifier.size(30.dp))
-                                        }
-                                    }
-                                }
-                            }
+                items(group, key = { it.path }) { e ->
+                    Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(6.dp))
+                        .clickable { onOpenViewer(filtered, filtered.indexOfFirst { it.path == e.path }.coerceAtLeast(0)) }
+                    ) {
+                        if (e.photo) ThumbImage(drive, e, allowFull, budgetMB)
+                        else Box(Modifier.fillMaxSize().background(Color(0xFF281F3D)), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.PlayCircleOutline, null, tint = Color.White, modifier = Modifier.size(30.dp))
                         }
                     }
                 }
@@ -1152,21 +1199,43 @@ private fun PhotoPagerOverlay(
 
         // Swipeable Stage
         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-            HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { idx ->
+            HorizontalPager(state = pagerState, key = { items[it].path }, modifier = Modifier.fillMaxSize()) { idx ->
                 val e = items[idx]
-                var scale by remember(e.path) { mutableFloatStateOf(1f) }
+                val active = pagerState.settledPage == idx
                 if (e.video) {
-                    VideoPlayerStage(drive, e)
+                    if (active) VideoPlayerStage(drive, e)
+                    else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Icon(Icons.Default.PlayCircleOutline, "视频", tint = Color.White, modifier = Modifier.size(48.dp))
+                    }
                 } else {
+                    var scale by remember(e.path, active) { mutableFloatStateOf(1f) }
+                    var offset by remember(e.path, active) { mutableStateOf(Offset.Zero) }
+                    val transform = rememberTransformableState { zoom, pan, _ ->
+                        scale = (scale * zoom).coerceIn(1f, 5f)
+                        if (scale <= 1.01f) { scale = 1f; offset = Offset.Zero }
+                        else offset += pan
+                    }
                     Box(
-                        Modifier.fillMaxSize().pointerInput(e.path) {
-                            detectTransformGestures { _, _, zoom, _ ->
-                                scale = (scale * zoom).coerceIn(1f, 5f)
+                        Modifier.fillMaxSize().clipToBounds()
+                            .pointerInput(e.path, active) {
+                                detectTapGestures(onDoubleTap = {
+                                    scale = if (scale > 1f) 1f else 2.5f
+                                    offset = Offset.Zero
+                                })
                             }
-                        }.graphicsLayer { scaleX = scale; scaleY = scale },
+                            .transformable(state = transform, canPan = { scale > 1f }),
                         contentAlignment = Alignment.Center
                     ) {
-                        ThumbImage(drive, e, allowFull = true, budgetMB = budgetMB, large = true, contentScale = ContentScale.Fit)
+                        Box(Modifier.fillMaxSize().graphicsLayer {
+                            scaleX = scale
+                            scaleY = scale
+                            val dx = size.width * (scale - 1) / 2
+                            val dy = size.height * (scale - 1) / 2
+                            translationX = offset.x.coerceIn(-dx, dx)
+                            translationY = offset.y.coerceIn(-dy, dy)
+                        }) {
+                            ThumbImage(drive, e, allowFull = active, budgetMB = budgetMB, large = active, contentScale = ContentScale.Fit)
+                        }
                     }
                 }
             }
@@ -1269,21 +1338,6 @@ private fun VideoPlayerOverlay(drive: Drive, entry: Entry, onClose: () -> Unit) 
     }
 }
 
-@Composable
-private fun VideoPlayerStage(drive: Drive, entry: Entry) {
-    AndroidView(
-        factory = { ctx ->
-            VideoView(ctx).apply {
-                setMediaController(MediaController(ctx).also { it.setAnchorView(this) })
-                setVideoURI(Uri.parse(drive.link(entry).toString()))
-                start()
-            }
-        },
-        modifier = Modifier.fillMaxSize(),
-        onRelease = { it.stopPlayback() }
-    )
-}
-
 // MARK: - Settings, Storage Breakdown & Diagnostics Export
 
 @Composable
@@ -1302,6 +1356,7 @@ private fun SettingsScreen(
     onToggleFull: (Boolean) -> Unit
 ) {
     val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     var thumbBytes by remember { mutableLongStateOf(drive.thumbCacheBytes()) }
     var dlBytes by remember { mutableLongStateOf(drive.downloadsCacheBytes()) }
     val coreBytes = remember { drive.coreDataBytes() }
@@ -1369,6 +1424,12 @@ private fun SettingsScreen(
                     Text("本地存储占用", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                     Text("缩略图缓存：${formatBytes(thumbBytes)}", style = MaterialTheme.typography.bodySmall)
                     Text("临时下载文件：${formatBytes(dlBytes)}", style = MaterialTheme.typography.bodySmall)
+                    TextButton(onClick = {
+                        scope.launch {
+                            withContext(Dispatchers.IO) { drive.directories.invalidate() }
+                            toast = "已清理当前站点目录缓存"
+                        }
+                    }) { Text("清理当前站点目录缓存") }
                     Text("本机内核数据：${formatBytes(coreBytes)}", style = MaterialTheme.typography.bodySmall)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = { drive.clearDiskThumbCache(); thumbBytes = drive.thumbCacheBytes(); toast = "已清理缩略图缓存" }, modifier = Modifier.weight(1f)) { Text("清缩略图") }
@@ -1444,7 +1505,10 @@ private fun FolderPickerDialog(
 
     LaunchedEffect(current) {
         loading = true
-        dirs = runCatching { drive.list(current, 1, false).entries.filter { it.dir } }.getOrDefault(emptyList())
+        dirs = runCatching {
+            val batch = drive.directories.memory[current]?.takeIf { it.fresh() }?.batch ?: drive.list(current, 1, false)
+            batch.entries.filter { it.dir }
+        }.getOrDefault(emptyList())
         loading = false
     }
 

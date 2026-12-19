@@ -1,0 +1,131 @@
+package io.openlistdrive.mobile
+
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import java.io.*
+import java.security.KeyStore
+import java.security.MessageDigest
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+internal data class Folder(
+    val batch: Batch, val pages: Int, val time: Long = System.currentTimeMillis(),
+    val grid: Pair<Int, Int> = 0 to 0, val list: Pair<Int, Int> = 0 to 0
+) {
+    fun fresh(now: Long = System.currentTimeMillis()) = now - time in 0L until 120_000L
+    fun append(page: Batch): Folder = copy(
+        batch = page.copy(entries = (batch.entries + page.entries).distinctBy { it.path }),
+        pages = pages + 1
+    )
+}
+
+internal class FolderHistory {
+    private val history = LinkedHashMap<String, Folder>(24, .75f, true)
+    @Synchronized operator fun get(path: String) = history[path]
+    @Synchronized fun put(path: String, folder: Folder) {
+        history[path] = folder
+        while (history.size > 24 || history.values.sumOf { it.batch.entries.size } > 4000)
+            history.remove(history.keys.first())
+    }
+    @Synchronized fun position(path: String, grid: Pair<Int, Int>, list: Pair<Int, Int>) {
+        history[path]?.let { history[path] = it.copy(grid = grid, list = list) }
+    }
+    @Synchronized fun clear() = history.clear()
+}
+
+// Memory holds loaded pages. Persist only the first page, including signed URLs,
+// authenticated against the site and path. Keystore failures mean a cache miss.
+internal class DirectoryCache(cacheDir: File, site: String) {
+    val memory = FolderHistory()
+    private val root = File(cacheDir, "directories-v1")
+    private val prefix = digest(site) + "-"
+    @Volatile var generation = 0L
+        private set
+
+    private fun digest(value: String) = MessageDigest.getInstance("SHA-256")
+        .digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
+
+    private val key by lazy {
+        val alias = "io.openlistdrive.directory.v1"
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        ks.getKey(alias, null) as? SecretKey ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").run {
+            init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
+            generateKey()
+        }
+    }
+
+    suspend fun read(path: String): Folder? = withContext(Dispatchers.IO) {
+        runCatching {
+            val f = File(root, prefix + digest(path))
+            if (f.length() !in 29L..524288L) return@withContext null
+            val bytes = f.readBytes()
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, bytes, 0, 12))
+            cipher.updateAAD(f.name.toByteArray())
+            DataInputStream(cipher.doFinal(bytes, 12, bytes.size - 12).inputStream()).use { input ->
+                val time = input.readLong()
+                if (System.currentTimeMillis() - time !in 0L until 1_800_000L) {
+                    f.delete()
+                    return@withContext null
+                }
+                val next = input.readInt()
+                val total = input.readInt()
+                val entries = List(input.readInt().also { require(it in 0..100) }) {
+                    with(input) { Entry(readUTF(), readBoolean(), readLong(), readUTF(), readUTF(), readUTF(), readUTF()) }
+                }
+                Folder(Batch(entries, next, total), 1, time)
+            }
+        }.getOrNull()
+    }
+
+    // Called on IO. Prevent an older request from repopulating after a mutation.
+    fun save(path: String, folder: Folder, epoch: Long) {
+        synchronized(this) {
+            if (epoch != generation) return
+            memory.put(path, folder)
+        }
+        if (folder.pages != 1 || folder.batch.entries.size > 100) return
+        runCatching {
+            val f = File(root, prefix + digest(path))
+            val bytes = ByteArrayOutputStream()
+            DataOutputStream(bytes).use { out ->
+                out.writeLong(folder.time)
+                out.writeInt(folder.batch.next)
+                out.writeInt(folder.batch.total)
+                out.writeInt(folder.batch.entries.size)
+                for (e in folder.batch.entries) with(out) {
+                    writeUTF(e.path); writeBoolean(e.dir); writeLong(e.size)
+                    writeUTF(e.sign); writeUTF(e.modified); writeUTF(e.thumb); writeUTF(e.provider)
+                    if (bytes.size() > 524260) return
+                }
+            }
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            cipher.updateAAD(f.name.toByteArray())
+            require(cipher.iv.size == 12)
+            val encoded = cipher.iv + cipher.doFinal(bytes.toByteArray())
+            synchronized(this) {
+                if (generation != epoch) return
+                root.mkdirs()
+                f.writeBytes(encoded)
+                var used = 0L
+                root.listFiles()?.sortedByDescending { it.lastModified() }?.forEach {
+                    used += it.length()
+                    if (used > 8L * 1024 * 1024 || System.currentTimeMillis() - it.lastModified() > 1_800_000) it.delete()
+                }
+            }
+        }
+    }
+
+    @Synchronized fun invalidate() {
+        generation++
+        memory.clear()
+        root.listFiles()?.filter { it.name.startsWith(prefix) }?.forEach { it.delete() }
+    }
+}
