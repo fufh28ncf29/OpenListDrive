@@ -20,6 +20,17 @@ import Foundation
             precondition(thumb.thumbnail(base) == nil)
         }
 
+        let matches = (0..<101).map { make("image-\($0).jpg") }
+        let firstPage = SearchResults(previous: [], page: 1, received: Array(matches.prefix(100)), total: 101)
+        precondition(firstPage.nextPage == 2 && firstPage.items.count == 100)
+        let lastPage = SearchResults(previous: firstPage.items, page: 2, received: Array(matches.suffix(2)), total: 101)
+        precondition(lastPage.items == matches && lastPage.nextPage == nil)
+        let repeated = SearchResults(previous: matches, page: 3, received: matches, total: nil)
+        precondition(repeated.nextPage == nil && repeated.items == matches)
+        let newQuery = SearchResults(previous: matches, page: 1, received: [entry], total: 1)
+        precondition(newQuery.items == [entry] && newQuery.nextPage == nil)
+        print("Search pagination, overlapping results, repeated page and query reset passed")
+
         // Cursor & Live Photo grouping
         var state = Cursor(root: "/中文 #&%")
         state.accept(Page(content: [make("dir", true), entry, make("@eaDir", true)], total: 101))

@@ -55,7 +55,10 @@ struct PhotosView: View {
                 if albumRoot.isEmpty {
                     emptyUnconfiguredView
                 } else {
-                    let sections = presentation.sections
+                    // Lazy row closures can outlive a scan/filter refresh. Capture the
+                    // same snapshot for both their offsets and their backing array.
+                    let snapshot = presentation
+                    let sections = snapshot.sections
                     ScrollViewReader { proxy in
                         ZStack(alignment: .trailing) {
                             ScrollView {
@@ -103,10 +106,10 @@ struct PhotosView: View {
                                                     ForEach(0..<((section.indices.count + perRow - 1) / perRow), id: \.self) { row in
                                                         let start = row * perRow
                                                         let end = min(start + perRow, section.indices.count)
-                                                        AlbumStrip(records: section.indices[start..<end].map { presentation.assets[$0] }, width: contentWidth,
+                                                        AlbumStrip(records: section.indices[start..<end].map { snapshot.assets[$0] }, width: contentWidth,
                                                                    density: perRow, drive: drive, allowFull: allowFullThumb,
                                                                    budgetMB: thumbBudgetMB) { record in
-                                                            let flat = presentation.viewerItems()
+                                                            let flat = snapshot.viewerItems()
                                                             if let idx = flat.firstIndex(where: { $0.id == record.id }) {
                                                                 viewerSelection = ViewerLaunch(items: flat, index: idx)
                                                             }
@@ -414,7 +417,7 @@ struct PhotosView: View {
         scanProgressText = "读取本机索引"
         scanTask = Task { @MainActor in
             let db = MobileDatabase.shared
-            func publish(limit: Int = -1) async throws {
+            @MainActor func publish(limit: Int = -1) async throws {
                 let snapshot = await db.loadPhotos(siteID: site, sourcePath: root, limit: limit)
                 try Task.checkCancellation()
                 guard drive.siteID == site, albumRoot == root else { throw CancellationError() }
@@ -478,11 +481,13 @@ struct PhotosView: View {
                 }
                 try Task.checkCancellation()
                 if !updates.isEmpty {
-                    for i in assets.indices {
-                        guard let info = updates[assets[i].id] else { continue }
-                        assets[i].exif = info
-                        if let date = info.takenAt { assets[i].takenAt = date }
+                    var updated = assets
+                    for i in updated.indices {
+                        guard let info = updates[updated[i].id] else { continue }
+                        updated[i].exif = info
+                        if let date = info.takenAt { updated[i].takenAt = date }
                     }
+                    assets = updated
                     revision += 1
                 }
             } catch is CancellationError {

@@ -828,12 +828,10 @@ struct FileBrowserView: View {
                 let result = try await drive.search(parent: "/", keywords: kw, page: page)
                 try Task.checkCancellation()
                 guard kw == searchText.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
-                var merged: [Entry] = page == 1 ? [] : (serverSearchResults ?? [])
-                var seen = Set(merged.map(\.id))
-                let added = result.items.filter { seen.insert($0.id).inserted }
-                merged.append(contentsOf: added)
-                nextSearchPage = !added.isEmpty && (result.total.map { $0 > 0 && merged.count >= $0 } != true) ? page + 1 : nil
-                serverSearchResults = merged
+                let merged = SearchResults(previous: serverSearchResults ?? [], page: page,
+                                           received: result.items, total: result.total)
+                nextSearchPage = merged.nextPage
+                serverSearchResults = merged.items
             } catch {
                 if !Task.isCancelled { showToast("云端搜索失败：\(error.localizedDescription)") }
             }

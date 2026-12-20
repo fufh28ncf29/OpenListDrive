@@ -387,6 +387,21 @@ struct Reply: Decodable { let code: Int; let message: String?; let data: Page? }
 struct LoginData: Decodable { let token: String? }
 struct LoginReply: Decodable { let code: Int; let message: String?; let data: LoginData? }
 struct SearchPage: Decodable { let content: [SearchItem]?; let total: Int? }
+struct SearchResults {
+    let items: [Entry]
+    let nextPage: Int?
+
+    init(previous: [Entry], page: Int, received: [Entry], total: Int?) {
+        var rows = page == 1 ? [] : previous
+        var seen = Set(rows.map(\.id))
+        let oldCount = rows.count
+        rows.append(contentsOf: received.filter { seen.insert($0.id).inserted })
+        let complete = total.map { $0 > 0 && rows.count >= $0 } ?? false
+        nextPage = rows.count > oldCount && !complete ? page + 1 : nil
+        items = rows
+    }
+}
+
 struct SearchItem: Decodable { let parent: String; let name: String; let is_dir: Bool; let size: Int64 }
 struct SearchReply: Decodable { let code: Int; let message: String?; let data: SearchPage? }
 struct GetItemReply: Decodable { let code: Int; let message: String?; let data: Entry? }
