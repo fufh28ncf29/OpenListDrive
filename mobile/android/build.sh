@@ -15,11 +15,11 @@ if command -v ffmpeg >/dev/null; then
 else
   gradle --no-daemon -p mobile/android testDebugUnitTest assembleDebug
 fi
-cp "$(find mobile/android/build/outputs/apk/debug -name '*.apk' -print -quit)" "out/OpenListDrive-0.3.3-b${GITHUB_RUN_NUMBER:-local}-arm64.apk"
+cp "$(find mobile/android/build/outputs/apk/debug -name '*.apk' -print -quit)" "out/OpenListDrive-0.3.4-b${GITHUB_RUN_NUMBER:-local}-arm64.apk"
 tools=$(ls -d "$ANDROID_HOME"/build-tools/35.* | tail -1)
 "$tools/apksigner" verify --verbose out/*.apk
 "$tools/aapt" dump badging out/*.apk > badging.txt
-grep "versionName='0.3.3'" badging.txt
+grep "versionName='0.3.4'" badging.txt
 "$tools/aapt" dump xmltree out/*.apk AndroidManifest.xml > manifest.txt
 grep -F 'PlaybackActivity' manifest.txt
 unzip -p out/*.apk 'classes*.dex' | strings > dex-strings.txt

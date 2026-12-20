@@ -499,7 +499,7 @@ private fun FileBrowserScreen(
         request = scope.launch {
             try {
                 if (opening && folder == null) {
-                    val local = drive.index.cached(path, 1) ?: cache.read(path)
+                    val local = drive.index.cached(path, 1)
                     if (local != null && cache.rememberFolder(path, local, epoch)) {
                         folder = local
                         if (local.fresh()) return@launch
@@ -507,7 +507,6 @@ private fun FileBrowserScreen(
                 }
                 val old = folder
                 val append = !refresh && !opening && old != null && old.batch.next > 0
-                var firstPage: Folder? = null
                 val result = if (append && old != null) {
                     val local = drive.index.cached(path, old.batch.next)
                     if (local != null && local.fresh()) old.append(local.batch)
@@ -515,7 +514,6 @@ private fun FileBrowserScreen(
                 } else {
                     // Keep the visible page set and scroll position until revalidation completes.
                     var updated = Folder(drive.list(path, 1, refresh), 1)
-                    firstPage = updated
                     while (updated.pages < (old?.pages ?: 1) && updated.batch.next > 0) {
                         updated = updated.append(drive.list(path, updated.batch.next, false))
                     }
@@ -524,9 +522,6 @@ private fun FileBrowserScreen(
                 ensureActive()
                 if (cache.rememberFolder(path, result, epoch)) {
                     folder = result
-                    firstPage?.let { first ->
-                        withContext(Dispatchers.IO) { cache.save(path, first, epoch) }
-                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -1051,7 +1046,7 @@ private fun PhotosScreen(
     var timeline by remember(drive, albumRoot) { mutableStateOf<Timeline?>(null) }
     var problem by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
-    var columns by rememberSaveable { mutableIntStateOf(3) }
+    var columns by rememberSaveable { mutableIntStateOf(4) }
     var filterMode by rememberSaveable { mutableIntStateOf(0) }
     var paused by rememberSaveable { mutableStateOf(false) }
     var restart by remember { mutableIntStateOf(0) }
@@ -1155,9 +1150,9 @@ private fun PhotosScreen(
         LazyVerticalGrid(
             state = grid,
             columns = GridCells.Fixed(columns),
-            contentPadding = PaddingValues(start=4.dp, top=4.dp, bottom=4.dp, end=if (groups.size > 1) 36.dp else 4.dp),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
-            horizontalArrangement = Arrangement.spacedBy(3.dp)
+            contentPadding = PaddingValues(1.dp),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+            horizontalArrangement = Arrangement.spacedBy(1.dp)
         ) {
             if (data != null) groups.forEach { group ->
                 item(key = "hdr_${group.date}", span = { GridItemSpan(maxLineSpan) }) {
@@ -1166,7 +1161,7 @@ private fun PhotosScreen(
                 items(count = group.count, key = { data.slots[group.start + it] }) { offset ->
                     val idx = group.start + offset
                     val e = gallery.at(drive, idx)
-                    Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(6.dp))
+                    Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(2.dp))
                         .background(MaterialTheme.colorScheme.surfaceVariant)
                         .clickable(enabled = e != null) { onOpenViewer(gallery, idx) }, contentAlignment = Alignment.Center
                     ) {
@@ -1190,46 +1185,61 @@ private fun PhotosScreen(
                     }
                     found
                 } }
-                Box(Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(36.dp)
-                    .padding(vertical=10.dp).background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(14.dp))
-                    .pointerInput(groups) {
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
-                            fun jump(y: Float) {
-                                val i = ((y / size.height.coerceAtLeast(1)) * (groups.size-1) + .5f).toInt().coerceIn(groups.indices)
-                                if (i != target) {
-                                    target = i
-                                    grid.requestScrollToItem(groups[i].start + i)
-                                }
+                val active = if (target in groups.indices) target else current
+                val date = groups[active].date
+                val label = if (date.length >= 7) date.take(4)+"年"+date.substring(5,7)+"月" else date
+                val years = remember(groups) { groups.indices.filter { it == 0 || groups[it].date.take(4) != groups[it-1].date.take(4) } }
+                BoxWithConstraints(Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(44.dp)) {
+                    val travel = (maxHeight - 44.dp).coerceAtLeast(0.dp)
+                    val y = travel * (active.toFloat() / groups.lastIndex)
+                    if (target >= 0) {
+                        var last = -40.dp
+                        for (i in years) {
+                            val top = travel * (i.toFloat() / groups.lastIndex)
+                            if (top - last >= 32.dp && (top < y - 36.dp || top > y + 36.dp)) {
+                                last = top
+                                Text(groups[i].date.take(4), Modifier.offset(x=(-51).dp, y=top+10.dp)
+                                    .background(MaterialTheme.colorScheme.surface.copy(alpha=.90f), CircleShape)
+                                    .padding(horizontal=7.dp, vertical=3.dp), fontSize=11.sp, maxLines=1)
                             }
+                        }
+                    }
+                    if (target >= 0 || grid.isScrollInProgress) {
+                        Box(Modifier.align(Alignment.TopEnd).offset(x=(-46).dp, y=y+4.dp).wrapContentWidth(Alignment.End, unbounded=true)) {
+                            Surface(shape=CircleShape, color=MaterialTheme.colorScheme.surface.copy(alpha=.96f), shadowElevation=3.dp) {
+                                Text(label, Modifier.padding(horizontal=14.dp, vertical=8.dp), style=MaterialTheme.typography.labelLarge, maxLines=1)
+                            }
+                        }
+                    }
+                    // Capture only the handle, leaving the last photo column tappable.
+                    Box(Modifier.offset(y=y).size(44.dp).pointerInput(groups, travel) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown()
+                            down.consume()
+                            val start = current
+                            target = start
+                            var delta = 0f
                             try {
-                                jump(down.position.y)
-                                down.consume()
                                 do {
-                                    val change = awaitPointerEvent().changes.first()
-                                    jump(change.position.y)
+                                    val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                                    delta += change.position.y - change.previousPosition.y
                                     change.consume()
+                                    val fraction = start.toFloat()/groups.lastIndex + delta/travel.toPx().coerceAtLeast(1f)
+                                    val i = (fraction.coerceIn(0f,1f)*groups.lastIndex + .5f).toInt()
+                                    if (i != target) {
+                                        target = i
+                                        grid.requestScrollToItem(groups[i].start + i)
+                                    }
                                 } while (change.pressed)
                             } finally { target = -1 }
                         }
-                    }) {
-                    Column(Modifier.fillMaxSize().padding(vertical=6.dp), verticalArrangement=Arrangement.SpaceBetween, horizontalAlignment=Alignment.CenterHorizontally) {
-                        val ticks = minOf(8, groups.size)
-                        repeat(ticks) { tick ->
-                            val i = tick * (groups.size-1)/(ticks-1)
-                            val date = groups[i].date
-                            val label = if (date.length >= 7) date.take(4)+"\n"+date.substring(5,7) else date.take(4)
-                            Text(label, fontSize=10.sp, lineHeight=11.sp, maxLines=2, color=MaterialTheme.colorScheme.onSurfaceVariant)
+                    }, contentAlignment=Alignment.CenterEnd) {
+                        Surface(shape=CircleShape, shadowElevation=3.dp, color=MaterialTheme.colorScheme.surface.copy(alpha=.94f)) {
+                            Column(Modifier.padding(horizontal=6.dp, vertical=4.dp)) {
+                                Icon(Icons.Default.KeyboardArrowUp, "拖动浏览日期", Modifier.size(16.dp))
+                                Icon(Icons.Default.KeyboardArrowDown, null, Modifier.size(16.dp))
+                            }
                         }
-                    }
-                    Canvas(Modifier.fillMaxSize()) {
-                        val ratio = current.coerceIn(groups.indices).toFloat() / (groups.size-1)
-                        drawRoundRect(Color(0xFF3879ED), Offset(0f,ratio*(size.height-16.dp.toPx()).coerceAtLeast(0f)),androidx.compose.ui.geometry.Size(4.dp.toPx(),16.dp.toPx()))
-                    }
-                }
-                groups.getOrNull(target)?.let {
-                    Surface(Modifier.align(Alignment.CenterEnd).padding(end=45.dp), shape=RoundedCornerShape(16.dp), color=MaterialTheme.colorScheme.inverseSurface) {
-                        Text("${it.date} · ${it.count} 项", Modifier.padding(12.dp))
                     }
                 }
             }

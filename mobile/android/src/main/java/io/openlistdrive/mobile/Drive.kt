@@ -437,7 +437,7 @@ class Drive(
     internal suspend fun validateRoot() {
         // A warm authenticated site only needs a session check before presenting
         // its cached root. The browser revalidates the listing in the background.
-        if (token.isNotBlank() && (directories.read("/") != null || index.cached("/", 1) != null)) {
+        if (token.isNotBlank() && index.cached("/", 1) != null) {
             val request = Request.Builder().url("$base/api/me").header("Authorization", token).build()
             client.newCall(request).execute().use { response ->
                 if (response.isSuccessful) {
@@ -448,7 +448,7 @@ class Drive(
         }
         val root = Folder(list("/", 1, false), 1)
         directories.memory.put("/", root)
-        directories.save("/", root, directories.generation)
+        directories.retireLegacyPages()
     }
 
     private val client = OkHttpClient.Builder()

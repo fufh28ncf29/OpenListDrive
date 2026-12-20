@@ -50,7 +50,7 @@ final class Server: @unchecked Sendable {
         guard let command, let ptr = command(op, value, { level, p in
             let text = String(cString: p)
             if level == -1 { MobileDiagnostics.shared.phase(text) }
-            else if level >= 4 { MobileDiagnostics.shared.error("OpenListCore", text) }
+            else if level <= 2 { MobileDiagnostics.shared.error("OpenListCore", text) }
             else if level == 3 { MobileDiagnostics.shared.warn("OpenListCore", text) }
             else { MobileDiagnostics.shared.info("OpenListCore", text) }
         }) else { throw DriveError("内核未返回结果") }
@@ -66,7 +66,7 @@ final class Server: @unchecked Sendable {
         }
     }
 
-    func connectLocal() async throws -> Drive {
+    func connectLocal(restart: Bool = false) async throws -> Drive {
         try await withCheckedThrowingContinuation { continuation in
             worker.async {
                 let diag = MobileDiagnostics.shared
@@ -84,6 +84,7 @@ final class Server: @unchecked Sendable {
                         self.ready = true
                     }
                     diag.phase("启动回环服务")
+                    if restart { try self.invoke(5) }
                     try self.invoke(1)
                     var endpoint: URL?
                     for _ in 0..<40 {

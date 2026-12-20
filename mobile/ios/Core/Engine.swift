@@ -8,9 +8,9 @@ public typealias DriveLog = @convention(c) (Int32, UnsafePointer<CChar>) -> Void
 private final class Events: NSObject, OpenlistlibEventProtocol, OpenlistlibLogCallbackProtocol {
     let send: DriveLog
     init(_ send: @escaping DriveLog) { self.send = send }
-    func onStartError(_ t: String?, err: String?) { send(4, err ?? "OpenList start failed") }
-    func onShutdown(_ t: String?) { send(2, "OpenList stopped") }
-    func onProcessExit(_ code: Int) { send(4, "OpenList exited \(code)") }
+    func onStartError(_ t: String?, err: String?) { send(2, err ?? "OpenList start failed") }
+    func onShutdown(_ t: String?) { send(4, "OpenList stopped") }
+    func onProcessExit(_ code: Int) { send(2, "OpenList exited \(code)") }
     func onLog(_ level: Int16, time: Int64, message: String?) {
         if let message, !message.isEmpty { send(Int32(level), message) }
     }
@@ -55,6 +55,7 @@ public func driveCoreCommand(_ command: Int32, _ argument: UnsafePointer<CChar>,
     case 2: result = OpenlistlibRuntimeStatus()
     case 3: result = OpenlistlibAdminToken(&error)
     case 4: OpenlistlibForceDBSync(&error)
+    case 5: OpenlistlibShutdown(3000, &error)
     default: return strdup("!Unknown OpenList operation")
     }
     if let error { return strdup("!" + error.localizedDescription) }

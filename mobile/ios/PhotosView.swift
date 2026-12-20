@@ -34,12 +34,12 @@ struct PhotosView: View {
     @Binding var albumRoot: String
     @AppStorage("thumbBudgetMB") private var thumbBudgetMB = 256
     @AppStorage("allowFullThumb") private var allowFullThumb = true
-    @AppStorage("photoRiverLayout") private var useRiverLayout = true
+    @AppStorage("photoRiverLayout") private var useRiverLayout = false
 
     @Environment(\.horizontalSizeClass) private var sizeClass
 
     @State private var assets: [PhotoAssetRecord] = []
-    @State private var columnCount: Int = 2
+    @State private var columnCount: Int = 4
     @State private var didInitColumns = false
     @State private var browseMode: PhotoBrowseMode = .timeline
     @State private var granularity: PhotoTimelineGranularity = .day
@@ -120,7 +120,7 @@ struct PhotosView: View {
     }
 
     private var gridColumns: [GridItem] {
-        let spacing: CGFloat = columnCount <= 2 ? 6 : 2.5
+        let spacing: CGFloat = columnCount <= 2 ? 4 : 1.5
         return Array(repeating: GridItem(.flexible(), spacing: spacing), count: max(1, min(5, columnCount)))
     }
 
@@ -176,7 +176,7 @@ struct PhotosView: View {
                                                 .padding(.top, 4)
 
 
-                                                let spacing: CGFloat = useRiverLayout ? 3 : (columnCount <= 2 ? 6 : 2.5)
+                                                let spacing: CGFloat = useRiverLayout ? 3 : (columnCount <= 2 ? 4 : 1.5)
                                                 if useRiverLayout && columnCount >= 2 {
                                                     RiverMasonrySection(
                                                         items: section.items,
@@ -211,11 +211,12 @@ struct PhotosView: View {
                                                     .padding(.horizontal, columnCount <= 2 ? 12 : 2)
                                                 }
                                             }
+                                            .anchorPreference(key: PhotoSectionBounds.self, value: .bounds) { [section.key: $0] }
                                             .id(section.key)
                                         }
                                     }
                                 }
-                                .padding(.trailing, sections.count > 1 && (browseMode == .timeline || activeFolderPath != nil) ? 50 : 0)
+
                                 .padding(.bottom, 96)
                             }
                             // Smooth, lag-free pinch gesture: commit column density change ONCE onEnded (no per-frame layout thrashing!)
@@ -239,8 +240,11 @@ struct PhotosView: View {
                                 startScan(forceRefresh: true)
                             }
 
-                            if sections.count > 1 && (browseMode == .timeline || activeFolderPath != nil) {
-                                PhotoDateRail(dates: sections.map { $0.key }, proxy: proxy)
+                            .overlayPreferenceValue(PhotoSectionBounds.self) { anchors in
+                                if sections.count > 1 && (browseMode == .timeline || activeFolderPath != nil) {
+                                    PhotoDateRail(dates: sections.map(\.key), bounds: anchors, proxy: proxy)
+                                        .padding(.vertical, 12)
+                                }
                             }
                         }
                     }
@@ -570,48 +574,83 @@ struct PhotosView: View {
     }
 }
 
+private struct PhotoSectionBounds: PreferenceKey {
+    static var defaultValue: [String: Anchor<CGRect>] { [:] }
+    static func reduce(value: inout [String: Anchor<CGRect>], nextValue: () -> [String: Anchor<CGRect>]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
 private struct PhotoDateRail: View {
     let dates: [String]
+    let bounds: [String: Anchor<CGRect>]
     let proxy: ScrollViewProxy
-    @State private var focus: Int?
+    @SwiftUI.State private var start: Int?
+    @SwiftUI.State private var focus: Int?
+
+    private func label(_ date: String) -> String {
+        let parts = date.split(separator: "-")
+        if date.hasPrefix("0000") { return "未知日期" }
+        guard parts.count > 1 else { return date + "年" }
+        return "\(parts[0])年\(Int(parts[1]) ?? 1)月"
+    }
+
+    private func ticks(_ travel: CGFloat) -> [Int] {
+        var result: [Int] = []
+        for i in dates.indices {
+            if let last = result.last, dates[i].prefix(4) == dates[last].prefix(4) ||
+                CGFloat(i - last) * travel < 34 * CGFloat(dates.count - 1) { continue }
+            result.append(i)
+        }
+        return result
+    }
+
     var body: some View {
         GeometryReader { geo in
-            let height = max(1, geo.size.height)
-            let points = min(dates.count, max(2, Int(height / 46)))
-            ZStack(alignment: .trailing) {
-                VStack(spacing: 0) {
-                    ForEach(0..<points, id: \.self) { tick in
-                        let i = tick * (dates.count-1) / max(1, points-1)
-                        if dates.indices.contains(i) {
-                            Button {
-                                proxy.scrollTo(dates[i], anchor: .top)
-                            } label: {
-                                Text(dates[i].prefix(7)).font(.system(size: 10, weight: .medium).monospacedDigit())
-                                    .frame(width: 48, height: 22)
-                            }.buttonStyle(.plain)
+            let travel = max(1, geo.size.height - 44)
+            let first = bounds.filter { geo[$0.value].maxY > 0 }.max { $0.key < $1.key }?.key
+            let current = first.flatMap { dates.firstIndex(of: $0) } ?? 0
+            let index = min(focus ?? current, dates.count - 1)
+            let unit = travel / CGFloat(max(1, dates.count - 1))
+            let y = CGFloat(index) * unit + 22
+            ZStack {
+                if focus != nil {
+                    ForEach(ticks(travel), id: \.self) { i in
+                        if abs(i - index) > 0 && CGFloat(abs(i-index))*unit > 36 {
+                            Text(String(dates[i].prefix(4))).font(.caption.monospacedDigit())
+                                .padding(.horizontal, 9).padding(.vertical, 4)
+                                .background(.regularMaterial, in: Capsule())
+                                .position(x: geo.size.width - 76, y: CGFloat(i)*unit+22)
                         }
-                        if tick+1 < points { Spacer(minLength: 0) }
                     }
+                    Text(label(dates[index])).font(.subheadline.weight(.semibold)).fixedSize()
+                        .padding(.horizontal, 14).padding(.vertical, 9)
+                        .background(.thickMaterial, in: Capsule()).shadow(color: .black.opacity(0.12), radius: 3)
+                        .position(x: geo.size.width - 104, y: y)
                 }
-                .frame(width: 48, height: height)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
-                .contentShape(Rectangle())
-                .highPriorityGesture(DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        let ratio = min(1, max(0, value.location.y / height))
-                        let i = Int((ratio * CGFloat(max(0,dates.count-1))).rounded())
-                        guard dates.indices.contains(i), i != focus else { return }
-                        focus = i
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 13, weight: .semibold))
+                    .frame(width: 32, height: 42).background(.regularMaterial, in: Capsule())
+                    .shadow(color: .black.opacity(0.16), radius: 3, y: 1)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+                    .accessibilityLabel("时间轴").accessibilityValue(label(dates[index]))
+                    .accessibilityAdjustableAction { direction in
+                        let i = min(dates.count - 1, max(0, index + (direction == .increment ? 1 : -1)))
                         proxy.scrollTo(dates[i], anchor: .top)
                     }
-                    .onEnded { _ in focus = nil })
-                if let focus, dates.indices.contains(focus) {
-                    Text(dates[focus]).font(.headline.monospacedDigit()).fixedSize()
-                        .padding(12).background(.thickMaterial, in: Capsule()).offset(x:-56)
-                }
+                    .highPriorityGesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                        .onChanged { value in
+                            if start == nil { start = current }
+                            let offset = Int((value.translation.height / unit).rounded())
+                            let i = min(dates.count - 1, max(0, (start ?? current) + offset))
+                            if focus != i {
+                                focus = i
+                                proxy.scrollTo(dates[i], anchor: .top)
+                            }
+                        }.onEnded { _ in start = nil; focus = nil })
+                    .position(x: geo.size.width - 22, y: y)
             }
         }
-        .frame(width:48).padding(.vertical,32).padding(.trailing,3)
     }
 }
 

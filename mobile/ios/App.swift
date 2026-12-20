@@ -40,7 +40,46 @@ final class SessionManager: ObservableObject {
         sites.first(where: { $0.id == activeSiteID }) ?? sites.first ?? .localDefault
     }
 
+    private var healthTask: Task<Void, Never>?
+
+    func checkLocalListener() {
+        guard let drive = activeDrive, drive.isLocal, drive.base.host == "127.0.0.1",
+              !isConnecting, healthTask == nil else { return }
+        healthTask = Task {
+            defer { healthTask = nil }
+            // An HTTP response, including 401, proves the listener is alive.
+            func reachable(_ base: URL) async -> Bool {
+                var request = URLRequest(url: base.appendingPathComponent("api/public/settings"))
+                request.timeoutInterval = 3
+                request.cachePolicy = .reloadIgnoringLocalCacheData
+                do { return try await Drive.session.data(for: request).1 is HTTPURLResponse }
+                catch { return false }
+            }
+            for _ in 0..<2 {
+                if await reachable(drive.base) { return }
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                guard !Task.isCancelled, activeSite.isLocal, activeDrive?.base == drive.base,
+                      UIApplication.shared.applicationState == .active else { return }
+            }
+            MobileDiagnostics.shared.warn("Session", "回环监听失效，尝试恢复一次")
+            do {
+                let recovered = try await Server.shared.connectLocal(restart: true)
+                guard !Task.isCancelled, activeSite.isLocal else { return }
+                guard await reachable(recovered.base) else { throw DriveError("本机监听恢复失败，请重新启动本机服务") }
+                guard !Task.isCancelled else { return }
+                activeDrive = recovered
+                MobileDiagnostics.shared.info("Session", "已恢复本机监听")
+            } catch {
+                guard !Task.isCancelled else { return }
+                activeDrive = nil
+                errorMessage = error.localizedDescription
+                MobileDiagnostics.shared.error("Session", error.localizedDescription)
+            }
+        }
+    }
+
     func connectCurrent() {
+        healthTask?.cancel()
         connectTask?.cancel()
         let site = activeSite
         isConnecting = true
@@ -133,6 +172,7 @@ struct OpenListDriveMobileApp: App {
                         MobileDiagnostics.shared.markCleanBackground()
                     case .active:
                         MobileDiagnostics.shared.markForegroundActive()
+                        session.checkLocalListener()
                     default:
                         break
                     }

@@ -77,7 +77,7 @@ cat > "$engine/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>io.openlistdrive.mobile.engine</string>
 <key>CFBundlePackageType</key><string>FMWK</string>
 <key>CFBundleVersion</key><string>1</string>
-<key>CFBundleShortVersionString</key><string>0.3.3</string>
+<key>CFBundleShortVersionString</key><string>0.3.4</string>
 <key>MinimumOSVersion</key><string>17.0</string>
 <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
 </dict></plist>

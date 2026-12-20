@@ -119,6 +119,11 @@ internal class DirectoryCache(
         }
     }
 
+    // Only obsolete, site-scoped first-page files. LocalIndex owns all new pages.
+    fun retireLegacyPages() {
+        root.listFiles()?.filter { it.name.startsWith(prefix) }?.forEach { it.delete() }
+    }
+
     @Synchronized fun invalidate() {
         generation++
         memory.clear()

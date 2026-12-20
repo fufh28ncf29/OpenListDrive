@@ -91,8 +91,35 @@ actor MobileDatabase {
 
     // MARK: - Directory Cache
 
+    // The file browser keeps ordering, folders and non-media. Indexed photos
+    // resolve by primary key so refreshed links are shared with the viewer.
+    private struct DirectoryRow: Codable {
+        let photo: String?
+        let provider: String?
+        let entry: Entry?
+    }
+
+    private func directoryPayload(site: String, entries: [Entry]) throws -> Data {
+        let query = try statement("SELECT size,modified FROM photo_assets WHERE id=? AND site_id=?")
+        defer { sqlite3_finalize(query) }
+        let rows = entries.map { item -> DirectoryRow in
+            if !item.is_dir && (item.photo || item.video) && item.raw_url == nil {
+                let id = "\(site)::\(item.id)"
+                sqlite3_reset(query)
+                sqlite3_bind_text(query, 1, id, -1, SQLITE_TRANSIENT_IOS)
+                sqlite3_bind_text(query, 2, site, -1, SQLITE_TRANSIENT_IOS)
+                if sqlite3_step(query) == SQLITE_ROW, sqlite3_column_int64(query,0) == item.size,
+                   readStr(query,1) == item.modified {
+                    return DirectoryRow(photo: item.name, provider: item.provider, entry: nil)
+                }
+            }
+            return DirectoryRow(photo: nil, provider: nil, entry: item)
+        }
+        return try JSONEncoder().encode(rows)
+    }
+
     func saveDirectory(siteID: String, path: String, entries: [Entry]) {
-        guard let db, let blob = try? JSONEncoder().encode(entries) else { return }
+        guard let db, let blob = try? directoryPayload(site: siteID, entries: entries) else { return }
         let sql = "INSERT INTO dir_cache (site_id, dir_path, payload, updated_at) VALUES (?1,?2,?3,?4) ON CONFLICT(site_id, dir_path) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at;"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let s = stmt else { return }
@@ -117,6 +144,27 @@ actor MobileDatabase {
         guard sqlite3_step(s) == SQLITE_ROW, let ptr = sqlite3_column_blob(s, 0) else { return nil }
         let len = Int(sqlite3_column_bytes(s, 0))
         let data = Data(bytes: ptr, count: len)
+        if let rows = try? JSONDecoder().decode([DirectoryRow].self, from: data),
+           let query = try? statement("SELECT size,modified,sign,thumb FROM photo_assets WHERE id=? AND site_id=?") {
+            defer { sqlite3_finalize(query) }
+            var entries: [Entry] = []
+            for row in rows {
+                if var item = row.entry {
+                    item.folder = path
+                    entries.append(item)
+                } else if let name = row.photo {
+                    let id = siteID + "::" + (path == "/" ? "/" : path + "/") + name
+                    sqlite3_reset(query)
+                    sqlite3_bind_text(query, 1, id, -1, SQLITE_TRANSIENT_IOS)
+                    sqlite3_bind_text(query, 2, siteID, -1, SQLITE_TRANSIENT_IOS)
+                    guard sqlite3_step(query) == SQLITE_ROW else { return nil }
+                    entries.append(Entry(name: name, is_dir: false, size: sqlite3_column_int64(query,0),
+                                         modified: readStr(query,1), sign: readStr(query,2), thumb: readStr(query,3),
+                                         raw_url: nil, folder: path, provider: row.provider))
+                } else { break }
+            }
+            if entries.count == rows.count { return entries }
+        }
         guard var list = try? JSONDecoder().decode([Entry].self, from: data) else { return nil }
         for i in list.indices { list[i].folder = path }
         return list
@@ -229,6 +277,9 @@ actor MobileDatabase {
                 }
             }
             try upsertPhotos(records)
+            if job.page == 1 {
+                saveDirectory(siteID: site, path: job.path, entries: items)
+            }
             try execute("UPDATE photo_runs SET pages=pages+1 WHERE run=?", [job.run])
             if try nextAlbum(job.run) == nil {
                 // Pair Live Photos even when the two halves arrived on different pages.
