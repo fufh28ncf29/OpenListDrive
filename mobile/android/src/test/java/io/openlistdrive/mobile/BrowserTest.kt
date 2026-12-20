@@ -4,6 +4,12 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BrowserTest {
+    @Test fun dnsFailureIsTransientButNotAnAuthFailure() {
+        assertTrue(isNameResolutionFailure("dial tcp: lookup api.cloud.189.cn: no such host"))
+        assertTrue(isNameResolutionFailure("Unable to resolve host"))
+        assertFalse(isNameResolutionFailure("token expired"))
+    }
+
     private fun entry(name: String) = Entry(name, false, 1, "", "", "")
     private val first = Folder(Batch(listOf(entry("a")), 2, 2), 1, 1000)
     @Test fun returnToParentRestoresPagesAndPositions() {

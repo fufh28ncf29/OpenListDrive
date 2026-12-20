@@ -15,6 +15,15 @@ import Foundation
         let page1 = (0..<35).map { file("20260101_\($0).jpg") }
         try await db.commitAlbum(job, site:site,root:root,batch: Page(content:page1,total:37))
         db = MobileDatabase(testRoot:temp)
+        let listing = await db.loadDirectory(siteID:site,path:root)
+        precondition(listing == page1, "browser must read the same media page after restart")
+        let foreign = await db.loadDirectory(siteID:"other",path:root)
+        precondition(foreign == nil)
+        let mixed = [file("folder",dir:true),page1[2],file("note.txt"),page1[0]]
+        await db.saveDirectory(siteID:site,path:root,entries:mixed)
+        let restored = await db.loadDirectory(siteID:site,path:root)
+        precondition(restored == mixed, "directory order, signatures and non-media must survive")
+        print("Shared gallery and file listings verified after restart")
         let resumed = try await db.beginAlbum(site:site,root:root,refresh:false)
         let second = try await db.nextAlbum(resumed)!
         precondition(second.page == 2 && second.received == 35 && resumed == run)

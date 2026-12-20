@@ -80,7 +80,11 @@ internal fun NativePlayerStage(drive: Drive, entry: Entry, onClose: () -> Unit, 
     DisposableEffect(engine) {
         val listener = object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
-                Diagnostics.warn("Player", "Media3 ${error.errorCodeName} freeMiB=${Runtime.getRuntime().freeMemory()/1048576}")
+                val chain = generateSequence<Throwable>(error) { it.cause }.take(6).toList()
+                val status = chain.filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
+                    .firstOrNull()?.responseCode
+                val causes = chain.joinToString(">") { it.javaClass.simpleName }
+                Diagnostics.warn("Player", "Media3 ${error.errorCodeName} http=$status causes=$causes freeMiB=${Runtime.getRuntime().freeMemory()/1048576}")
             }
             override fun onEvents(player: Player, events: Player.Events) {
                 playing = player.playWhenReady && player.playbackState != Player.STATE_ENDED && player.playerError == null
@@ -141,7 +145,15 @@ internal fun NativePlayerStage(drive: Drive, entry: Entry, onClose: () -> Unit, 
         })
         if (buffering) CircularProgressIndicator(color = Color.White)
         failure?.let { code ->
-            Button(onClick = compatibility) { Text("切换 VLC 兼容播放\n$code") }
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                val network = code.contains("NETWORK") || code.contains("HTTP")
+                Text(if (network) "无法读取视频流，请检查网盘连接" else "视频播放失败", color=Color.White)
+                Text(code, color=Color.White, style=MaterialTheme.typography.labelSmall)
+                Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { engine.prepare(); engine.play() }) { Text("重试") }
+                    Button(onClick = compatibility) { Text("切换 VLC 兼容播放") }
+                }
+            }
         }
         CompositionLocalProvider(LocalContentColor provides Color.White) {
             if (visible && failure == null) TextButton(onClick = compatibility, modifier = Modifier.align(Alignment.TopEnd).displayCutoutPadding()) { Text("VLC") }

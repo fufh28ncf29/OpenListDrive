@@ -211,6 +211,10 @@ object SiteStore {
 
 // MARK: - Embedded Local OpenList Core Controller
 
+internal fun isNameResolutionFailure(message: String): Boolean =
+    listOf("no such host", "unable to resolve host", "temporary failure in name resolution")
+        .any { message.contains(it, ignoreCase = true) }
+
 object Core : Event, LogCallback {
     private var ready = false
     override fun onStartError(type: String, msg: String) = Diagnostics.error("OpenListCore", "StartError($type): $msg")
@@ -218,6 +222,11 @@ object Core : Event, LogCallback {
     override fun onShutdown(type: String) = Diagnostics.info("OpenListCore", "Shutdown($type)")
     override fun onLog(level: Short, time: Long, log: String) {
         if (log.isBlank()) return
+        if (isNameResolutionFailure(log)) {
+            val provider = if (log.contains("api.cloud.189.cn")) "天翼云" else "上游网盘"
+            Diagnostics.warn("DNS", "$provider 域名解析失败，检查网络或 DNS 后重试")
+            return
+        }
         when {
             level <= 2 -> Diagnostics.error("OpenListCore", log)
             level == 3.toShort() -> Diagnostics.warn("OpenListCore", log)
@@ -437,6 +446,7 @@ class Drive(
     internal suspend fun validateRoot() {
         // A warm authenticated site only needs a session check before presenting
         // its cached root. The browser revalidates the listing in the background.
+        directories.retireLegacyPages()
         if (token.isNotBlank() && index.cached("/", 1) != null) {
             val request = Request.Builder().url("$base/api/me").header("Authorization", token).build()
             client.newCall(request).execute().use { response ->
@@ -448,7 +458,6 @@ class Drive(
         }
         val root = Folder(list("/", 1, false), 1)
         directories.memory.put("/", root)
-        directories.retireLegacyPages()
     }
 
     private val client = OkHttpClient.Builder()
@@ -542,7 +551,12 @@ class Drive(
         if (token.isNotBlank()) reqBuilder.header("Authorization", token)
         client.newCall(reqBuilder.build()).execute().use { res ->
             val json = JSONObject(checkNotNull(res.body).string())
-            check(json.optInt("code") == 200) { json.optString("message", "请求失败") }
+            if (json.optInt("code") != 200) {
+                val message = json.optString("message", "请求失败")
+                if (isNameResolutionFailure(message))
+                    throw java.net.UnknownHostException("网盘域名解析失败，请检查网络或 DNS 后重试")
+                error(message)
+            }
             return json
         }
     }

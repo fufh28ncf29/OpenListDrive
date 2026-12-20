@@ -22,6 +22,17 @@ struct BootProbe: App {
                           json["code"] as? Int == 200,
                           let profile = json["data"] as? [String: Any],
                           profile["username"] as? String == "admin" else { return }
+                    // Recreate the listener in-process, including the post-background
+                    // recovery path, without re-initializing Go or the database.
+                    let resumed = try await Server.shared.connectLocal(restart: true)
+                    guard resumed.base.host == "127.0.0.1" else { return }
+                    var verify = URLRequest(url: resumed.base.appendingPathComponent("api/me"))
+                    verify.timeoutInterval = 10
+                    verify.setValue(resumed.token, forHTTPHeaderField: "Authorization")
+                    let (again, _) = try await URLSession.shared.data(for: verify)
+                    guard let result = try JSONSerialization.jsonObject(with: again) as? [String: Any],
+                          result["code"] as? Int == 200 else { return }
+                    MobileDiagnostics.shared.phase("Loopback restart authenticated")
                     let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                     guard FileManager.default.fileExists(atPath: dir.appendingPathComponent("OpenList/data.db").path) else { return }
                     guard let media = Bundle.main.url(forResource:"sample",withExtension:"avi") else { return }
