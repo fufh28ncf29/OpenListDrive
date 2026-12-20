@@ -7,12 +7,23 @@ done
 xcodebuild -version
 swiftc -enable-bare-slash-regex mobile/ios/Library.swift mobile/tests/LibraryTest.swift -o /tmp/drive-tests
 /tmp/drive-tests
+swiftc -enable-bare-slash-regex mobile/ios/Library.swift mobile/ios/Storage.swift mobile/tests/AlbumTest.swift -o /tmp/album-tests
+/tmp/album-tests
 mkdir -p out Payload/OpenListDrive.app
 app=Payload/OpenListDrive.app
 cp mobile/ios/Info.plist "$app/"
 test -f vlc/MobileVLCKit.framework/MobileVLCKit || bash mobile/ios/vlc.sh
 cp mobile/LICENSE core/versions.txt mobile/PLAYBACK.txt vlc/COPYING-VLC.txt "$app/"
-vlcFlags=(-F "$PWD/vlc" -framework MobileVLCKit -framework QuartzCore -framework CoreText -framework CFNetwork -framework AudioToolbox -framework OpenGLES -framework CoreGraphics -framework VideoToolbox -framework CoreMedia -lxml2 -lbz2 -liconv -Xlinker -ObjC)
+vlcSrc=vlc/MobileVLCKit.framework
+vlcDest="$app/Frameworks/MobileVLCKit.framework"
+mkdir -p "$vlcDest"
+cp "$vlcSrc/Info.plist" "$vlcDest/"
+if [[ -f "$vlcSrc/PrivacyInfo.xcprivacy" ]]; then cp "$vlcSrc/PrivacyInfo.xcprivacy" "$vlcDest/"; fi
+xcrun lipo "$vlcSrc/MobileVLCKit" -thin arm64 -output "$vlcDest/MobileVLCKit"
+chmod +x "$vlcDest/MobileVLCKit"
+if codesign -dv "$vlcDest/MobileVLCKit" 2>/dev/null; then codesign --remove-signature "$vlcDest/MobileVLCKit"; fi
+# LiveContainer loads the guest as a dylib. Resolve relative to the guest image.
+vlcFlags=(-Xlinker -rpath -Xlinker @loader_path/Frameworks -F "$PWD/vlc" -framework MobileVLCKit -framework QuartzCore -framework CoreText -framework CFNetwork -framework AudioToolbox -framework OpenGLES -framework CoreGraphics -framework VideoToolbox -framework CoreMedia -lxml2 -lbz2 -liconv -Xlinker -ObjC)
 plutil -replace CFBundleVersion -string "${GITHUB_RUN_NUMBER:-1}" "$app/Info.plist"
 plutil -lint "$app/Info.plist"
 if [[ ! -f Resources/AppIcon.icns ]]; then
@@ -32,7 +43,7 @@ xcrun --sdk iphoneos swiftc -target arm64-apple-ios17.0 -sdk "$(xcrun --sdk ipho
   -Xlinker -no_adhoc_codesign "${vlcFlags[@]}" mobile/ios/*.swift mobile/ios/Core/Engine.swift -o "$app/OpenListDrive"
 xcrun lipo "$app/OpenListDrive" -verify_arch arm64
 otool -L "$app/OpenListDrive"
-if otool -L "$app/OpenListDrive" | grep -E 'Openlistlib.framework|@rpath/[^ ]+\.framework'; then exit 1; fi
+if otool -L "$app/OpenListDrive" | grep -E 'Openlistlib.framework|@rpath/[^ ]+\.framework' | grep -vF '@rpath/MobileVLCKit.framework/MobileVLCKit'; then exit 1; fi
 if codesign -dv "$app/OpenListDrive" 2>/dev/null; then codesign --remove-signature "$app/OpenListDrive"; fi
 zip -qry out/OpenListDrive-unsigned.ipa Payload
 python3 mobile/tests/ipa.py out/OpenListDrive-unsigned.ipa
@@ -41,6 +52,7 @@ python3 mobile/tests/ipa.py out/OpenListDrive-unsigned.ipa
 check_dir=$(mktemp -d)
 ditto "$app" "$check_dir/Drive.app"
 plutil -replace CFBundleIdentifier -string "test.resign.drive" "$check_dir/Drive.app/Info.plist"
+codesign --force --sign - --timestamp=none "$check_dir/Drive.app/Frameworks/MobileVLCKit.framework"
 codesign --force --sign - --timestamp=none "$check_dir/Drive.app"
 codesign --verify --verbose=2 "$check_dir/Drive.app"
 codesign -dvv "$check_dir/Drive.app" 2>&1 | grep -Fx 'Identifier=test.resign.drive'
@@ -54,6 +66,7 @@ lcRoot=$(mktemp -d)
 lc="$lcRoot/Payload/OpenListDrive.app"
 engine="$lc/Frameworks/DriveEngine.framework"
 mkdir -p "$engine"
+cp -R "$vlcDest" "$lc/Frameworks/"
 cp "$app"/{Info.plist,LICENSE,versions.txt,PLAYBACK.txt,COPYING-VLC.txt,AppIcon*.png} "$lc/"
 plutil -replace CFBundleDisplayName -string "OpenList Drive LC" "$lc/Info.plist"
 cat > "$engine/Info.plist" <<'PLIST'
@@ -93,6 +106,9 @@ grep -F '_sqlite3_open_v2' "$lcRoot/engine-imports"
 nm -gU "$engine/DriveEngine" > "$lcRoot/symbols"
 grep -F ' _OLDCoreCommandV1' "$lcRoot/symbols"
 # Explicitly verify that the small host executable did not absorb the archive.
+test "$(stat -f %z "$lc/OpenListDrive")" -lt 25000000
+otool -l "$lc/OpenListDrive" > "$lcRoot/main-load"
+grep -F '@loader_path/Frameworks' "$lcRoot/main-load"
 nm "$lc/OpenListDrive" > "$lcRoot/main-symbols"
 grep -F 'OBJC_CLASS_$_VLCMediaPlayer' "$lcRoot/main-symbols" | head -1
 if grep -F 'OpenlistlibDriveInit' "$lcRoot/main-symbols"; then exit 1; fi
@@ -101,6 +117,7 @@ out="$PWD/out-lc/OpenListDrive-LC-full.ipa"
 (cd "$lcRoot" && zip -qry "$out" Payload)
 python3 mobile/tests/ipa.py "$out" --lc
 plutil -replace CFBundleIdentifier -string "test.resign.lc" "$lc/Info.plist"
+codesign --force --sign - --timestamp=none "$lc/Frameworks/MobileVLCKit.framework"
 codesign --force --sign - --timestamp=none "$engine"
 codesign --force --sign - --timestamp=none "$lc"
 codesign --verify --deep --strict --verbose=2 "$lc"

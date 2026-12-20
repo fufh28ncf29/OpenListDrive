@@ -61,7 +61,8 @@ struct PhotosView: View {
     }
 
     private var filteredAssets: [PhotoAssetRecord] {
-        assets.filter { a in
+        if filterKind == .all && searchText.isEmpty && (browseMode == .timeline || activeFolderPath == nil) { return assets }
+        return assets.filter { a in
             if let folder = activeFolderPath, browseMode == .folders, a.parentDir != folder {
                 return false
             }
@@ -84,7 +85,7 @@ struct PhotosView: View {
     }
 
     private var timelineSections: [(key: String, title: String, items: [PhotoAssetRecord])] {
-        let cal = Calendar.current
+        let cal = Calendar(identifier: .gregorian)
         let groups = Dictionary(grouping: filteredAssets) { record -> String in
             let d = record.exif.takenAt ?? record.takenAt
             guard d.timeIntervalSince1970 > 0 else { return "0000-00-00" }
@@ -97,7 +98,7 @@ struct PhotosView: View {
             }
         }
         return groups.keys.sorted(by: >).map { k in
-            let list = (groups[k] ?? []).sorted { ($0.exif.takenAt ?? $0.takenAt) > ($1.exif.takenAt ?? $1.takenAt) }
+            let list = groups[k] ?? []
             let title: String
             if k == "0000-00-00" { title = "未知日期" }
             else {
@@ -131,6 +132,7 @@ struct PhotosView: View {
                 if albumRoot.isEmpty {
                     emptyUnconfiguredView
                 } else {
+                    let sections = timelineSections
                     ScrollViewReader { proxy in
                         ZStack(alignment: .trailing) {
                             ScrollView {
@@ -140,7 +142,7 @@ struct PhotosView: View {
 
                                     if browseMode == .folders && activeFolderPath == nil {
                                         folderGridView
-                                    } else if filteredAssets.isEmpty {
+                                    } else if sections.isEmpty {
                                         emptyResultView
                                     } else {
                                         if let folder = activeFolderPath, browseMode == .folders {
@@ -159,7 +161,6 @@ struct PhotosView: View {
                                             .padding(.horizontal, 16)
                                         }
 
-                                        let sections = timelineSections
                                         let flat = sections.flatMap(\.items)
                                         ForEach(sections, id: \.key) { section in
                                             VStack(alignment: .leading, spacing: 6) {
@@ -173,7 +174,7 @@ struct PhotosView: View {
                                                 }
                                                 .padding(.horizontal, 14)
                                                 .padding(.top, 4)
-                                                .id(section.key)
+
 
                                                 let spacing: CGFloat = useRiverLayout ? 3 : (columnCount <= 2 ? 6 : 2.5)
                                                 if useRiverLayout && columnCount >= 2 {
@@ -210,9 +211,11 @@ struct PhotosView: View {
                                                     .padding(.horizontal, columnCount <= 2 ? 12 : 2)
                                                 }
                                             }
+                                            .id(section.key)
                                         }
                                     }
                                 }
+                                .padding(.trailing, sections.count > 1 && (browseMode == .timeline || activeFolderPath != nil) ? 50 : 0)
                                 .padding(.bottom, 96)
                             }
                             // Smooth, lag-free pinch gesture: commit column density change ONCE onEnded (no per-frame layout thrashing!)
@@ -236,12 +239,8 @@ struct PhotosView: View {
                                 startScan(forceRefresh: true)
                             }
 
-                            // Floating Right-Side Quick Year/Month Scrubber (when > 4 sections)
-                            if browseMode == .timeline || activeFolderPath != nil {
-                                let sections = timelineSections
-                                if sections.count >= 5 {
-                                    quickDateScrubber(sections: sections, proxy: proxy)
-                                }
+                            if sections.count > 1 && (browseMode == .timeline || activeFolderPath != nil) {
+                                PhotoDateRail(dates: sections.map { $0.key }, proxy: proxy)
                             }
                         }
                     }
@@ -259,6 +258,7 @@ struct PhotosView: View {
                             Button("暂停") {
                                 scanTask?.cancel()
                                 isScanning = false
+                                scanError = "已暂停，已保存当前进度"
                             }
                             .font(.caption.weight(.semibold))
                         }
@@ -328,6 +328,7 @@ struct PhotosView: View {
             }
             .onDisappear {
                 scanTask?.cancel()
+                isScanning = false
             }
             .fullScreenCover(item: $viewerSelection) { launch in
                 PhotoPagerSheet(
@@ -402,7 +403,7 @@ struct PhotosView: View {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                     Text(err).font(.caption).foregroundStyle(.secondary)
                     Spacer()
-                    Button("重试") { startScan(forceRefresh: false) }.font(.caption.weight(.semibold))
+                    Button("继续扫描") { startScan(forceRefresh: false) }.font(.caption.weight(.semibold))
                 }
                 .padding(12)
                 .liquidGlassCard(cornerRadius: 14)
@@ -453,33 +454,6 @@ struct PhotosView: View {
         .padding(.horizontal, 14)
     }
 
-    private func quickDateScrubber(sections: [(key: String, title: String, items: [PhotoAssetRecord])], proxy: ScrollViewProxy) -> some View {
-        // Sample up to 10 evenly spaced year-month markers for quick tap jump
-        let strideStep = max(1, sections.count / 10)
-        let anchors = Swift.stride(from: 0, to: sections.count, by: strideStep).map { sections[$0] }
-        return VStack(spacing: 4) {
-            ForEach(anchors, id: \.key) { anchor in
-                Button {
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        proxy.scrollTo(anchor.key, anchor: .top)
-                    }
-                    UIImpactFeedbackGenerator(style: .soft).impactOccurred()
-                } label: {
-                    Text(String(anchor.key.prefix(7)))
-                        .font(.system(size: 9, weight: .semibold, design: .rounded).monospacedDigit())
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.vertical, 8)
-        .padding(.horizontal, 3)
-        .liquidGlassCapsule(interactive: false)
-        .padding(.trailing, 6)
-    }
-
     private var emptyUnconfiguredView: some View {
         VStack(spacing: 16) {
             Image(systemName: "photo.stack")
@@ -513,105 +487,131 @@ struct PhotosView: View {
 
     private func loadWarmCacheThenScan() {
         scanTask?.cancel()
-        guard !albumRoot.isEmpty else { assets = []; return }
-        Task {
-            let cached = await MobileDatabase.shared.loadPhotos(siteID: drive.siteID, sourcePath: albumRoot)
-            await MainActor.run {
-                assets = cached
-            }
-            if cached.isEmpty {
-                startScan(forceRefresh: false)
-            }
-        }
+        assets = []
+        guard !albumRoot.isEmpty else { return }
+        startScan(forceRefresh: false)
     }
 
     private func startScan(forceRefresh: Bool) {
         scanTask?.cancel()
-        guard !albumRoot.isEmpty else { return }
+        let site = drive.siteID
+        let root = albumRoot
+        guard !root.isEmpty else { return }
         isScanning = true
         scanError = nil
-        scanProgressText = "正在连接 \(drive.siteName)..."
-
-        scanTask = Task {
-            var cursor = Cursor(root: albumRoot)
-            let existingFavs = Set(assets.filter(\.isFavorite).map(\.id))
-            let existingExif = Dictionary(assets.map { ($0.id, $0.exif) }, uniquingKeysWith: { first, _ in first })
-
+        scanProgressText = "读取本机索引"
+        scanTask = Task { @MainActor in
+            let db = MobileDatabase.shared
+            func publish() async throws {
+                let snapshot = await db.loadPhotos(siteID: site, sourcePath: root)
+                try Task.checkCancellation()
+                guard drive.siteID == site, albumRoot == root else { throw CancellationError() }
+                assets = snapshot
+            }
             do {
-                var batches = 0
-                while !cursor.queue.isEmpty {
+                if assets.isEmpty { try await publish() }
+                try Task.checkCancellation()
+                let run = try await db.beginAlbum(site: site, root: root, refresh: forceRefresh)
+                var lastUpdate = Date()
+                var scanned = false
+                while let job = try await db.nextAlbum(run) {
                     try Task.checkCancellation()
-                    let dir = cursor.queue[0]
-                    let page = try await drive.list(dir, page: cursor.page, refresh: forceRefresh && batches == 0)
-                    cursor.accept(page)
-                    batches += 1
-
-                    let pairedMovIDs = Set(cursor.photos.values.compactMap { $0.photo ? cursor.movies[$0.stem]?.id : nil })
-                    let records: [PhotoAssetRecord] = cursor.photos.values.compactMap { entry in
-                        if pairedMovIDs.contains(entry.id) { return nil }
-                        let recordID = "\(drive.siteID)::\(entry.id)"
-                        let paired = entry.photo ? cursor.movies[entry.stem] : nil
-                        let cachedExif = existingExif[recordID] ?? ExifInfo()
-                        return PhotoAssetRecord(
-                            id: recordID,
-                            siteID: drive.siteID,
-                            sourcePath: albumRoot,
-                            remotePath: entry.id,
-                            parentDir: entry.folder,
-                            name: entry.name,
-                            size: entry.size,
-                            isVideo: entry.video,
-                            isLivePhoto: paired != nil,
-                            takenAt: cachedExif.takenAt ?? entry.bestCaptureDate,
-                            modified: entry.modified,
-                            sign: entry.sign,
-                            thumb: entry.thumb,
-                            pairedVideoPath: paired?.id,
-                            pairedVideoSign: paired?.sign,
-                            isFavorite: existingFavs.contains(recordID),
-                            exif: cachedExif
-                        )
-                    }.sorted { ($0.exif.takenAt ?? $0.takenAt) > ($1.exif.takenAt ?? $1.takenAt) }
-
-                    await MobileDatabase.shared.upsertPhotos(records)
-                    await MainActor.run {
-                        assets = records
-                        scanProgressText = "已索引 \(records.count) 项（剩余 \(cursor.queue.count) 目录）"
+                    if !scanned || Date().timeIntervalSince(lastUpdate) > 4 {
+                        if scanned { try await publish() }
+                        lastUpdate = Date()
+                        scanProgressText = "已索引 \(assets.count) 项 · 正在读第 \(job.pages+1) 页"
                     }
-                }
-
-                await MainActor.run {
-                    isScanning = false
-                    scanProgressText = ""
-                }
-                MobileDiagnostics.shared.info("Photos", "Scan completed for \(albumRoot): \(assets.count) items")
-
-                // Gentle background 96 KiB EXIF enrichment for newest 60 photos lacking EXIF
-                let needExif = await MainActor.run {
-                    assets.filter { !$0.isVideo && $0.exif.width == 0 && $0.exif.cameraModel == nil }.prefix(60)
-                }
-                for rec in needExif {
-                    if Task.isCancelled { break }
-                    if let exif = await Images.shared.fetchExif(rec.entry, drive: drive) {
-                        await MobileDatabase.shared.updatePhotoExif(id: rec.id, exif: exif)
-                        await MainActor.run {
-                            if let idx = assets.firstIndex(where: { $0.id == rec.id }) {
-                                assets[idx].exif = exif
-                                if let t = exif.takenAt { assets[idx].takenAt = t }
-                            }
+                    var retries = 0
+                    while true {
+                        do {
+                            let page = try await drive.list(job.path, page: job.page,
+                                refresh: forceRefresh && job.page == 1, indexing: true)
+                            try Task.checkCancellation()
+                            try await db.commitAlbum(job, site:site, root:root, batch:page)
+                            break
+                        } catch let error as URLError where [.timedOut,.networkConnectionLost,.cannotConnectToHost].contains(error.code) && retries < 2 {
+                            retries += 1
+                            scanProgressText = "第 \(job.pages+1) 页重试 \(retries)/2 · 已保留索引"
+                            try await Task.sleep(for: .seconds(retries * 2))
                         }
                     }
+                    if !scanned && assets.isEmpty { try await publish() }
+                    scanned = true
+                    try await Task.sleep(for: .milliseconds(25))
                 }
-            } catch {
-                if !Task.isCancelled {
-                    MobileDiagnostics.shared.error("Photos", "Scan error on \(albumRoot): \(error.localizedDescription)")
-                    await MainActor.run {
-                        isScanning = false
-                        scanError = "扫描中断：\(error.localizedDescription)"
+                if scanned { try await publish() }
+                try Task.checkCancellation()
+                isScanning = false
+                scanProgressText = ""
+                guard scanned else { return }
+                MobileDiagnostics.shared.info("Photos", "scan complete count=\(assets.count)")
+                // Only enrich the latest visible candidates, then publish once.
+                var changed = false
+                for rec in assets.lazy.filter({ !$0.isVideo && $0.exif.width == 0 && $0.exif.cameraModel == nil }).prefix(60) {
+                    try Task.checkCancellation()
+                    if let exif = await Images.shared.fetchExif(rec.entry, drive: drive) {
+                        await db.updatePhotoExif(id: rec.id, exif: exif)
+                        changed = true
                     }
+                }
+                if changed { try await publish() }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                try? await publish()
+                guard !Task.isCancelled else { return }
+                isScanning = false
+                let reason = (error as? URLError)?.code == .timedOut ? "请求超时" : error.localizedDescription
+                scanError = "\(reason) · 已保留索引，继续时从中断页读取"
+                MobileDiagnostics.shared.warn("Photos", "paused code=\((error as NSError).code) count=\(assets.count)")
+            }
+        }
+    }
+}
+
+private struct PhotoDateRail: View {
+    let dates: [String]
+    let proxy: ScrollViewProxy
+    @State private var focus: Int?
+    var body: some View {
+        GeometryReader { geo in
+            let height = max(1, geo.size.height)
+            let points = min(dates.count, max(2, Int(height / 46)))
+            ZStack(alignment: .trailing) {
+                VStack(spacing: 0) {
+                    ForEach(0..<points, id: \.self) { tick in
+                        let i = tick * (dates.count-1) / max(1, points-1)
+                        if dates.indices.contains(i) {
+                            Button {
+                                proxy.scrollTo(dates[i], anchor: .top)
+                            } label: {
+                                Text(dates[i].prefix(7)).font(.system(size: 10, weight: .medium).monospacedDigit())
+                                    .frame(width: 48, height: 22)
+                            }.buttonStyle(.plain)
+                        }
+                        if tick+1 < points { Spacer(minLength: 0) }
+                    }
+                }
+                .frame(width: 48, height: height)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+                .contentShape(Rectangle())
+                .highPriorityGesture(DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        let ratio = min(1, max(0, value.location.y / height))
+                        let i = Int((ratio * CGFloat(max(0,dates.count-1))).rounded())
+                        guard dates.indices.contains(i), i != focus else { return }
+                        focus = i
+                        proxy.scrollTo(dates[i], anchor: .top)
+                    }
+                    .onEnded { _ in focus = nil })
+                if let focus, dates.indices.contains(focus) {
+                    Text(dates[focus]).font(.headline.monospacedDigit()).fixedSize()
+                        .padding(12).background(.thickMaterial, in: Capsule()).offset(x:-56)
                 }
             }
         }
+        .frame(width:48).padding(.vertical,32).padding(.trailing,3)
     }
 }
 

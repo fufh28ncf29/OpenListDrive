@@ -121,4 +121,11 @@ class IndexTest {
         assertEquals(6, db.timeline(0).slots.size)
         db.close()
     }
+
+    @Test fun timelineBoundaries() {
+        val days = listOf(DayGroup("2026-02-04",0,5), DayGroup("2026-02-03",5,8), DayGroup("2026-01-02",13,2), DayGroup("2025-01-01",15,1))
+        assertEquals(4,dateGroups(days,0).size)
+        assertEquals(DayGroup("2026-02",0,13),dateGroups(days,1).first())
+        assertEquals(DayGroup("2025",15,1),dateGroups(days,2).last())
+    }
 }

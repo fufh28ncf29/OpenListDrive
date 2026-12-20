@@ -1,0 +1,47 @@
+import Foundation
+
+@main struct AlbumTest {
+    static func main() async throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let root = "/照片"
+        var db = MobileDatabase(testRoot: temp)
+        let site = "fixture"
+        func file(_ name: String, dir: Bool = false) -> Entry {
+            Entry(name: name, is_dir: dir, size: 240, modified: "2026-12-15T01:21:33Z", sign:"fixture", folder:root)
+        }
+        let run = try await db.beginAlbum(site:site, root:root, refresh:false)
+        let job = try await db.nextAlbum(run)!
+        let page1 = (0..<35).map { file("20260101_\($0).jpg") }
+        try await db.commitAlbum(job, site:site,root:root,batch: Page(content:page1,total:37))
+        db = MobileDatabase(testRoot:temp)
+        let resumed = try await db.beginAlbum(site:site,root:root,refresh:false)
+        let second = try await db.nextAlbum(resumed)!
+        precondition(second.page == 2 && second.received == 35 && resumed == run)
+        do {
+            try await db.commitAlbum(second,site:site,root:root,batch:Page(content:page1,total:37))
+            fatalError("failed to detect duplicate page")
+        } catch is DriveError {}
+        try await db.commitAlbum(second,site:site,root:root,batch:Page(content:[file("20260101_1.mov"),file("other",dir:true)],total:37))
+        let child = try await db.nextAlbum(run)!
+        precondition(child.path == root + "/other")
+        var movie = file("holiday.MKV")
+        movie.folder = child.path
+        try await db.commitAlbum(child, site:site,root:root,batch:Page(content:[movie],total:1))
+        let before = await db.loadPhotos(siteID:site,sourcePath:root)
+        precondition(before.count == 36 && before.contains(where: { $0.isLivePhoto }) && before.contains(where: { $0.isVideo }))
+        let newRun = try await db.beginAlbum(site:site,root:root,refresh:true)
+        let next = try await db.nextAlbum(newRun)!
+        try await db.commitAlbum(next,site:site,root:root,batch:Page(content:page1,total:36))
+        let interrupted = await db.loadPhotos(siteID:site,sourcePath:root)
+        precondition(interrupted.count == 36, "must keep old records on interrupted refresh")
+        let last = try await db.nextAlbum(newRun)!
+        try await db.commitAlbum(last,site:site,root:root,batch:Page(content:[file("other.txt")],total:36))
+        let completed = await db.loadPhotos(siteID:site,sourcePath:root)
+        precondition(completed.count == 35 && !completed.contains(where: { $0.isLivePhoto }))
+        for ext in ["avi","wmv","webm","ts","m2ts","mpg","flv","mov","mkv","mp4"] {
+            precondition(file("video."+ext).video)
+        }
+        print("SQLite: 35-row resume, repeated-page rollback, cross-page pairing and retained snapshots passed")
+    }
+}

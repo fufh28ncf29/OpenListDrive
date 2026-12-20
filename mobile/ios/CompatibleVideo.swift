@@ -4,7 +4,7 @@ import AVKit
 import MobileVLCKit
 
 @MainActor
-private final class VLCSession: ObservableObject {
+final class VLCSession: ObservableObject {
     let player = VLCMediaPlayer()
     let surface = UIView()
     @Published var playing = false
@@ -37,7 +37,7 @@ private final class VLCSession: ObservableObject {
     }
 }
 
-private struct VLCSurface: UIViewRepresentable {
+struct VLCSurface: UIViewRepresentable {
     let surface: UIView
     func makeUIView(context: Context) -> UIView { surface }
     func updateUIView(_ uiView: UIView, context: Context) {}

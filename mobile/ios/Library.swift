@@ -374,6 +374,7 @@ struct PhotoAssetRecord: Codable, Identifiable, Hashable, Sendable {
 
 struct Page: Decodable, Sendable {
     var content: [Entry]?
+    var rawCount: Int?
     let total: Int
     let provider: String?
     enum CodingKeys: String, CodingKey { case content, total, provider }
@@ -444,9 +445,10 @@ struct Drive: Sendable {
         return tok
     }
 
-    func list(_ path: String, page: Int, refresh: Bool = false) async throws -> Page {
+    func list(_ path: String, page: Int, refresh: Bool = false, indexing: Bool = false) async throws -> Page {
         var r = URLRequest(url: base.appendingPathComponent("api/fs/list"))
         r.httpMethod = "POST"
+        if indexing { r.timeoutInterval = 100 }
         if !token.isEmpty { r.setValue(token, forHTTPHeaderField: "Authorization") }
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         r.httpBody = try JSONSerialization.data(withJSONObject: ["path": path, "page": page, "per_page": 100, "refresh": refresh, "password": ""])
@@ -458,6 +460,7 @@ struct Drive: Sendable {
             items[i].folder = path
             if items[i].provider == nil { items[i].provider = page.provider }
         }
+        page.rawCount = items.count
         page.content = items.filter { !$0.name.isEmpty && ![".", ".."].contains($0.name) && !$0.name.contains("/") }
         return page
     }

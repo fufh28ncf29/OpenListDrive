@@ -10,6 +10,7 @@ fi
 # Generated in test assets only, never in the distributed app.
 if command -v ffmpeg >/dev/null; then
   ffmpeg -hide_banner -loglevel error -f lavfi -i "testsrc2=size=480x216:rate=12" -t 45 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -movflags +faststart -y mobile/android/src/androidTest/assets/fixture.mp4
+  ffmpeg -hide_banner -loglevel error -y -i mobile/android/src/androidTest/assets/fixture.mp4 -t 20 -c copy mobile/android/src/androidTest/assets/fixture.mkv
   gradle --no-daemon -p mobile/android testDebugUnitTest assembleDebug assembleDebugAndroidTest
 else
   gradle --no-daemon -p mobile/android testDebugUnitTest assembleDebug

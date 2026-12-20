@@ -24,16 +24,16 @@ actor MobileDatabase {
     let openListDir: URL
     let tempDownloadsDir: URL
 
-    init() {
+    init(testRoot: URL? = nil) {
         let appSupport = (try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true))
             ?? FileManager.default.temporaryDirectory
         let caches = (try? FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true))
             ?? FileManager.default.temporaryDirectory
 
-        let dbDir = appSupport.appendingPathComponent("OpenListDrive/Database", isDirectory: true)
+        let dbDir = (testRoot ?? appSupport).appendingPathComponent("OpenListDrive/Database", isDirectory: true)
         try? FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
         self.dbURL = dbDir.appendingPathComponent("mobile.sqlite")
-        self.thumbsDir = caches.appendingPathComponent("OpenListDrive/Thumbnails", isDirectory: true)
+        self.thumbsDir = (testRoot ?? caches).appendingPathComponent("OpenListDrive/Thumbnails", isDirectory: true)
         self.openListDir = appSupport.appendingPathComponent("OpenList", isDirectory: true)
         self.tempDownloadsDir = FileManager.default.temporaryDirectory.appendingPathComponent("OpenListDriveDownloads", isDirectory: true)
 
@@ -55,6 +55,12 @@ actor MobileDatabase {
                 updated_at REAL NOT NULL,
                 PRIMARY KEY(site_id, dir_path)
             );
+            CREATE TABLE IF NOT EXISTS photo_runs(site TEXT,root TEXT,run TEXT UNIQUE,finished REAL,pages INTEGER,PRIMARY KEY(site,root));
+            CREATE TABLE IF NOT EXISTS photo_queue(run TEXT,path TEXT,page INTEGER DEFAULT 1,received INTEGER DEFAULT 0,PRIMARY KEY(run,path));
+            CREATE INDEX IF NOT EXISTS photo_pending ON photo_queue(run) WHERE page>0;
+            CREATE TABLE IF NOT EXISTS photo_pages(run TEXT,path TEXT,sig TEXT,PRIMARY KEY(run,path,sig));
+            CREATE TABLE IF NOT EXISTS photo_seen(run TEXT,id TEXT,stem TEXT,kind TEXT,PRIMARY KEY(run,id));
+            CREATE INDEX IF NOT EXISTS photo_pair ON photo_seen(run,stem,kind);
             CREATE TABLE IF NOT EXISTS photo_assets (
                 id TEXT PRIMARY KEY,
                 site_id TEXT NOT NULL,
@@ -118,9 +124,138 @@ actor MobileDatabase {
 
     // MARK: - Photo Timeline Persistence
 
-    func upsertPhotos(_ records: [PhotoAssetRecord]) {
+    // The queue and the page contents commit together. Only a drained queue
+    // can mark a snapshot complete or retire photos from a prior snapshot.
+    private func statement(_ sql: String, _ values: [String] = []) throws -> OpaquePointer {
+        var ptr: OpaquePointer?
+        guard let db, sqlite3_prepare_v2(db, sql, -1, &ptr, nil) == SQLITE_OK, let s = ptr else {
+            throw DriveError("相册数据库不可用")
+        }
+        for (i, value) in values.enumerated() {
+            sqlite3_bind_text(s, Int32(i+1), value, -1, SQLITE_TRANSIENT_IOS)
+        }
+        return s
+    }
+
+    private func execute(_ sql: String, _ values: [String] = []) throws {
+        let s = try statement(sql, values)
+        defer { sqlite3_finalize(s) }
+        guard sqlite3_step(s) == SQLITE_DONE else { throw DriveError("相册索引写入失败，请检查可用空间") }
+    }
+
+    private func atomic(_ body: () throws -> Void) throws {
+        try execute("BEGIN IMMEDIATE")
+        do {
+            try body()
+            try Task.checkCancellation()
+            try execute("COMMIT")
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+
+    func beginAlbum(site: String, root: String, refresh: Bool) throws -> String {
+        let query = try statement("SELECT run,finished FROM photo_runs WHERE site=? AND root=?", [site, root])
+        let state = sqlite3_step(query)
+        let run = readStr(query, 0)
+        let done = sqlite3_column_double(query, 1)
+        sqlite3_finalize(query)
+        guard state == SQLITE_ROW || state == SQLITE_DONE else { throw DriveError("无法读取相册进度") }
+        if let run, !refresh, done == 0 || Date().timeIntervalSince1970 - done < 86400 { return run }
+        let next = UUID().uuidString
+        try atomic {
+            if let run { try clearRun(run) }
+            try execute("INSERT OR REPLACE INTO photo_runs VALUES(?,?,?,0,0)", [site, root, next])
+            try execute("INSERT INTO photo_queue(run,path) VALUES(?,?)", [next,root])
+        }
+        return next
+    }
+
+    private func clearRun(_ run: String) throws {
+        for table in ["photo_queue","photo_seen","photo_pages"] {
+            try execute("DELETE FROM \(table) WHERE run=?", [run])
+        }
+    }
+
+    struct Job: Sendable {
+        let run: String
+        let path: String
+        let page: Int
+        let received: Int
+        let pages: Int
+    }
+
+    func nextAlbum(_ run: String) throws -> Job? {
+        let q = try statement("""
+        SELECT q.path,q.page,q.received,r.pages FROM photo_queue q JOIN photo_runs r ON q.run=r.run
+        WHERE q.run=? AND q.page>0 ORDER BY q.rowid LIMIT 1
+        """, [run])
+        defer { sqlite3_finalize(q) }
+        let status = sqlite3_step(q)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW, let path = readStr(q, 0) else { throw DriveError("读取相册任务失败") }
+        return Job(run:run, path:path, page:Int(sqlite3_column_int(q,1)),
+                   received:Int(sqlite3_column_int(q,2)), pages:Int(sqlite3_column_int(q,3)))
+    }
+
+    func commitAlbum(_ job: Job, site: String, root: String, batch: Page) throws {
+        let items = batch.content ?? []
+        let count = batch.rawCount ?? items.count
+        let received = job.received + count
+        if count == 0 && received < batch.total { throw DriveError("云端返回了不完整的目录页") }
+        let more = count > 0 && (batch.total <= 0 || received < batch.total)
+        let signature = Data(SHA256.hash(data: Data(items.map(\.id).joined(separator: "\u{0}").utf8))).base64EncodedString()
+        try atomic {
+            try execute("UPDATE photo_queue SET page=?,received=? WHERE run=? AND path=? AND page=?",
+                        [String(more ? job.page+1 : 0),String(received),job.run,job.path,String(job.page)])
+            guard sqlite3_changes(db) == 1 else { throw CancellationError() }
+            try execute("INSERT OR IGNORE INTO photo_pages VALUES(?,?,?)", [job.run,job.path,signature])
+            guard sqlite3_changes(db) == 1 else { throw DriveError("云端重复返回同一页，已保留进度") }
+            var records: [PhotoAssetRecord] = []
+            for entry in items {
+                if entry.is_dir {
+                    if !entry.name.hasPrefix(".") && !["@eadir","#recycle"].contains(entry.name.lowercased()) {
+                        try execute("INSERT OR IGNORE INTO photo_queue(run,path) VALUES(?,?)", [job.run,entry.id])
+                    }
+                } else if entry.photo || entry.video {
+                    let id = "\(site)::\(entry.id)"
+                    let kind = entry.photo ? "photo" : (entry.ext == "mov" && (1...18*1024*1024).contains(entry.size) ? "motion" : "video")
+                    try execute("INSERT OR REPLACE INTO photo_seen VALUES(?,?,?,?)",[job.run,id,entry.stem,kind])
+                    records.append(PhotoAssetRecord(id:id,siteID:site,sourcePath:root,remotePath:entry.id,
+                        parentDir:entry.folder,name:entry.name,size:entry.size,isVideo:entry.video,isLivePhoto:false,
+                        takenAt:entry.bestCaptureDate,modified:entry.modified,sign:entry.sign,thumb:entry.thumb,
+                        pairedVideoPath:nil,pairedVideoSign:nil,isFavorite:false,exif:ExifInfo()))
+                }
+            }
+            try upsertPhotos(records)
+            try execute("UPDATE photo_runs SET pages=pages+1 WHERE run=?", [job.run])
+            if try nextAlbum(job.run) == nil {
+                // Pair Live Photos even when the two halves arrived on different pages.
+                try execute("""
+                UPDATE photo_assets AS a SET (is_live,paired_video_path,paired_video_sign)=
+                  (SELECT 1,v.remote_path,v.sign FROM photo_seen p JOIN photo_seen m
+                    ON m.run=p.run AND m.stem=p.stem AND m.kind='motion'
+                    JOIN photo_assets v ON v.id=m.id
+                    WHERE p.run=? AND p.id=a.id LIMIT 1)
+                WHERE a.id IN (SELECT p.id FROM photo_seen p JOIN photo_seen m
+                    ON p.run=m.run AND p.stem=m.stem AND m.kind='motion' WHERE p.run=? AND p.kind='photo')
+                """,[job.run,job.run])
+                try execute("""
+                DELETE FROM photo_assets WHERE site_id=? AND source_path=? AND (id NOT IN
+                  (SELECT id FROM photo_seen WHERE run=?) OR id IN
+                  (SELECT m.id FROM photo_seen m JOIN photo_seen p ON p.run=m.run AND p.stem=m.stem AND p.kind='photo'
+                     WHERE m.run=? AND m.kind='motion'))
+                """,[site,root,job.run,job.run])
+                try execute("UPDATE photo_runs SET finished=? WHERE run=?", [String(Date().timeIntervalSince1970),job.run])
+                try clearRun(job.run)
+            }
+        }
+    }
+
+    private func upsertPhotos(_ records: [PhotoAssetRecord]) throws {
         guard let db, !records.isEmpty else { return }
-        Self.exec(db, "BEGIN IMMEDIATE TRANSACTION;")
+
         let sql = """
         INSERT INTO photo_assets (
             id, site_id, source_path, remote_path, parent_dir, name, size,
@@ -132,13 +267,13 @@ actor MobileDatabase {
             size = excluded.size,
             is_video = excluded.is_video,
             is_live = excluded.is_live,
-            taken_at = CASE WHEN excluded.taken_at > 0 THEN excluded.taken_at ELSE photo_assets.taken_at END,
+            taken_at = CASE WHEN photo_assets.modified IS excluded.modified AND photo_assets.size = excluded.size THEN photo_assets.taken_at ELSE excluded.taken_at END,
             modified = excluded.modified,
             sign = COALESCE(excluded.sign, photo_assets.sign),
             thumb = COALESCE(excluded.thumb, photo_assets.thumb),
-            paired_video_path = COALESCE(excluded.paired_video_path, photo_assets.paired_video_path),
-            paired_video_sign = COALESCE(excluded.paired_video_sign, photo_assets.paired_video_sign),
-            exif_json = COALESCE(excluded.exif_json, photo_assets.exif_json);
+            paired_video_path = excluded.paired_video_path,
+            paired_video_sign = excluded.paired_video_sign,
+            exif_json = CASE WHEN photo_assets.modified IS excluded.modified AND photo_assets.size = excluded.size THEN photo_assets.exif_json ELSE excluded.exif_json END;
         """
         var stmt: OpaquePointer?
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
@@ -167,10 +302,9 @@ actor MobileDatabase {
                 } else {
                     sqlite3_bind_null(s, 17)
                 }
-                sqlite3_step(s)
+                guard sqlite3_step(s) == SQLITE_DONE else { throw DriveError("相册记录写入失败") }
             }
-        }
-        Self.exec(db, "COMMIT;")
+        } else { throw DriveError("无法准备相册索引") }
     }
 
     func updatePhotoExif(id: String, exif: ExifInfo) {
@@ -191,7 +325,7 @@ actor MobileDatabase {
         sqlite3_step(s)
     }
 
-    func loadPhotos(siteID: String, sourcePath: String, limit: Int = 20000) -> [PhotoAssetRecord] {
+    func loadPhotos(siteID: String, sourcePath: String, limit: Int = -1) -> [PhotoAssetRecord] {
         guard let db else { return [] }
         let sql = """
         SELECT id, site_id, source_path, remote_path, parent_dir, name, size,
@@ -199,7 +333,7 @@ actor MobileDatabase {
                paired_video_path, paired_video_sign, is_favorite, exif_json
         FROM photo_assets
         WHERE site_id=?1 AND source_path=?2
-        ORDER BY taken_at DESC
+        ORDER BY taken_at DESC,id
         LIMIT ?3;
         """
         var stmt: OpaquePointer?
@@ -265,7 +399,7 @@ actor MobileDatabase {
 
     func clearAllIndexes() {
         guard let db else { return }
-        Self.exec(db, "DELETE FROM dir_cache; DELETE FROM photo_assets; VACUUM;")
+        Self.exec(db, "DELETE FROM dir_cache; DELETE FROM photo_assets; DELETE FROM photo_runs; DELETE FROM photo_queue; DELETE FROM photo_pages; DELETE FROM photo_seen; VACUUM;")
     }
 
     // MARK: - Bounded LRU Disk Thumbnail Cache

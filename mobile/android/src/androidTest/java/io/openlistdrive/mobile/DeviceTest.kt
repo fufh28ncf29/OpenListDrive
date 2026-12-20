@@ -37,6 +37,7 @@ class DeviceTest {
     private val context = instrumentation.targetContext
     private val requests = AtomicInteger()
     private val movie by lazy { instrumentation.context.assets.open("fixture.mp4").use { it.readBytes() } }
+    private val mkv by lazy { instrumentation.context.assets.open("fixture.mkv").use { it.readBytes() } }
     private val image by lazy {
         ByteArrayOutputStream().also { output ->
             Bitmap.createBitmap(120, 120, Bitmap.Config.ARGB_8888).apply {
@@ -54,6 +55,13 @@ class DeviceTest {
         override fun dispatch(request: RecordedRequest): MockResponse {
             val url = request.path.orEmpty()
             if (url.startsWith("/p/")) {
+                if (".mkv" in url) {
+                    val offset = request.getHeader("Range")?.substringAfter("bytes=")?.substringBefore("-")?.toIntOrNull() ?: 0
+                    if (offset !in mkv.indices) return MockResponse().setResponseCode(416)
+                    val reply = MockResponse().setHeader("Content-Type","video/x-matroska").setHeader("Accept-Ranges","bytes")
+                    if (request.getHeader("Range") != null) reply.setResponseCode(206).setHeader("Content-Range","bytes $offset-${mkv.size-1}/${mkv.size}")
+                    return reply.setBody(Buffer().write(mkv,offset,mkv.size-offset))
+                }
                 val video = ".mp4" in url
                 return MockResponse().setHeader("Content-Type", if (video) "video/mp4" else "image/jpeg")
                     .setBody(Buffer().write(if (video) movie else image))
@@ -66,7 +74,7 @@ class DeviceTest {
             var total = 0
             if (path != "/") requests.incrementAndGet()
             when (path) {
-                "/" -> entries.put(file("demo.mp4"))
+                "/" -> entries.put(file("demo.mp4")).put(file("other.mkv"))
                 "/album" -> {
                     repeat(35) { entries.put(file("folder-$it", true)) }
                     entries.put(file("large", true))
@@ -136,11 +144,16 @@ class DeviceTest {
             context.getSharedPreferences("drive", 0).edit().putString("source", "/album").commit()
             device.setOrientationNatural()
             ActivityScenario.launch(MainActivity::class.java).use {
+              try {
                 device.wait(Until.findObject(By.textContains("demo.mp4")), 20000)?.click() ?: fail("root listing absent")
                 device.wait(Until.findObject(By.desc("横屏全屏")), 20000)?.click() ?: fail("fullscreen control absent")
                 checkFullscreen()
-                device.pressBack()
-                device.wait(Until.findObject(By.text("时光")), 15000)?.click() ?: fail("album tab absent")
+                device.wait(Until.findObject(By.desc("关闭")),5000)?.click() ?: device.pressBack()
+                device.wait(Until.findObject(By.textContains("other.mkv")), 20000)?.click() ?: fail("MKV absent")
+                assertTrue("VLC did not advance MKV", device.wait(Until.hasObject(By.textMatches("00:0[1-9]")), 30000))
+                android.util.Log.i("DriveCheck","MKV advanced on VLC")
+                device.wait(Until.findObject(By.desc("关闭")),5000)?.click() ?: device.pressBack()
+                (device.wait(Until.findObject(By.descContains("时光")), 6000) ?: device.wait(Until.findObject(By.textContains("时光")), 6000))?.click() ?: fail("album tab absent")
                 assertTrue("requests=${requests.get()}", device.wait(Until.hasObject(By.textContains("索引完成 · 187 项")), 60000))
                 assertEquals(41, requests.get())
                 android.util.Log.i("DriveCheck", "Read 41 pages, 187 images in actual album UI")
@@ -151,6 +164,13 @@ class DeviceTest {
                 device.swipe(w * 9 / 10, y, w / 10, y, 20)
                 assertTrue("swipe failed", device.wait(Until.hasObject(By.text("2 / 187")), 5000))
                 device.pressBack()
+              } catch (error: Throwable) {
+                val xml = ByteArrayOutputStream()
+                device.dumpWindowHierarchy(xml)
+                val fields = Regex("""(?:text|content-desc)="([^"]+)"""").findAll(xml.toString()).map { it.groupValues[1] }.take(45).toList()
+                android.util.Log.i("DriveCheck", "Screen at failure: $fields")
+                throw error
+              }
             }
         } finally {
             device.unfreezeRotation()

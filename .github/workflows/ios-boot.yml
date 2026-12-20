@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: ['mobile/**']
-    paths: ['tests/ios-boot/**', '.github/workflows/ios-boot.yml', 'mobile/ios/Core/**', 'mobile/ios/Server.swift']
+    paths: ['tests/ios-boot/**', '.github/workflows/ios-boot.yml', 'mobile/ios/Core/**', 'mobile/ios/Server.swift', 'mobile/ios/CompatibleVideo.swift']
 permissions:
   contents: read
 concurrency:
@@ -49,14 +49,14 @@ jobs:
           path: core
           key: ${{ steps.sim.outputs.cache-primary-key }}
       - name: Compile and sign the simulator app and embedded DriveEngine
-        timeout-minutes: 6
+        timeout-minutes: 10
         run: bash tests/ios-boot/run.sh
       - name: Boot iPhone simulator and install
-        timeout-minutes: 5
+        timeout-minutes: 9
         run: bash tests/ios-boot/launch.sh install
       - name: Cold start and authenticated loopback request
-        timeout-minutes: 3
+        timeout-minutes: 7
         run: bash tests/ios-boot/launch.sh first
       - name: Restart against existing data and authenticate
-        timeout-minutes: 3
+        timeout-minutes: 7
         run: bash tests/ios-boot/launch.sh restart

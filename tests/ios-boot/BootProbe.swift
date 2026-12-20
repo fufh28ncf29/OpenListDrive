@@ -4,11 +4,12 @@ import SwiftUI
 // loader and DriveEngine interface. Never print token, HTTP body or config.
 @main
 struct BootProbe: App {
+    @StateObject private var session = VLCSession()
     init() { MobileDiagnostics.shared.installHandlersAndCheckPreviousSession() }
 
     var body: some Scene {
         WindowGroup {
-            Text("Local startup probe").task {
+            VLCSurface(surface: session.surface).task {
                 do {
                     let drive = try await Server.shared.connectLocal()
                     guard drive.base.host == "127.0.0.1", !drive.token.isEmpty else { return }
@@ -23,6 +24,16 @@ struct BootProbe: App {
                           profile["username"] as? String == "admin" else { return }
                     let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                     guard FileManager.default.fileExists(atPath: dir.appendingPathComponent("OpenList/data.db").path) else { return }
+                    guard let media = Bundle.main.url(forResource:"sample",withExtension:"avi") else { return }
+                    session.start(media)
+                    defer { session.stop() }
+                    for _ in 0..<100 {
+                        try await Task.sleep(for: .milliseconds(150))
+                        session.update()
+                        if session.position > 0.3 { break }
+                    }
+                    guard session.position > 0.3 else { MobileDiagnostics.shared.phase("AVI playback failed"); return }
+                    MobileDiagnostics.shared.phase("VLC AVI playback clock advanced")
                     try "ready".write(to: dir.appendingPathComponent("probe.ok"), atomically: true, encoding: .utf8)
                 } catch {
                     MobileDiagnostics.shared.error("BootProbe", "startup or HTTP failure")

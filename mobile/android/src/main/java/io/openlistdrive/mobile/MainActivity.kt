@@ -130,7 +130,7 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         activeDrive?.clearMemCache()
-        Thread { Core.flush() }.start()
+        if (activeDrive?.isLocal == true) Thread { Core.flush() }.start()
     }
 }
 
