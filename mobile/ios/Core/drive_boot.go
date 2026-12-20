@@ -11,6 +11,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync/atomic"
+	"sync"
 
 	"github.com/OpenListTeam/OpenList/v4/cmd/flags"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
@@ -23,9 +24,13 @@ type driveProgress struct {
 	cb     LogCallback
 	last   atomic.Value
 	active atomic.Bool
+	mu sync.Mutex
 }
 
 func (h *driveProgress) mark(step string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cb == nil { return }
 	h.last.Store(step)
 	h.cb.OnLog(-1, 0, step)
 }
@@ -80,7 +85,9 @@ func driveGuard(cb LogCallback, run func() error) (err error) {
 	}
 	defer func() {
 		h.active.Store(false)
+		h.mu.Lock()
 		h.cb = nil
+		h.mu.Unlock()
 		if p := recover(); p != nil {
 			err = fmt.Errorf("OpenList 初始化中止（%v）", h.last.Load())
 		}
