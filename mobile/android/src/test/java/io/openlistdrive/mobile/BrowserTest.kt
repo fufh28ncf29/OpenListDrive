@@ -4,6 +4,31 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BrowserTest {
+    @Test fun albumTicksPreserveLargeSnapshotsUntilEnoughPagesChange() {
+        assertTrue(shouldRefreshTimeline(0, 1, 35))
+        assertFalse(shouldRefreshTimeline(10, 34, 50000))
+        assertTrue(shouldRefreshTimeline(10, 135, 50000))
+        assertTrue(shouldRefreshTimeline(101, 1, 50000))
+    }
+
+    @Test fun sharedThumbnailBudgetCountsReplacementsAndEvictsOldest() {
+        val dir = java.nio.file.Files.createTempDirectory("thumb-test").toFile()
+        try {
+            val a = dir.resolve("a")
+            val b = dir.resolve("b")
+            ThumbnailBudget.write(a, 100) { it.write(ByteArray(60)) }
+            ThumbnailBudget.write(a, 100) { it.write(ByteArray(40)) }
+            a.setLastModified(1000)
+            ThumbnailBudget.write(b, 100) { it.write(ByteArray(60)) }
+            assertTrue(a.exists() && b.exists())
+            ThumbnailBudget.write(b, 100) { it.write(ByteArray(70)) }
+            assertFalse(a.exists())
+            assertEquals(70L, b.length())
+            ThumbnailBudget.clear(dir)
+            assertEquals(0, dir.listFiles()!!.size)
+        } finally { dir.deleteRecursively() }
+    }
+
     @Test fun mixedOrientationKeepsAspectAndFillsRow() {
         val ratios = listOf(.5f, 1f, 2f)
         val h = photoRowHeight(354f, 3, ratios)

@@ -291,3 +291,43 @@ struct RemoteThumbImage: View {
         }
     }
 }
+
+// Keep search inside the detail column. A navigation-bar search item may move
+// between the tab bar and sidebar as iPad windows change size.
+struct DriveSearchField: View {
+    @Binding var text: String
+    let prompt: String
+    var submit: () -> Void = {}
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+                .onTapGesture { focused = true }
+            TextField(prompt, text: $text)
+                .textFieldStyle(.plain)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .focused($focused)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+                .simultaneousGesture(TapGesture().onEnded { focused = true })
+                .accessibilityLabel(prompt)
+                .submitLabel(.search)
+                .onSubmit { focused = false; submit() }
+            if !text.isEmpty {
+                Button { text = ""; focused = true } label: {
+                    Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("清空搜索")
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.leading, 12)
+        .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 13))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 4)
+        .background(.regularMaterial)
+    }
+}

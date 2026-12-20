@@ -386,7 +386,7 @@ struct Page: Decodable, Sendable {
 struct Reply: Decodable { let code: Int; let message: String?; let data: Page? }
 struct LoginData: Decodable { let token: String? }
 struct LoginReply: Decodable { let code: Int; let message: String?; let data: LoginData? }
-struct SearchPage: Decodable { let content: [SearchItem]? }
+struct SearchPage: Decodable { let content: [SearchItem]?; let total: Int? }
 struct SearchItem: Decodable { let parent: String; let name: String; let is_dir: Bool; let size: Int64 }
 struct SearchReply: Decodable { let code: Int; let message: String?; let data: SearchPage? }
 struct GetItemReply: Decodable { let code: Int; let message: String?; let data: Entry? }
@@ -479,18 +479,19 @@ struct Drive: Sendable {
         return item
     }
 
-    func search(parent: String, keywords: String) async throws -> [Entry] {
+    func search(parent: String, keywords: String, page: Int) async throws -> (items: [Entry], total: Int?) {
         var r = URLRequest(url: base.appendingPathComponent("api/fs/search"))
         r.httpMethod = "POST"
         if !token.isEmpty { r.setValue(token, forHTTPHeaderField: "Authorization") }
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        r.httpBody = try JSONSerialization.data(withJSONObject: ["parent": parent, "keywords": keywords, "scope": 0, "page": 1, "per_page": 100, "password": ""])
+        r.httpBody = try JSONSerialization.data(withJSONObject: ["parent": parent, "keywords": keywords, "scope": 0, "page": page, "per_page": 100, "password": ""])
         let (bytes, _) = try await activeSession.data(for: r)
         let res = try JSONDecoder().decode(SearchReply.self, from: bytes)
         guard res.code == 200 else { throw DriveError(res.message ?? "搜索失败") }
-        return (res.data?.content ?? []).map {
+        let items = (res.data?.content ?? []).map {
             Entry(name: $0.name, is_dir: $0.is_dir, size: $0.size, modified: nil, sign: nil, thumb: nil, folder: $0.parent.isEmpty ? "/" : $0.parent, provider: nil)
         }
+        return (items, res.data?.total)
     }
 
     private struct GenericReply: Decodable { let code: Int; let message: String? }
@@ -666,7 +667,7 @@ struct DriveWindowLayout {
     let width: CGFloat
     let height: CGFloat
     let tablet: Bool
-    var sidebar: Bool { min(width, height) >= 520 && width >= (tablet ? 820 : 760) }
+    var sidebar: Bool { tablet ? width >= 820 : (width >= 760 && height >= 520) }
     var photoDensity: Int {
         if width < 360 { return 3 }
         return min(8, max(4, Int(width / (tablet ? 112 : 104))))
@@ -679,4 +680,111 @@ func photoRowSize(width: CGFloat, density: Int, ratios: [CGFloat], gap: CGFloat)
     let usable = max(1, width - gap * CGFloat(max(0, ratios.count - 1)))
     let fit = usable / max(0.1, ratios.reduce(0, +))
     return ratios.count == density ? fit : min(fit, width * 1.28 / CGFloat(max(1,density)))
+}
+
+enum PhotoTimelineGranularity: String, CaseIterable, Identifiable, Sendable {
+    case day = "按日"
+    case month = "按月"
+    case year = "按年"
+    var id: String { rawValue }
+}
+
+enum PhotoBrowseMode: String, CaseIterable, Identifiable, Sendable {
+    case timeline = "时间轴"
+    case folders = "文件夹"
+    var id: String { rawValue }
+}
+
+enum PhotoFilterKind: String, CaseIterable, Identifiable, Sendable {
+    case all = "全部"
+    case photos = "照片"
+    case videos = "视频"
+    case live = "实况"
+    case favorites = "收藏"
+    var id: String { rawValue }
+}
+
+// Group lightweight offsets, not copies of every photo. The snapshot retains
+// its own immutable array so a concurrent scan cannot invalidate row indices.
+struct AlbumQuery: Equatable, Sendable {
+    let revision: Int
+    let filter: PhotoFilterKind
+    let mode: PhotoBrowseMode
+    let period: PhotoTimelineGranularity
+    let folder: String?
+    let text: String
+}
+
+struct AlbumPresentation: Sendable {
+    struct Section: Sendable {
+        let key: String
+        let title: String
+        var indices: [Int]
+    }
+    struct Folder: Sendable {
+        let folder: String
+        var count: Int
+        let cover: PhotoAssetRecord
+    }
+    var assets: [PhotoAssetRecord] = []
+    var sections: [Section] = []
+    var folders: [Folder] = []
+    var count = 0
+
+    func viewerItems() -> [PhotoAssetRecord] {
+        if count == assets.count, !sections.isEmpty {
+            var offset = 0
+            if sections.allSatisfy({ section in
+                defer { offset += section.indices.count }
+                return section.indices.first == offset && section.indices.last == offset + section.indices.count - 1
+            }) { return assets }
+        }
+        return sections.flatMap { section in section.indices.map { assets[$0] } }
+    }
+
+    static func build(_ rows: [PhotoAssetRecord], _ q: AlbumQuery) async -> Self {
+        let needle = q.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cal = Calendar(identifier: .gregorian)
+        var result = Self(assets: rows)
+        var folders: [String: Folder] = [:]
+        var days: [Int: [Int]] = [:]
+        for (i, item) in rows.enumerated() {
+            if i % 256 == 0 && Task.isCancelled { return Self() }
+            if q.mode == .folders, let folder = q.folder, item.parentDir != folder { continue }
+            switch q.filter {
+            case .photos where item.isVideo, .videos where !item.isVideo,
+                 .live where !item.isLivePhoto, .favorites where !item.isFavorite: continue
+            default: break
+            }
+            if !needle.isEmpty && !item.name.lowercased().contains(needle)
+                && !item.parentDir.lowercased().contains(needle)
+                && !(item.exif.cameraSummary ?? "").lowercased().contains(needle) { continue }
+            result.count += 1
+            if q.mode == .folders && q.folder == nil {
+                let path = item.parentDir
+                folders[path, default: Folder(folder: path, count: 0, cover: item)].count += 1
+                continue
+            }
+            let date = item.exif.takenAt ?? item.takenAt
+            var key = 0
+            if date.timeIntervalSince1970 > 0 {
+                let c = cal.dateComponents([.year,.month,.day], from: date)
+                key = (c.year ?? 0) * 10000
+                if q.period != .year { key += (c.month ?? 0) * 100 }
+                if q.period == .day { key += c.day ?? 0 }
+            }
+            days[key, default: []].append(i)
+        }
+        result.folders = folders.values.sorted { $0.folder < $1.folder }
+        result.sections = days.keys.sorted(by: >).map { number in
+            let y = number / 10000, m = number / 100 % 100, d = number % 100
+            var key = String(format: "%04d", y)
+            var title = "\(y)年"
+            if m != 0 { key += String(format: "-%02d", m); title += "\(m)月" }
+            if d != 0 { key += String(format: "-%02d", d); title += "\(d)日" }
+            if number == 0 { key = "0000-00-00"; title = "未知日期" }
+            return Section(key: key, title: title, indices: days[number] ?? [])
+        }
+        return result
+    }
 }

@@ -1058,15 +1058,30 @@ private fun PhotosScreen(
     var revision by remember { mutableIntStateOf(0) }
     var loaded by remember { mutableStateOf(false) }
 
-    LaunchedEffect(drive, albumRoot, filterMode, revision, loaded) {
+    var snapshotPage by remember(drive, albumRoot, filterMode) { mutableIntStateOf(-1) }
+    LaunchedEffect(drive, albumRoot, filterMode, revision, loaded, busy) {
         if (loaded) try {
-            timeline = withContext(Dispatchers.IO) { db.timeline(filterMode) }
+            val prior = timeline
+            val start = snapshotPage
+            val scanning = busy
+            val mode = filterMode
+            val next = withContext(Dispatchers.IO) {
+                if (!scanning || prior == null || start < 0 || prior.slots.isEmpty()) db.timeline(mode)
+                else {
+                    val status = db.progress(prior)
+                    if (shouldRefreshTimeline(start, status.pages, prior.slots.size)) db.timeline(mode)
+                    else status
+                }
+            }
+            if (next.slots !== prior?.slots) snapshotPage = next.pages
+            timeline = next
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { problem = "索引读取失败，可在设置中清理后重建" }
     }
     LaunchedEffect(drive, albumRoot, paused, restart, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             problem = null
+            snapshotPage = -1
             try {
                 val forceRefresh = refreshRequested
                 val retry = retryRequested

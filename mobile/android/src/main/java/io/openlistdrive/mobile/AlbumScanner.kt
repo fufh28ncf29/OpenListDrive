@@ -77,3 +77,8 @@ internal fun photoRowHeight(width: Float, density: Int, ratios: List<Float>): Fl
     val fitted = (width - 2f * (ratios.size - 1)) / ratios.sum().coerceAtLeast(0.1f)
     return if (ratios.size == density) fitted else minOf(fitted, width / density * 1.28f)
 }
+
+// Expand the refresh interval for large libraries. Completion/pause always
+// publishes a full snapshot, regardless of how many pages have changed.
+internal fun shouldRefreshTimeline(snapshotPage: Int, page: Int, count: Int): Boolean =
+    page < snapshotPage || page - snapshotPage >= (count / 400).coerceIn(1, 200)

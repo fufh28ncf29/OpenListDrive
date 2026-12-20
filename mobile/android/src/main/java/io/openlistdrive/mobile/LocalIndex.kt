@@ -235,10 +235,17 @@ internal class LocalIndex private constructor(context: Context, private val scop
             if (slots.isNotEmpty()) groups.add(DayGroup(date, start, slots.size - start))
             slots
         }
-        return db.rawQuery("SELECT pages,(SELECT COUNT(*) FROM jobs WHERE page<0),(SELECT COUNT(*) FROM jobs WHERE page>0) FROM scan", null).use {
-            if (it.moveToFirst()) Timeline(ids, groups, it.getInt(0), it.getInt(1), it.getInt(2) != 0, it.getInt(2))
-            else Timeline(ids, groups, 0, 0, false)
-        }
+        return progress(Timeline(ids, groups, 0, 0, false))
+    }
+
+    // Progress ticks need queue counters, not another full ordered album cursor.
+    fun progress(previous: Timeline): Timeline = readableDatabase.rawQuery(
+        "SELECT pages,(SELECT COUNT(*) FROM jobs WHERE page<0),(SELECT COUNT(*) FROM jobs WHERE page>0) FROM scan",
+        null
+    ).use {
+        if (it.moveToFirst()) previous.copy(pages=it.getInt(0), failed=it.getInt(1),
+            more=it.getInt(2) != 0, waiting=it.getInt(2))
+        else previous
     }
 
     private val reads = kotlinx.coroutines.sync.Semaphore(2)

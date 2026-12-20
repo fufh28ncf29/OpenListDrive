@@ -507,7 +507,7 @@ class Drive(
     }
 
     fun clearDiskThumbCache() {
-        thumbsDir.listFiles()?.forEach { it.delete() }
+        ThumbnailBudget.clear(thumbsDir)
         memCache.evictAll()
     }
 
@@ -838,25 +838,52 @@ class Drive(
             if (!large) {
                 memCache.put(fullKey, oriented)
                 runCatching {
-                    FileOutputStream(diskFile(fullKey)).use { out ->
-                        oriented.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                    val encoded = java.io.ByteArrayOutputStream()
+                    if (oriented.compress(Bitmap.CompressFormat.JPEG, 80, encoded)) {
+                        ThumbnailBudget.write(diskFile(fullKey), budgetMB * 1024L * 1024L) {
+                            encoded.writeTo(it)
+                        }
                     }
-                    trimDiskThumbs(budgetMB * 1024L * 1024L)
                 }
             }
             oriented
         }
     }
 
-    private fun trimDiskThumbs(maxBytes: Long) {
-        val files = thumbsDir.listFiles() ?: return
-        var total = files.sumOf { it.length() }
-        if (total <= maxBytes) return
-        val target = (maxBytes * 0.80).toLong()
-        for (f in files.sortedBy { it.lastModified() }) {
-            total -= f.length()
-            f.delete()
-            if (total <= target) break
+}
+
+// All sites share one on-disk budget. Serialize atomic replacements and
+// accounting across Drive instances, but leave image encoding outside the lock.
+internal object ThumbnailBudget {
+    private var directory: File? = null
+    private var bytes: Long? = null
+
+    @Synchronized fun clear(dir: File) {
+        bytes = null
+        dir.listFiles()?.forEach { it.delete() }
+    }
+
+    @Synchronized fun write(file: File, limit: Long, encode: (FileOutputStream) -> Unit) {
+        val dir = requireNotNull(file.parentFile)
+        if (directory != dir) { directory = dir; bytes = null }
+        val previous = file.length()
+        val temp = File.createTempFile("thumb", ".part", dir)
+        try {
+            FileOutputStream(temp).use(encode)
+            if (!temp.renameTo(file)) return
+        } finally { temp.delete() }
+        val total = bytes?.let { (it - previous + file.length()).coerceAtLeast(0L) }
+        if (total != null && total <= limit) { bytes = total; return }
+        bytes = null
+        val files = dir.listFiles() ?: return
+        var actual = files.sumOf { it.length() }
+        if (actual > limit) {
+            for (f in files.sortedBy { it.lastModified() }) {
+                val size = f.length()
+                if (f.delete()) actual -= size
+                if (actual <= limit * 4 / 5) break
+            }
         }
+        bytes = actual
     }
 }

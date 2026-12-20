@@ -1,28 +1,6 @@
 import SwiftUI
 import UIKit
 
-enum PhotoTimelineGranularity: String, CaseIterable, Identifiable {
-    case day = "按日"
-    case month = "按月"
-    case year = "按年"
-    var id: String { rawValue }
-}
-
-enum PhotoBrowseMode: String, CaseIterable, Identifiable {
-    case timeline = "时间轴"
-    case folders = "文件夹"
-    var id: String { rawValue }
-}
-
-enum PhotoFilterKind: String, CaseIterable, Identifiable {
-    case all = "全部"
-    case photos = "照片"
-    case videos = "视频"
-    case live = "实况"
-    case favorites = "收藏"
-    var id: String { rawValue }
-}
-
 /// Synology Photos / Apple Photos inspired Cloud Timeline for iOS:
 /// - True pinch-to-zoom column density (1 / 2 / 3 / 4 / 5 columns) with haptics
 /// - Day / Month / Year granularity + Timeline / Folder mode toggle
@@ -62,63 +40,11 @@ struct PhotosView: View {
         let index: Int
     }
 
-    private var filteredAssets: [PhotoAssetRecord] {
-        if filterKind == .all && searchText.isEmpty && (browseMode == .timeline || activeFolderPath == nil) { return assets }
-        return assets.filter { a in
-            if let folder = activeFolderPath, browseMode == .folders, a.parentDir != folder {
-                return false
-            }
-            switch filterKind {
-            case .all: break
-            case .photos: if a.isVideo { return false }
-            case .videos: if !a.isVideo { return false }
-            case .live: if !a.isLivePhoto { return false }
-            case .favorites: if !a.isFavorite { return false }
-            }
-            if !searchText.isEmpty {
-                let q = searchText.lowercased()
-                let hitName = a.name.lowercased().contains(q)
-                let hitCam = (a.exif.cameraSummary ?? "").lowercased().contains(q)
-                let hitFolder = a.parentDir.lowercased().contains(q)
-                if !hitName && !hitCam && !hitFolder { return false }
-            }
-            return true
-        }
-    }
-
-    private var timelineSections: [(key: String, title: String, items: [PhotoAssetRecord])] {
-        let cal = Calendar(identifier: .gregorian)
-        let groups = Dictionary(grouping: filteredAssets) { record -> String in
-            let d = record.exif.takenAt ?? record.takenAt
-            guard d.timeIntervalSince1970 > 0 else { return "0000-00-00" }
-            let c = cal.dateComponents([.year, .month, .day], from: d)
-            let y = c.year ?? 0, m = c.month ?? 0, da = c.day ?? 0
-            switch granularity {
-            case .year: return String(format: "%04d", y)
-            case .month: return String(format: "%04d-%02d", y, m)
-            case .day: return String(format: "%04d-%02d-%02d", y, m, da)
-            }
-        }
-        return groups.keys.sorted(by: >).map { k in
-            let list = groups[k] ?? []
-            let title: String
-            if k == "0000-00-00" { title = "未知日期" }
-            else {
-                let parts = k.split(separator: "-")
-                if parts.count == 3 { title = "\(parts[0])年\(Int(parts[1]) ?? 0)月\(Int(parts[2]) ?? 0)日" }
-                else if parts.count == 2 { title = "\(parts[0])年\(Int(parts[1]) ?? 0)月" }
-                else { title = "\(k)年" }
-            }
-            return (k, title, list)
-        }
-    }
-
-    private var folderGroups: [(folder: String, count: Int, cover: PhotoAssetRecord)] {
-        let grouped = Dictionary(grouping: assets, by: \.parentDir)
-        return grouped.keys.sorted().compactMap { key in
-            guard let list = grouped[key], let first = list.first else { return nil }
-            return (key, list.count, first)
-        }
+    @State private var revision = 0
+    @State private var presentation = AlbumPresentation()
+    private var query: AlbumQuery {
+        AlbumQuery(revision: revision, filter: filterKind, mode: browseMode,
+                   period: granularity, folder: activeFolderPath, text: searchText)
     }
 
     var body: some View {
@@ -129,7 +55,7 @@ struct PhotosView: View {
                 if albumRoot.isEmpty {
                     emptyUnconfiguredView
                 } else {
-                    let sections = timelineSections
+                    let sections = presentation.sections
                     ScrollViewReader { proxy in
                         ZStack(alignment: .trailing) {
                             ScrollView {
@@ -158,14 +84,13 @@ struct PhotosView: View {
                                             .padding(.horizontal, 16)
                                         }
 
-                                        let flat = sections.flatMap(\.items)
                                         ForEach(sections, id: \.key) { section in
                                             VStack(alignment: .leading, spacing: 6) {
                                                 HStack {
                                                     Text(section.title)
                                                         .font(.headline.weight(.semibold))
                                                     Spacer()
-                                                    Text("\(section.items.count) 项")
+                                                    Text("\(section.indices.count) 项")
                                                         .font(.caption)
                                                         .foregroundStyle(.secondary)
                                                 }
@@ -175,12 +100,13 @@ struct PhotosView: View {
 
                                                 let perRow = columnCount
                                                 LazyVStack(spacing: 2) {
-                                                    ForEach(0..<((section.items.count + perRow - 1) / perRow), id: \.self) { row in
+                                                    ForEach(0..<((section.indices.count + perRow - 1) / perRow), id: \.self) { row in
                                                         let start = row * perRow
-                                                        let end = min(start + perRow, section.items.count)
-                                                        AlbumStrip(records: Array(section.items[start..<end]), width: contentWidth,
+                                                        let end = min(start + perRow, section.indices.count)
+                                                        AlbumStrip(records: section.indices[start..<end].map { presentation.assets[$0] }, width: contentWidth,
                                                                    density: perRow, drive: drive, allowFull: allowFullThumb,
                                                                    budgetMB: thumbBudgetMB) { record in
+                                                            let flat = presentation.viewerItems()
                                                             if let idx = flat.firstIndex(where: { $0.id == record.id }) {
                                                                 viewerSelection = ViewerLaunch(items: flat, index: idx)
                                                             }
@@ -255,7 +181,9 @@ struct PhotosView: View {
                 }
             }
             .navigationTitle("时光相册")
-            .searchable(text: $searchText, prompt: "搜索照片、相机或目录")
+            .safeAreaInset(edge: .top, spacing: 0) {
+                DriveSearchField(text: $searchText, prompt: "搜索照片、相机或目录")
+            }
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     // Column density & River/Grid selector menu
@@ -287,6 +215,13 @@ struct PhotosView: View {
                     }
                 }
             }
+            .task(id: query) {
+                let key = query
+                if !key.text.isEmpty { try? await Task.sleep(for: .milliseconds(160)) }
+                guard !Task.isCancelled else { return }
+                let result = await AlbumPresentation.build(assets, key)
+                if !Task.isCancelled && query == key { presentation = result }
+            }
             .onAppear {
                 loadWarmCacheThenScan()
             }
@@ -310,11 +245,13 @@ struct PhotosView: View {
                     onToggleFavorite: { id, fav in
                         if let i = assets.firstIndex(where: { $0.id == id }) {
                             assets[i].isFavorite = fav
+                            revision += 1
                         }
                     },
                     onUpdateExif: { id, exif in
                         if let i = assets.firstIndex(where: { $0.id == id }) {
                             assets[i].exif = exif
+                            revision += 1
                             if let t = exif.takenAt { assets[i].takenAt = t }
                         }
                     }
@@ -363,7 +300,7 @@ struct PhotosView: View {
                         }
                         .buttonStyle(.plain)
                     }
-                    Text("· \(filteredAssets.count) 项 · \(columnCount)列(双指缩放)")
+                    Text("· \(presentation.count) 项 · \(columnCount)列(双指缩放)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .padding(.leading, 4)
@@ -389,7 +326,7 @@ struct PhotosView: View {
     private var folderGridView: some View {
         let cols = [GridItem(.adaptive(minimum: sizeClass == .regular ? 170 : 148), spacing: 12)]
         return LazyVGrid(columns: cols, spacing: 14) {
-            ForEach(folderGroups, id: \.folder) { group in
+            ForEach(presentation.folders, id: \.folder) { group in
                 Button {
                     withAnimation { activeFolderPath = group.folder }
                 } label: {
@@ -461,6 +398,8 @@ struct PhotosView: View {
     private func loadWarmCacheThenScan() {
         scanTask?.cancel()
         assets = []
+        presentation = AlbumPresentation()
+        revision += 1
         guard !albumRoot.isEmpty else { return }
         startScan(forceRefresh: false)
     }
@@ -475,24 +414,33 @@ struct PhotosView: View {
         scanProgressText = "读取本机索引"
         scanTask = Task { @MainActor in
             let db = MobileDatabase.shared
-            func publish() async throws {
-                let snapshot = await db.loadPhotos(siteID: site, sourcePath: root)
+            func publish(limit: Int = -1) async throws {
+                let snapshot = await db.loadPhotos(siteID: site, sourcePath: root, limit: limit)
                 try Task.checkCancellation()
                 guard drive.siteID == site, albumRoot == root else { throw CancellationError() }
                 assets = snapshot
+                revision += 1
             }
             do {
-                if assets.isEmpty { try await publish() }
+                if assets.isEmpty {
+                    try await publish(limit: 240)
+                    if assets.count == 240 { try await publish() }
+                }
                 try Task.checkCancellation()
                 let run = try await db.beginAlbum(site: site, root: root, refresh: forceRefresh)
                 var lastUpdate = Date()
                 var scanned = false
+                var pendingMedia = 0
                 while let job = try await db.nextAlbum(run) {
                     try Task.checkCancellation()
                     if !scanned || Date().timeIntervalSince(lastUpdate) > 4 {
-                        if scanned { try await publish() }
+                        // Refresh the visible snapshot geometrically, never on a progress tick alone.
+                        if pendingMedia >= max(500, assets.count) {
+                            try await publish()
+                            pendingMedia = 0
+                        }
                         lastUpdate = Date()
-                        scanProgressText = "已索引 \(assets.count) 项 · 正在读第 \(job.pages+1) 页"
+                        scanProgressText = "已显示 \(assets.count) 项 · 正在读第 \(job.pages+1) 页"
                     }
                     var retries = 0
                     while true {
@@ -501,6 +449,7 @@ struct PhotosView: View {
                                 refresh: forceRefresh && job.page == 1, indexing: true)
                             try Task.checkCancellation()
                             try await db.commitAlbum(job, site:site, root:root, batch:page)
+                            pendingMedia += page.content?.filter { !$0.is_dir && ($0.photo || $0.video) }.count ?? 0
                             break
                         } catch let error as URLError where [.timedOut,.networkConnectionLost,.cannotConnectToHost].contains(error.code) && retries < 2 {
                             retries += 1
@@ -508,7 +457,7 @@ struct PhotosView: View {
                             try await Task.sleep(for: .seconds(retries * 2))
                         }
                     }
-                    if !scanned && assets.isEmpty { try await publish() }
+                    if assets.isEmpty && pendingMedia > 0 { try await publish(limit: 240); pendingMedia = 0 }
                     scanned = true
                     try await Task.sleep(for: .milliseconds(25))
                 }
@@ -519,15 +468,23 @@ struct PhotosView: View {
                 guard scanned else { return }
                 MobileDiagnostics.shared.info("Photos", "scan complete count=\(assets.count)")
                 // Only enrich the latest visible candidates, then publish once.
-                var changed = false
+                var updates: [String: ExifInfo] = [:]
                 for rec in assets.lazy.filter({ !$0.isVideo && $0.exif.width == 0 && $0.exif.cameraModel == nil }).prefix(60) {
                     try Task.checkCancellation()
                     if let exif = await Images.shared.fetchExif(rec.entry, drive: drive) {
                         await db.updatePhotoExif(id: rec.id, exif: exif)
-                        changed = true
+                        updates[rec.id] = exif
                     }
                 }
-                if changed { try await publish() }
+                try Task.checkCancellation()
+                if !updates.isEmpty {
+                    for i in assets.indices {
+                        guard let info = updates[assets[i].id] else { continue }
+                        assets[i].exif = info
+                        if let date = info.takenAt { assets[i].takenAt = date }
+                    }
+                    revision += 1
+                }
             } catch is CancellationError {
                 return
             } catch {

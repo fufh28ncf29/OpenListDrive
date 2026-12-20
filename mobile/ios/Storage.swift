@@ -19,6 +19,7 @@ actor MobileDatabase {
     static let shared = MobileDatabase()
 
     private var db: OpaquePointer?
+    private var thumbBytes: Int64?
     let dbURL: URL
     let thumbsDir: URL
     let openListDir: URL
@@ -80,7 +81,11 @@ actor MobileDatabase {
                 is_favorite INTEGER NOT NULL DEFAULT 0,
                 exif_json BLOB
             );
-            CREATE INDEX IF NOT EXISTS idx_mobile_photos_timeline ON photo_assets(site_id, source_path, taken_at DESC);
+            -- CTAS migrates favorites exactly once. IDs already include the site.
+            CREATE TABLE IF NOT EXISTS photo_favorites AS SELECT id FROM photo_assets WHERE is_favorite=1;
+            CREATE UNIQUE INDEX IF NOT EXISTS favorite_key ON photo_favorites(id);
+            CREATE INDEX IF NOT EXISTS photos_by_date ON photo_assets(site_id,source_path,taken_at DESC,id);
+            DROP INDEX IF EXISTS idx_mobile_photos_timeline;
             """)
         }
     }
@@ -99,7 +104,20 @@ actor MobileDatabase {
         let entry: Entry?
     }
 
-    private func directoryPayload(site: String, entries: [Entry]) throws -> Data {
+    private struct Listing: Codable {
+        let rows: [DirectoryRow]
+        let total: Int
+        let nextPage: Int
+    }
+
+    struct CachedListing: Sendable {
+        let entries: [Entry]
+        let total: Int
+        let nextPage: Int
+        let fresh: Bool
+    }
+
+    private func directoryPayload(site: String, entries: [Entry], total: Int, nextPage: Int) throws -> Data {
         let query = try statement("SELECT size,modified FROM photo_assets WHERE id=? AND site_id=?")
         defer { sqlite3_finalize(query) }
         let rows = entries.map { item -> DirectoryRow in
@@ -115,11 +133,11 @@ actor MobileDatabase {
             }
             return DirectoryRow(photo: nil, provider: nil, entry: item)
         }
-        return try JSONEncoder().encode(rows)
+        return try JSONEncoder().encode(Listing(rows: rows, total: total, nextPage: nextPage))
     }
 
-    func saveDirectory(siteID: String, path: String, entries: [Entry]) {
-        guard let db, let blob = try? directoryPayload(site: siteID, entries: entries) else { return }
+    func saveDirectory(siteID: String, path: String, entries: [Entry], total: Int = -1, nextPage: Int = 2) {
+        guard let db, let blob = try? directoryPayload(site: siteID, entries: entries, total: total, nextPage: nextPage) else { return }
         let sql = "INSERT INTO dir_cache (site_id, dir_path, payload, updated_at) VALUES (?1,?2,?3,?4) ON CONFLICT(site_id, dir_path) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at;"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let s = stmt else { return }
@@ -134,8 +152,12 @@ actor MobileDatabase {
     }
 
     func loadDirectory(siteID: String, path: String) -> [Entry]? {
+        cachedListing(siteID: siteID, path: path)?.entries
+    }
+
+    func cachedListing(siteID: String, path: String) -> CachedListing? {
         guard let db else { return nil }
-        let sql = "SELECT payload FROM dir_cache WHERE site_id=?1 AND dir_path=?2;"
+        let sql = "SELECT payload,updated_at FROM dir_cache WHERE site_id=?1 AND dir_path=?2;"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let s = stmt else { return nil }
         defer { sqlite3_finalize(s) }
@@ -144,7 +166,9 @@ actor MobileDatabase {
         guard sqlite3_step(s) == SQLITE_ROW, let ptr = sqlite3_column_blob(s, 0) else { return nil }
         let len = Int(sqlite3_column_bytes(s, 0))
         let data = Data(bytes: ptr, count: len)
-        if let rows = try? JSONDecoder().decode([DirectoryRow].self, from: data),
+        let age = Date().timeIntervalSince1970 - sqlite3_column_double(s, 1)
+        let listing = try? JSONDecoder().decode(Listing.self, from: data)
+        if let rows = listing?.rows ?? (try? JSONDecoder().decode([DirectoryRow].self, from: data)),
            let query = try? statement("SELECT size,modified,sign,thumb FROM photo_assets WHERE id=? AND site_id=?") {
             defer { sqlite3_finalize(query) }
             var entries: [Entry] = []
@@ -163,11 +187,16 @@ actor MobileDatabase {
                                          raw_url: nil, folder: path, provider: row.provider))
                 } else { break }
             }
-            if entries.count == rows.count { return entries }
+            if entries.count == rows.count {
+                let total = listing?.total ?? -1
+                return CachedListing(entries: entries, total: max(total, entries.count),
+                                     nextPage: listing?.nextPage ?? 2,
+                                     fresh: age >= 0 && age < 120 && total > 0 && !entries.isEmpty)
+            }
         }
         guard var list = try? JSONDecoder().decode([Entry].self, from: data) else { return nil }
         for i in list.indices { list[i].folder = path }
-        return list
+        return CachedListing(entries: list, total: list.count, nextPage: 2, fresh: false)
     }
 
     // MARK: - Photo Timeline Persistence
@@ -278,7 +307,7 @@ actor MobileDatabase {
             }
             try upsertPhotos(records)
             if job.page == 1 {
-                saveDirectory(siteID: site, path: job.path, entries: items)
+                saveDirectory(siteID: site, path: job.path, entries: items, total: batch.total)
             }
             try execute("UPDATE photo_runs SET pages=pages+1 WHERE run=?", [job.run])
             if try nextAlbum(job.run) == nil {
@@ -381,7 +410,8 @@ actor MobileDatabase {
         let sql = """
         SELECT id, site_id, source_path, remote_path, parent_dir, name, size,
                is_video, is_live, taken_at, modified, sign, thumb,
-               paired_video_path, paired_video_sign, is_favorite, exif_json
+               paired_video_path, paired_video_sign,
+               EXISTS(SELECT 1 FROM photo_favorites f WHERE f.id=photo_assets.id), exif_json
         FROM photo_assets
         WHERE site_id=?1 AND source_path=?2
         ORDER BY taken_at DESC,id
@@ -396,6 +426,7 @@ actor MobileDatabase {
         let decoder = JSONDecoder()
         var out: [PhotoAssetRecord] = []
         while sqlite3_step(s) == SQLITE_ROW {
+            if Task.isCancelled { return [] }
             guard let id = readStr(s, 0), let sID = readStr(s, 1), let src = readStr(s, 2),
                   let rPath = readStr(s, 3), let pDir = readStr(s, 4), let name = readStr(s, 5) else { continue }
             var exif = ExifInfo()
@@ -430,27 +461,24 @@ actor MobileDatabase {
 
     func toggleFavorite(id: String) -> Bool {
         guard let db else { return false }
-        var current = false
-        var sel: OpaquePointer?
-        if sqlite3_prepare_v2(db, "SELECT is_favorite FROM photo_assets WHERE id=?1;", -1, &sel, nil) == SQLITE_OK, let s = sel {
-            sqlite3_bind_text(s, 1, id, -1, SQLITE_TRANSIENT_IOS)
-            if sqlite3_step(s) == SQLITE_ROW { current = sqlite3_column_int(s, 0) != 0 }
-            sqlite3_finalize(s)
-        }
-        let next = !current
-        var upd: OpaquePointer?
-        if sqlite3_prepare_v2(db, "UPDATE photo_assets SET is_favorite=?1 WHERE id=?2;", -1, &upd, nil) == SQLITE_OK, let u = upd {
-            sqlite3_bind_int(u, 1, next ? 1 : 0)
-            sqlite3_bind_text(u, 2, id, -1, SQLITE_TRANSIENT_IOS)
-            sqlite3_step(u)
-            sqlite3_finalize(u)
-        }
-        return next
+        do {
+            // A single actor serializes toggles and rebuilds.
+            try execute("DELETE FROM photo_favorites WHERE id=?", [id])
+            if sqlite3_changes(db) == 1 { return false }
+            try execute("INSERT INTO photo_favorites SELECT id FROM photo_assets WHERE id=?", [id])
+            return sqlite3_changes(db) == 1
+        } catch { return false }
     }
 
-    func clearAllIndexes() {
-        guard let db else { return }
-        Self.exec(db, "DELETE FROM dir_cache; DELETE FROM photo_assets; DELETE FROM photo_runs; DELETE FROM photo_queue; DELETE FROM photo_pages; DELETE FROM photo_seen; VACUUM;")
+    func clearAllIndexes() throws {
+        try atomic {
+            // Never remove the old index if migration failed (e.g. disk full).
+            try execute("CREATE TABLE IF NOT EXISTS photo_favorites AS SELECT id FROM photo_assets WHERE is_favorite=1")
+            for table in ["dir_cache","photo_assets","photo_runs","photo_queue","photo_pages","photo_seen"] {
+                try execute("DELETE FROM " + table)
+            }
+        }
+        try? execute("VACUUM")
     }
 
     // MARK: - Bounded LRU Disk Thumbnail Cache
@@ -463,7 +491,12 @@ actor MobileDatabase {
 
     func saveThumbData(_ jpegData: Data, forKey key: String, maxBudgetBytes: Int64) {
         let url = thumbFileURL(forKey: key)
-        try? jpegData.write(to: url, options: .atomic)
+        let oldSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        do { try jpegData.write(to: url, options: .atomic) } catch { return }
+        if let bytes = thumbBytes {
+            thumbBytes = max(0, bytes + Int64(jpegData.count - oldSize))
+            if (thumbBytes ?? 0) <= maxBudgetBytes { return }
+        }
         enforceThumbBudget(maxBudgetBytes: maxBudgetBytes)
     }
 
@@ -485,16 +518,17 @@ actor MobileDatabase {
             total += sz
             entries.append((f, sz, v?.contentModificationDate ?? .distantPast))
         }
+        defer { thumbBytes = total }
         guard total > maxBudgetBytes else { return }
         let target = Int64(Double(maxBudgetBytes) * 0.80)
         for item in entries.sorted(by: { $0.date < $1.date }) {
-            try? fm.removeItem(at: item.url)
-            total -= item.size
+            do { try fm.removeItem(at: item.url); total -= item.size } catch { continue }
             if total <= target { break }
         }
     }
 
     func clearThumbnailCache() {
+        thumbBytes = nil
         try? FileManager.default.removeItem(at: thumbsDir)
         try? FileManager.default.createDirectory(at: thumbsDir, withIntermediateDirectories: true)
     }

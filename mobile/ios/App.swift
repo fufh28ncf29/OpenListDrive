@@ -549,11 +549,13 @@ private struct SettingsView: View {
                             statusBanner = "已清理临时下载文件"
                         }
                     }
-                    Button("重建本地索引缓存", role: .destructive) {
+                    Button("重建本地索引（保留收藏）", role: .destructive) {
                         Task {
-                            await MobileDatabase.shared.clearAllIndexes()
-                            await refreshStorage()
-                            statusBanner = "已清空本地索引，返回相册/目录将自动重新同步"
+                            do {
+                                try await MobileDatabase.shared.clearAllIndexes()
+                                await refreshStorage()
+                                statusBanner = "已保留收藏，返回相册后将重新索引"
+                            } catch { statusBanner = error.localizedDescription }
                         }
                     }
                 }

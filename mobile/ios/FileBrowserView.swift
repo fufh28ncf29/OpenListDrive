@@ -36,6 +36,8 @@ struct FileBrowserView: View {
     @State private var searchText = ""
     @State private var serverSearchResults: [Entry]?
     @State private var isSearchingServer = false
+    @State private var searchTask: Task<Void, Never>?
+    @State private var nextSearchPage: Int?
 
     // Multi-select & cross-cloud Copy / Move / Delete state
     @State private var isSelecting = false
@@ -116,7 +118,7 @@ struct FileBrowserView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         headerStrip
 
-                        if let err = errorMessage {
+                        if let err = errorMessage, serverSearchResults == nil {
                             errorCard(err)
                         } else if displayedEntries.isEmpty && !isLoading {
                             emptyFolderCard
@@ -124,6 +126,14 @@ struct FileBrowserView: View {
                             gridContent
                         } else {
                             listContent
+                        }
+
+                        if let page = nextSearchPage {
+                            Button(isSearchingServer ? "正在搜索…" : "加载更多搜索结果") {
+                                runServerSearch(page: page)
+                            }
+                            .disabled(isSearchingServer)
+                            .frame(maxWidth: .infinity, minHeight: 44)
                         }
 
                         if rawEntries.count < total && serverSearchResults == nil {
@@ -148,8 +158,8 @@ struct FileBrowserView: View {
                     .padding(.bottom, isSelecting ? 116 : 84)
                 }
                 .refreshable {
-                    serverSearchResults = nil
-                    await loadPage(refresh: true)
+                    if serverSearchResults != nil { runServerSearch() }
+                    else { await loadPage(refresh: true) }
                 }
                 .onAppear {
                     if let targetID = lastOpenedEntryID {
@@ -205,12 +215,18 @@ struct FileBrowserView: View {
         }
         .navigationTitle(isSelecting ? "已选 \(selectedIDs.count) 项" : folderTitle)
         .navigationBarTitleDisplayMode(path == "/" ? .large : .inline)
-        .searchable(text: $searchText, prompt: "筛选当前目录或云端搜索")
-        .onSubmit(of: .search) {
-            runServerSearch()
+        .safeAreaInset(edge: .top, spacing: 0) {
+            DriveSearchField(text: $searchText, prompt: "筛选文件名，回车全盘搜索") {
+                runServerSearch()
+            }
         }
-        .onChange(of: searchText) { _, newVal in
-            if newVal.isEmpty { serverSearchResults = nil }
+        .onChange(of: searchText) { _, _ in
+            searchTask?.cancel()
+            isSearchingServer = false
+            nextSearchPage = nil
+            serverSearchResults = nil
+            isSelecting = false
+            selectedIDs.removeAll()
         }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -229,6 +245,7 @@ struct FileBrowserView: View {
                     }
                 }
                 .frame(height: 28)
+                .disabled(serverSearchResults != nil || isSearchingServer)
 
                 if !isSelecting {
                     Button {
@@ -290,6 +307,8 @@ struct FileBrowserView: View {
         }
         .onDisappear {
             downloadTask?.cancel()
+            searchTask?.cancel()
+            isSearchingServer = false
         }
         .fullScreenCover(item: $playingVideo) { video in
             DirectVideoPlayerSheet(entry: video, drive: drive)
@@ -405,7 +424,9 @@ struct FileBrowserView: View {
 
                 Spacer()
 
-                if !searchText.isEmpty && serverSearchResults == nil {
+                if serverSearchResults != nil {
+                    Text("全盘结果").font(.caption)
+                } else if !searchText.isEmpty {
                     Button {
                         runServerSearch()
                     } label: {
@@ -457,6 +478,7 @@ struct FileBrowserView: View {
 
     private var gridContent: some View {
         LazyVGrid(columns: gridColumns, spacing: 12) {
+            let posters = analysis.posterByVideoID
             ForEach(displayedEntries) { entry in
                 let isChecked = selectedIDs.contains(entry.id)
                 Group {
@@ -464,7 +486,7 @@ struct FileBrowserView: View {
                         Button { toggleSelection(entry) } label: {
                             FileGridCard(
                                 entry: entry,
-                                posterEntry: analysis.posterByVideoID[entry.id],
+                                posterEntry: posters[entry.id],
                                 drive: drive,
                                 isAlbumRoot: albumRoot == entry.id,
                                 allowFull: allowFullThumb,
@@ -501,7 +523,7 @@ struct FileBrowserView: View {
                         } label: {
                             FileGridCard(
                                 entry: entry,
-                                posterEntry: analysis.posterByVideoID[entry.id],
+                                posterEntry: posters[entry.id],
                                 drive: drive,
                                 isAlbumRoot: false,
                                 allowFull: allowFullThumb,
@@ -523,6 +545,7 @@ struct FileBrowserView: View {
 
     private var listContent: some View {
         LazyVStack(spacing: 8) {
+            let posters = analysis.posterByVideoID
             ForEach(displayedEntries) { entry in
                 let isChecked = selectedIDs.contains(entry.id)
                 Group {
@@ -530,7 +553,7 @@ struct FileBrowserView: View {
                         Button { toggleSelection(entry) } label: {
                             FileListRow(
                                 entry: entry,
-                                posterEntry: analysis.posterByVideoID[entry.id],
+                                posterEntry: posters[entry.id],
                                 drive: drive,
                                 isAlbumRoot: albumRoot == entry.id,
                                 allowFull: allowFullThumb,
@@ -567,7 +590,7 @@ struct FileBrowserView: View {
                         } label: {
                             FileListRow(
                                 entry: entry,
-                                posterEntry: analysis.posterByVideoID[entry.id],
+                                posterEntry: posters[entry.id],
                                 drive: drive,
                                 isAlbumRoot: false,
                                 allowFull: allowFullThumb,
@@ -596,21 +619,23 @@ struct FileBrowserView: View {
         Button { downloadAndShare(entry) } label: {
             Label("下载并保存 / 共享", systemImage: "square.and.arrow.down")
         }
-        Button {
-            pendingTransfer = PendingTransfer(mode: .copy, names: [entry.name])
-        } label: {
-            Label("复制到其他云盘 / 目录...", systemImage: "doc.on.doc")
-        }
-        Button {
-            pendingTransfer = PendingTransfer(mode: .move, names: [entry.name])
-        } label: {
-            Label("移动到其他云盘 / 目录...", systemImage: "folder.badge.gearshape")
-        }
-        Button {
-            isSelecting = true
-            selectedIDs = [entry.id]
-        } label: {
-            Label("多选操作", systemImage: "checkmark.circle")
+        if serverSearchResults == nil {
+            Button {
+                pendingTransfer = PendingTransfer(mode: .copy, names: [entry.name])
+            } label: {
+                Label("复制到其他云盘 / 目录...", systemImage: "doc.on.doc")
+            }
+            Button {
+                pendingTransfer = PendingTransfer(mode: .move, names: [entry.name])
+            } label: {
+                Label("移动到其他云盘 / 目录...", systemImage: "folder.badge.gearshape")
+            }
+            Button {
+                isSelecting = true
+                selectedIDs = [entry.id]
+            } label: {
+                Label("多选操作", systemImage: "checkmark.circle")
+            }
         }
         Button { detailEntry = entry } label: {
             Label("查看文件详情", systemImage: "info.circle")
@@ -621,10 +646,12 @@ struct FileBrowserView: View {
         } label: {
             Label("复制访问直链", systemImage: "link")
         }
-        Button(role: .destructive) {
-            executeDelete(names: [entry.name])
-        } label: {
-            Label("删除", systemImage: "trash")
+        if serverSearchResults == nil {
+            Button(role: .destructive) {
+                executeDelete(names: [entry.name])
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
         }
     }
 
@@ -633,15 +660,17 @@ struct FileBrowserView: View {
         Button { setAsPhotoAlbum(entry.id) } label: {
             Label("设为时光相册目录", systemImage: "photo.stack")
         }
-        Button {
-            pendingTransfer = PendingTransfer(mode: .copy, names: [entry.name])
-        } label: {
-            Label("复制到其他云盘 / 目录...", systemImage: "doc.on.doc")
-        }
-        Button {
-            pendingTransfer = PendingTransfer(mode: .move, names: [entry.name])
-        } label: {
-            Label("移动到其他云盘 / 目录...", systemImage: "folder.badge.gearshape")
+        if serverSearchResults == nil {
+            Button {
+                pendingTransfer = PendingTransfer(mode: .copy, names: [entry.name])
+            } label: {
+                Label("复制到其他云盘 / 目录...", systemImage: "doc.on.doc")
+            }
+            Button {
+                pendingTransfer = PendingTransfer(mode: .move, names: [entry.name])
+            } label: {
+                Label("移动到其他云盘 / 目录...", systemImage: "folder.badge.gearshape")
+            }
         }
         Button { detailEntry = entry } label: {
             Label("查看目录详情", systemImage: "info.circle")
@@ -674,9 +703,9 @@ struct FileBrowserView: View {
             Image(systemName: path == "/" ? "externaldrive.badge.plus" : "folder")
                 .font(.system(size: 42))
                 .foregroundStyle(.secondary)
-            Text(path == "/" ? "暂无已挂载的存储" : "此文件夹为空")
+            Text(!searchText.isEmpty ? "没有匹配的文件" : (path == "/" ? "暂无已挂载的存储" : "此文件夹为空"))
                 .font(.headline)
-            if path == "/" && drive.isLocal {
+            if path == "/" && drive.isLocal && searchText.isEmpty {
                 Text("请前往「设置」→「管理存储与 Crypt」添加网盘或加密存储后下拉刷新。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -751,9 +780,11 @@ struct FileBrowserView: View {
     }
 
     private func initialLoad() async {
-        if let cached = await MobileDatabase.shared.loadDirectory(siteID: drive.siteID, path: path), !cached.isEmpty {
-            rawEntries = cached
-            total = cached.count
+        if let cached = await MobileDatabase.shared.cachedListing(siteID: drive.siteID, path: path) {
+            rawEntries = cached.entries
+            total = cached.total
+            nextPage = cached.nextPage
+            if cached.fresh && path != "/" { return }
         }
         await loadPage(refresh: true)
     }
@@ -774,7 +805,7 @@ struct FileBrowserView: View {
             }
             total = page.total
             nextPage = targetPage + 1
-            await MobileDatabase.shared.saveDirectory(siteID: drive.siteID, path: path, entries: rawEntries)
+            await MobileDatabase.shared.saveDirectory(siteID: drive.siteID, path: path, entries: rawEntries, total: total, nextPage: nextPage)
         } catch {
             if !Task.isCancelled {
                 MobileDiagnostics.shared.error("Files", "List failed for \(path): \(error.localizedDescription)")
@@ -785,22 +816,26 @@ struct FileBrowserView: View {
         isLoading = false
     }
 
-    private func runServerSearch() {
+    private func runServerSearch(page: Int = 1) {
         let kw = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !kw.isEmpty else { serverSearchResults = nil; return }
+        guard !kw.isEmpty, !isSearchingServer else { return }
+        isSelecting = false
+        selectedIDs.removeAll()
         isSearchingServer = true
-        Task {
+        searchTask = Task { @MainActor in
+            defer { if !Task.isCancelled { isSearchingServer = false } }
             do {
-                let res = try await drive.search(parent: path, keywords: kw)
-                await MainActor.run {
-                    serverSearchResults = res
-                    isSearchingServer = false
-                }
+                let result = try await drive.search(parent: "/", keywords: kw, page: page)
+                try Task.checkCancellation()
+                guard kw == searchText.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+                var merged: [Entry] = page == 1 ? [] : (serverSearchResults ?? [])
+                var seen = Set(merged.map(\.id))
+                let added = result.items.filter { seen.insert($0.id).inserted }
+                merged.append(contentsOf: added)
+                nextSearchPage = !added.isEmpty && (result.total.map { $0 > 0 && merged.count >= $0 } != true) ? page + 1 : nil
+                serverSearchResults = merged
             } catch {
-                await MainActor.run {
-                    isSearchingServer = false
-                    showToast("云端搜索失败：\(error.localizedDescription)")
-                }
+                if !Task.isCancelled { showToast("云端搜索失败：\(error.localizedDescription)") }
             }
         }
     }
