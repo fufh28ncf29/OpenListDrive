@@ -223,7 +223,8 @@ public sealed class PhotoLibraryService
                 scannedDirs++;
                 var cached = await Task.Run(() => _db.FetchCachedDirectoryListingAsync(source.SiteId, dir, ct), ct);
                 DirectoryListing listing;
-                if (cached is { } hit && DateTimeOffset.UtcNow - hit.IndexedAt < TimeSpan.FromMinutes(5))
+                if (cached is { } hit && hit.Listing.Items.Count >= hit.Listing.Total &&
+                    DateTimeOffset.UtcNow - hit.IndexedAt < TimeSpan.FromMinutes(5))
                     listing = hit.Listing;
                 else
                 {

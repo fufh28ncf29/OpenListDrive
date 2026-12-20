@@ -43,8 +43,8 @@ internal sealed class ThumbnailLoaderService
 
     private readonly SemaphoreSlim _concurrency = new(6, 6);
     private readonly SemaphoreSlim _videoProbeConcurrency = new(2, 2);
-    private readonly ConcurrentDictionary<string, byte[]> _ramCache = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, VideoSnapshotResult> _videoRamCache = new(StringComparer.Ordinal);
+    private readonly MemoryBudget<byte[]> _ramCache = new(96 * 1024 * 1024, 240);
+    private readonly MemoryBudget<VideoSnapshotResult> _videoRamCache = new(32 * 1024 * 1024, 200);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _videoFailCooldown = new(StringComparer.Ordinal);
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(25) };
 
@@ -134,7 +134,14 @@ internal sealed class ThumbnailLoaderService
                 try
                 {
                     Directory.CreateDirectory(Path.GetDirectoryName(diskPath)!);
-                    await File.WriteAllBytesAsync(diskPath, bytes, ct);
+                    // A recycled row can cancel a write mid-stream. Never publish that prefix.
+                    var temp = diskPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    try
+                    {
+                        await File.WriteAllBytesAsync(temp, bytes, ct);
+                        File.Move(temp, diskPath, overwrite: true);
+                    }
+                    finally { File.Delete(temp); }
                 }
                 catch { }
             }
@@ -256,12 +263,12 @@ internal sealed class ThumbnailLoaderService
                 return res;
             }
 
-            _videoFailCooldown[cacheKey] = DateTimeOffset.UtcNow;
+            if (!ct.IsCancellationRequested) _videoFailCooldown[cacheKey] = DateTimeOffset.UtcNow;
             return null;
         }
         catch
         {
-            _videoFailCooldown[cacheKey] = DateTimeOffset.UtcNow;
+            if (!ct.IsCancellationRequested) _videoFailCooldown[cacheKey] = DateTimeOffset.UtcNow;
             return null;
         }
         finally
@@ -457,8 +464,17 @@ internal sealed class ThumbnailLoaderService
             using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
             if (!resp.IsSuccessStatusCode) return null;
             if (resp.Content.Headers.ContentLength is long cl && cl > maxBytes) return null;
-            var data = await resp.Content.ReadAsByteArrayAsync(ct);
-            return data.Length <= maxBytes ? data : null;
+            // A chunked response may omit Content-Length.
+            await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+            using var output = new MemoryStream();
+            var buffer = new byte[64 * 1024];
+            while (true)
+            {
+                int n = await stream.ReadAsync(buffer.AsMemory(), ct);
+                if (n == 0) return output.ToArray();
+                if (output.Length + n > maxBytes) return null;
+                output.Write(buffer, 0, n);
+            }
         }
         catch
         {
@@ -466,24 +482,49 @@ internal sealed class ThumbnailLoaderService
         }
     }
 
-    private void PutRamCache(string key, byte[] bytes)
-    {
-        if (_ramCache.Count > 240)
-        {
-            foreach (var k in _ramCache.Keys.Take(80))
-                _ramCache.TryRemove(k, out _);
-        }
-        _ramCache[key] = bytes;
-    }
+    private void PutRamCache(string key, byte[] bytes) => _ramCache.Put(key, bytes, bytes.Length);
 
-    private void PutVideoRamCache(string key, VideoSnapshotResult result)
+    private void PutVideoRamCache(string key, VideoSnapshotResult result) =>
+        _videoRamCache.Put(key, result, result.ImageBytes.Length);
+
+    // Count encoded payloads by size as full previews can be many MB each.
+    private sealed class MemoryBudget<T>(int byteLimit, int countLimit) where T : class
     {
-        if (_videoRamCache.Count > 200)
+        private readonly LinkedList<string> _lru = new();
+        private readonly Dictionary<string, (T Value, int Cost, LinkedListNode<string> Node)> _items = new(StringComparer.Ordinal);
+        private int _bytes;
+
+        public bool TryGetValue(string key, out T? value)
         {
-            foreach (var k in _videoRamCache.Keys.Take(60))
-                _videoRamCache.TryRemove(k, out _);
+            lock (_items)
+            {
+                if (!_items.TryGetValue(key, out var hit)) { value = null; return false; }
+                _lru.Remove(hit.Node);
+                _lru.AddLast(hit.Node);
+                value = hit.Value;
+                return true;
+            }
         }
-        _videoRamCache[key] = result;
+
+        private void Remove(string key)
+        {
+            if (!_items.Remove(key, out var old)) return;
+            _lru.Remove(old.Node);
+            _bytes -= old.Cost;
+        }
+
+        public void Put(string key, T value, int cost)
+        {
+            lock (_items)
+            {
+                Remove(key);
+                if (cost > byteLimit) return;
+                while (_lru.First is { } first && (_bytes + cost > byteLimit || _items.Count >= countLimit))
+                    Remove(first.Value);
+                _items.Add(key, (value, cost, _lru.AddLast(key)));
+                _bytes += cost;
+            }
+        }
     }
 
     private static string GetDiskCachePath(Guid siteId, string cacheKey, string ext)
