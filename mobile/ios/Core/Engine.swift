@@ -18,6 +18,7 @@ private final class Events: NSObject, OpenlistlibEventProtocol, OpenlistlibLogCa
 
 // Calls are serialized by Server.worker. Returned C strings are owned by the caller.
 private var events: Events?
+private var bootFailure: String?
 @_cdecl("OLDCoreCommandV1")
 public func driveCoreCommand(_ command: Int32, _ argument: UnsafePointer<CChar>, _ log: @escaping DriveLog) -> UnsafeMutablePointer<CChar>? {
     var error: NSError?
@@ -25,11 +26,27 @@ public func driveCoreCommand(_ command: Int32, _ argument: UnsafePointer<CChar>,
     switch command {
     case 0:
         if events == nil {
+            if let bootFailure { return strdup("!" + bootFailure) }
+            log(-1, "创建本机回调")
             let listener = Events(log)
+            log(-1, "首次进入 Go · 设置数据目录")
             OpenlistlibSetConfigData(String(cString: argument))
+            log(-1, "设置内核日志")
             OpenlistlibSetConfigLogStd(false)
+            log(-1, "调用 Go 初始化入口")
+            #if LIVE_CONTAINER
+            OpenlistlibDriveInit(listener, listener, &error)
+            #else
             OpenlistlibInit(listener, listener, &error)
-            if error == nil { events = listener }
+            #endif
+            if let error {
+                let message = error.localizedDescription + "。请导出诊断后重新打开应用。"
+                // Upstream may have initialized global DB handles before failing.
+                bootFailure = message
+                return strdup("!" + message)
+            }
+            events = listener
+            log(-1, "本机数据库与用户初始化完成")
         }
     case 1:
         if !OpenlistlibIsRunning("") {

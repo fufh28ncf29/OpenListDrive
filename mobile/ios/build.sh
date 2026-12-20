@@ -62,13 +62,13 @@ cat > "$engine/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>io.openlistdrive.mobile.engine</string>
 <key>CFBundlePackageType</key><string>FMWK</string>
 <key>CFBundleVersion</key><string>1</string>
-<key>CFBundleShortVersionString</key><string>0.3.0</string>
+<key>CFBundleShortVersionString</key><string>0.3.1</string>
 <key>MinimumOSVersion</key><string>17.0</string>
 <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
 </dict></plist>
 PLIST
 flags=(-target arm64-apple-ios17.0 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -swift-version 5 -Osize -whole-module-optimization -Xlinker -no_adhoc_codesign)
-xcrun --sdk iphoneos swiftc "${flags[@]}" -emit-library -module-name DriveEngine \
+xcrun --sdk iphoneos swiftc "${flags[@]}" -emit-library -D LIVE_CONTAINER -module-name DriveEngine \
   -Xlinker -install_name -Xlinker @rpath/DriveEngine.framework/DriveEngine \
   -F "$(dirname "$fw")" -framework Openlistlib -framework Security -framework SystemConfiguration \
   -framework CoreFoundation -framework UIKit -framework MobileCoreServices -lsqlite3 -lresolv -lz -lc++ \

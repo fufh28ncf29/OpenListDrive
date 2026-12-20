@@ -36,6 +36,9 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Include iOS bootstrap guard in the binding and cache key
+        if: matrix.platform == 'ios'
+        run: cp mobile/ios/Core/drive_boot*.go bindings/openlist-lib/openlistlib/
       - uses: actions/cache/restore@v4
         id: lib
         with:
@@ -57,6 +60,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+      - name: Exercise iOS binding bootstrap on the macOS host
+        if: matrix.platform == 'ios' && steps.lib.outputs.cache-hit != 'true'
+        working-directory: bindings/openlist-lib
+        run: go test -mod=mod -count=1 -run '^TestDrive(Guard|Move|Bootstrap)$' ./openlistlib
       - uses: actions/cache/save@v4
         if: steps.lib.outputs.cache-hit != 'true'
         with:

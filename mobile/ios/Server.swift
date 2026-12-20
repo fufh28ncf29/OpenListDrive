@@ -49,7 +49,8 @@ final class Server: @unchecked Sendable {
     @discardableResult private func invoke(_ op: Int32, _ value: String = "") throws -> String {
         guard let command, let ptr = command(op, value, { level, p in
             let text = String(cString: p)
-            if level >= 4 { MobileDiagnostics.shared.error("OpenListCore", text) }
+            if level == -1 { MobileDiagnostics.shared.phase(text) }
+            else if level >= 4 { MobileDiagnostics.shared.error("OpenListCore", text) }
             else if level == 3 { MobileDiagnostics.shared.warn("OpenListCore", text) }
             else { MobileDiagnostics.shared.info("OpenListCore", text) }
         }) else { throw DriveError("内核未返回结果") }
@@ -103,7 +104,7 @@ final class Server: @unchecked Sendable {
                     diag.phase("本机服务就绪")
                     continuation.resume(returning: Drive(base: url, token: token, siteID: SiteConfig.localDefault.id, siteName: SiteConfig.localDefault.name, isLocal: true))
                 } catch {
-                    diag.phase("本机启动已返回错误")
+                    diag.error("Engine", "本机启动已返回错误")
                     continuation.resume(throwing:error)
                 }
             }

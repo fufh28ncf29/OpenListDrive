@@ -1,9 +1,6 @@
 name: Mobile IPA repack
 on:
   workflow_dispatch:
-  push:
-    branches: ['mobile/**']
-    paths: ['.github/workflows/mobile-ipa.yml']
 permissions:
   contents: read
 jobs:
@@ -20,6 +17,8 @@ jobs:
           ref: 74d1977d2bdcf6d5c6abc03c661486c0bcff1a52
           path: bindings
           persist-credentials: false
+      - name: Include iOS bootstrap guard in the binding and cache key
+        run: cp mobile/ios/Core/drive_boot*.go bindings/openlist-lib/openlistlib/
       - uses: actions/cache/restore@v4
         with:
           path: core
