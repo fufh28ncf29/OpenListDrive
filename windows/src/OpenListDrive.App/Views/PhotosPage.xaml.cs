@@ -374,21 +374,9 @@ public sealed partial class PhotosPage : Page
         var remote = asset.ToRemoteFileItem();
         if (CinemaPlayerLauncher.ShouldPreferMpv(remote.Name) && CinemaPlayerLauncher.IsBundledMpvAvailable)
         {
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    var full = await client.GetItemAsync(remote.Path);
-                    var uri = _coordinator.MediaStreamProxy.RegisterPlaybackUri(client, full);
-                    if (CinemaPlayerLauncher.TryLaunchMpv(uri, remote.Name)) return;
-                }
-                catch { }
-                DispatcherQueue.TryEnqueue(() =>
-                {
-                    new VideoPlayerWindow(client, remote, onDownloadRequested: item => _ = DownloadPhotoAsync(asset)).Activate();
-                });
-            });
-            return;
+            // Instant 0ms mpv launch: LocalMediaStreamProxy resolves RawUrl/Sign lazily on HTTP connect!
+            var uri = _coordinator.MediaStreamProxy.RegisterPlaybackUri(client, remote);
+            if (CinemaPlayerLauncher.TryLaunchMpv(uri, remote.Name)) return;
         }
         new VideoPlayerWindow(client, remote, onDownloadRequested: item => _ = DownloadPhotoAsync(asset)).Activate();
     }

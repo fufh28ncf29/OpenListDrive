@@ -243,6 +243,14 @@ struct MainWindowView: View {
                         ProgressView()
                             .progressViewStyle(.linear)
                             .controlSize(.small)
+                    } else if MediaSidecarGeneratorService.shared.isBusy {
+                        Text(MediaSidecarGeneratorService.shared.liveActivityLine)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                            .controlSize(.small)
                     } else {
                         Text("已索引 \(coordinator.localIndexDirectoryCount) 目录 · \(coordinator.localIndexItemCount) 项")
                             .font(.caption2.monospacedDigit())
@@ -259,7 +267,7 @@ struct MainWindowView: View {
                             }
                         } label: {
                             Label(
-                                coordinator.isBuildingLocalIndex ? "停止索引" : "全站索引",
+                                coordinator.isBuildingLocalIndex ? "停止" : "全站索引",
                                 systemImage: coordinator.isBuildingLocalIndex ? "stop.fill" : "bolt.fill"
                             )
                             .font(.caption2.weight(.medium))
@@ -270,14 +278,26 @@ struct MainWindowView: View {
                         .disabled(coordinator.selectedSite?.isWebDAV == true)
 
                         Button {
-                            showStoragePopover = true
-                            Task { await coordinator.refreshStorageBreakdown() }
+                            let svc = MediaSidecarGeneratorService.shared
+                            if svc.isBatchRunning {
+                                svc.stopBatch()
+                            } else if let site = coordinator.selectedSite, !site.isWebDAV,
+                                      let client = coordinator.client(for: site.id),
+                                      let db = coordinator.database {
+                                svc.startFullDriveBackfill(site: site, client: client, database: db, rootPath: "/")
+                            }
                         } label: {
-                            Text("占用明细")
-                                .font(.caption2.weight(.medium))
+                            Label(
+                                MediaSidecarGeneratorService.shared.isBatchRunning ? "停止" : "视频补全",
+                                systemImage: MediaSidecarGeneratorService.shared.isBatchRunning ? "stop.fill" : "wand.and.stars"
+                            )
+                            .font(.caption2.weight(.medium))
+                            .frame(maxWidth: .infinity)
                         }
                         .controlSize(.small)
                         .buttonStyle(.bordered)
+                        .disabled(coordinator.selectedSite?.isWebDAV == true)
+                        .help("复用本地索引 SQLite 数据库全盘扫描视频，自动用 FFmpeg 生成并回传缺失的 .nfo 与 -poster.jpg")
                     }
                 }
                 .padding(10)

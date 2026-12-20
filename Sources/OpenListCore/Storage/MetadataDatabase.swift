@@ -896,8 +896,11 @@ public actor MetadataDatabase {
     }
 
     /// Zero-network-call lookup of a folder's poster/cover image from the local SQLite directory index.
+    /// Avoids turning top-level cloud drive root folders (e.g. `/夸克`, `/tianyi2`) into unrelated promo banners
+    /// unless an explicit `poster`/`folder`/`cover` image exists.
     public func findFolderPosterInIndex(siteID: UUID, folderPath: String) throws -> RemoteFileItem? {
         let normDir = OpenListPath.normalize(folderPath)
+        let depth = normDir == "/" ? 0 : normDir.split(separator: "/").count
         let stmt = try prepare("""
             SELECT remote_path, name, is_dir, size, modified, created, sign, thumb, file_type, provider, can_write, dir_path
             FROM dir_index_entries
@@ -915,14 +918,128 @@ public actor MetadataDatabase {
             }
         }
         guard !images.isEmpty else { return nil }
-        // Priority: poster / cover / folder / *-poster / first photo
+        // Priority: explicit poster / cover / folder / *-poster / *-thumb
         if let exact = images.first(where: {
             let stem = ($0.name as NSString).deletingPathExtension.lowercased()
-            return stem == "poster" || stem == "folder" || stem == "cover" || stem.hasSuffix("-poster") || stem.hasSuffix("_poster")
+            return stem == "poster" || stem == "folder" || stem == "cover"
+                || stem.hasSuffix("-poster") || stem.hasSuffix("_poster")
+                || stem.hasSuffix("-thumb") || stem.hasSuffix("_thumb")
         }) {
             return exact
         }
+        // For top-level storage mount roots (depth <= 1, like `/夸克`, `/tianyi2`), keep crisp folder icon
+        // instead of picking an arbitrary ad/promo screenshot sitting in the drive root.
+        if depth <= 1 {
+            return nil
+        }
         return images.first
+    }
+
+    public struct IndexedVideoMissingSidecar: Sendable, Hashable {
+        public let dirPath: String
+        public let video: RemoteFileItem
+        public let missingPoster: Bool
+        public let missingNfo: Bool
+        public let canWrite: Bool
+
+        public init(dirPath: String, video: RemoteFileItem, missingPoster: Bool, missingNfo: Bool, canWrite: Bool) {
+            self.dirPath = dirPath
+            self.video = video
+            self.missingPoster = missingPoster
+            self.missingNfo = missingNfo
+            self.canWrite = canWrite
+        }
+    }
+
+    /// Scans the shared local SQLite directory index (`dir_index_entries` + `dir_index_meta`)
+    /// to find every video missing a sibling poster/thumb image or `.nfo` metadata file.
+    public func findIndexedVideosMissingSidecars(
+        siteID: UUID,
+        rootPath: String = "/"
+    ) throws -> (totalVideos: Int, missing: [IndexedVideoMissingSidecar]) {
+        let normRoot = OpenListPath.normalize(rootPath)
+        // 1. Load writable flags per indexed directory
+        var canWriteByDir: [String: Bool] = [:]
+        let metaStmt: OpaquePointer
+        if normRoot == "/" {
+            metaStmt = try prepare("SELECT dir_path, can_write FROM dir_index_meta WHERE site_id = ?1;")
+            bindText(metaStmt, 1, siteID.uuidString)
+        } else {
+            metaStmt = try prepare("SELECT dir_path, can_write FROM dir_index_meta WHERE site_id = ?1 AND (dir_path = ?2 OR dir_path LIKE ?3);")
+            bindText(metaStmt, 1, siteID.uuidString)
+            bindText(metaStmt, 2, normRoot)
+            bindText(metaStmt, 3, normRoot + "/%")
+        }
+        defer { sqlite3_finalize(metaStmt) }
+        while sqlite3_step(metaStmt) == SQLITE_ROW {
+            if let raw = sqlite3_column_text(metaStmt, 0) {
+                canWriteByDir[String(cString: raw)] = sqlite3_column_int(metaStmt, 1) != 0
+            }
+        }
+
+        // 2. Load indexed non-directory entries grouped by dir_path
+        let entryStmt: OpaquePointer
+        if normRoot == "/" {
+            entryStmt = try prepare("""
+                SELECT remote_path, name, is_dir, size, modified, created, sign, thumb, file_type, provider, can_write, dir_path
+                FROM dir_index_entries
+                WHERE site_id = ?1 AND is_dir = 0
+                ORDER BY dir_path ASC;
+            """)
+            bindText(entryStmt, 1, siteID.uuidString)
+        } else {
+            entryStmt = try prepare("""
+                SELECT remote_path, name, is_dir, size, modified, created, sign, thumb, file_type, provider, can_write, dir_path
+                FROM dir_index_entries
+                WHERE site_id = ?1 AND is_dir = 0 AND (dir_path = ?2 OR dir_path LIKE ?3)
+                ORDER BY dir_path ASC;
+            """)
+            bindText(entryStmt, 1, siteID.uuidString)
+            bindText(entryStmt, 2, normRoot)
+            bindText(entryStmt, 3, normRoot + "/%")
+        }
+        defer { sqlite3_finalize(entryStmt) }
+
+        var byDir: [String: [RemoteFileItem]] = [:]
+        while sqlite3_step(entryStmt) == SQLITE_ROW {
+            if let item = readDirIndexEntry(entryStmt) {
+                byDir[item.parentPath, default: []].append(item)
+            }
+        }
+
+        var totalVideos = 0
+        var missing: [IndexedVideoMissingSidecar] = []
+
+        for (dirPath, files) in byDir.sorted(by: { $0.key < $1.key }) {
+            let videos = files.filter { MediaSidecarMatcher.isVideoFileName($0.name) }
+            guard !videos.isEmpty else { continue }
+            totalVideos += videos.count
+
+            let analysis = MediaSidecarMatcher.analyze(files, enabled: true, hideMatchedSidecars: false)
+            let nfoStems = Set(files.compactMap { file -> String? in
+                let ext = (file.name as NSString).pathExtension.lowercased()
+                return ext == "nfo" ? (file.name as NSString).deletingPathExtension.lowercased() : nil
+            })
+            let dirWritable = canWriteByDir[dirPath] ?? true
+
+            for video in videos {
+                let stem = (video.name as NSString).deletingPathExtension.lowercased()
+                let pairing = analysis.pairingsByVideoPath[video.path]
+                let hasPoster = pairing != nil
+                let hasNfo = pairing?.nfoItem != nil || nfoStems.contains(stem)
+                if !hasPoster || !hasNfo {
+                    missing.append(IndexedVideoMissingSidecar(
+                        dirPath: dirPath,
+                        video: video,
+                        missingPoster: !hasPoster,
+                        missingNfo: !hasNfo,
+                        canWrite: dirWritable && video.canWrite
+                    ))
+                }
+            }
+        }
+
+        return (totalVideos, missing)
     }
 
     public func localIndexStats(siteID: UUID) throws -> (directoryCount: Int, itemCount: Int) {

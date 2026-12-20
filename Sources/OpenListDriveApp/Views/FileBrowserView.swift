@@ -19,6 +19,7 @@ enum FileSortOrder: String, CaseIterable, Identifiable {
 
 struct FileBrowserView: View {
     @Bindable var coordinator: AppCoordinator
+    private var sidecarService: MediaSidecarGeneratorService { MediaSidecarGeneratorService.shared }
     @ViewState private var viewMode: BrowserViewMode = .grid
     @ViewState private var sortOrder: FileSortOrder = .name
     @ViewState private var sortDescending: Bool = false
@@ -86,7 +87,13 @@ struct FileBrowserView: View {
                     floatingPathBar
                         .padding(.horizontal, 16)
                         .padding(.top, 12)
-                        .padding(.bottom, 8)
+                        .padding(.bottom, sidecarService.isBusy || !sidecarService.lastSummary.isEmpty ? 6 : 8)
+
+                    if sidecarService.isBusy || !sidecarService.lastSummary.isEmpty {
+                        sidecarActivityStrip
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 8)
+                    }
 
                     ZStack {
                         if coordinator.isLoadingDirectory && sortedItems.isEmpty {
@@ -237,6 +244,20 @@ struct FileBrowserView: View {
                     .help(coordinator.isBuildingLocalIndex
                         ? "停止后台建立本地目录索引"
                         : "在后台为当前目录树建立 SQLite 本地索引，大幅加速子文件夹切换与离线搜索")
+
+                    Button {
+                        if sidecarService.isBatchRunning {
+                            sidecarService.stopBatch()
+                        } else {
+                            startVideoSidecarBackfill(rootPath: coordinator.currentPath)
+                        }
+                    } label: {
+                        Label(
+                            sidecarService.isBatchRunning ? "停止补全" : "补全 NFO/海报",
+                            systemImage: sidecarService.isBatchRunning ? "stop.circle.fill" : "wand.and.stars"
+                        )
+                    }
+                    .help("基于本地索引数据库扫描当前目录树中缺失 NFO 与海报的视频，使用 FFmpeg 自动抽帧、生成 NFO 与 -poster.jpg 并回传云盘")
                 }
 
                 if let site = coordinator.selectedSite {
@@ -457,6 +478,79 @@ struct FileBrowserView: View {
         .adaptiveGlassSurface(cornerRadius: 14)
     }
 
+    private var sidecarActivityStrip: some View {
+        HStack(spacing: 10) {
+            if sidecarService.isBusy {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                    .font(.callout)
+            }
+
+            Text(sidecarService.liveActivityLine)
+                .font(.caption.weight(.medium))
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            if sidecarService.uploadedPosterCount > 0 || sidecarService.uploadedNfoCount > 0 {
+                Text("已回传 海报 \(sidecarService.uploadedPosterCount) · NFO \(sidecarService.uploadedNfoCount)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 8)
+
+            Toggle("自动生成并回传", isOn: Binding(
+                get: { sidecarService.autoWritebackEnabled },
+                set: { sidecarService.autoWritebackEnabled = $0 }
+            ))
+            .toggleStyle(.checkbox)
+            .font(.caption2)
+
+            if sidecarService.isBatchRunning {
+                Button("停止") {
+                    sidecarService.stopBatch()
+                }
+                .controlSize(.mini)
+                .buttonStyle(.bordered)
+            } else if !sidecarService.isBusy {
+                Button {
+                    sidecarService.lastSummary = ""
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.accentColor.opacity(sidecarService.isBusy ? 0.10 : 0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func startVideoSidecarBackfill(rootPath: String) {
+        guard let site = coordinator.selectedSite, !site.isWebDAV,
+              let client = coordinator.client(for: site.id),
+              let database = coordinator.database else {
+            coordinator.bannerError = "请先连接一个 OpenList 站点再执行视频 NFO/海报扫描"
+            return
+        }
+        sidecarService.startFullDriveBackfill(
+            site: site,
+            client: client,
+            database: database,
+            rootPath: rootPath
+        ) { [weak coordinator] updatedDir in
+            guard let coordinator else { return }
+            if OpenListPath.normalize(coordinator.currentPath) == OpenListPath.normalize(updatedDir) {
+                Task { await coordinator.loadDirectory(path: coordinator.currentPath, recordHistory: false, refresh: true) }
+            }
+        }
+    }
+
     // MARK: - Empty Folder Canvas (Lush Native macOS 3D Folder)
 
     private var emptyFolderCanvas: some View {
@@ -585,15 +679,24 @@ struct FileBrowserView: View {
         let siteID = coordinator.selectedSite?.id
         let analysis = mediaSidecarAnalysis
         let allowVideoFrames = coordinator.settings.enableVideoFrameThumbnails
+        let canWriteDir = coordinator.canModifyCurrentDirectory
+        let nfoStems = Set(coordinator.directoryItems.compactMap { entry -> String? in
+            guard !entry.isDir else { return nil }
+            let ext = (entry.name as NSString).pathExtension.lowercased()
+            return ext == "nfo" ? (entry.name as NSString).deletingPathExtension.lowercased() : nil
+        })
         return ScrollView {
             LazyVGrid(
                 columns: [GridItem(.adaptive(minimum: 206, maximum: 268), spacing: 16)],
                 spacing: 20
             ) {
                 ForEach(sortedItems) { item in
+                    let stem = (item.name as NSString).deletingPathExtension.lowercased()
                     FileGridItemCard(
                         item: item,
                         overridePoster: analysis.poster(forVideoPath: item.path),
+                        hasSiblingNfo: analysis.nfo(forVideoPath: item.path) != nil || nfoStems.contains(stem),
+                        canWriteDirectory: canWriteDir,
                         isSelected: coordinator.selectedItemPaths.contains(item.path),
                         isFavorite: coordinator.favorites.contains(item.path),
                         client: activeClient,
@@ -696,12 +799,31 @@ struct FileBrowserView: View {
                         await coordinator.photoLibrary.addSource(siteID: siteID, remotePath: item.path, title: item.name, client: client)
                     }
                 }
+                Button("扫描此目录补全视频 NFO 与海报") {
+                    startVideoSidecarBackfill(rootPath: item.path)
+                }
             }
             Button("递归下载整个文件夹到…") { pickSaveAndDownload(item) }
             Button("递归下载到默认下载目录") { Task { await coordinator.downloadItemToDefaultFolder(item) } }
         } else {
             if MediaKind.classify(item).supportsInlineStreamPreview {
                 Button("在线预览 / 播放") { openMediaGallery(startingAt: item) }
+            }
+            if MediaKind.classify(item) == .video,
+               coordinator.canModifyCurrentDirectory,
+               let site = coordinator.selectedSite, !site.isWebDAV,
+               let client = coordinator.client(for: site.id) {
+                Button("FFmpeg 生成并回传 NFO 与海报") {
+                    sidecarService.generateForSingleVideo(
+                        site: site,
+                        dirPath: coordinator.currentPath,
+                        video: item,
+                        client: client,
+                        database: coordinator.database
+                    ) {
+                        Task { await coordinator.loadDirectory(path: coordinator.currentPath, recordHistory: false, refresh: true) }
+                    }
+                }
             }
             Button("系统快速查看 (空格 Quick Look)") { Task { await coordinator.quickLookItem(item) } }
             Button("下载到默认目录") { Task { await coordinator.downloadItemToDefaultFolder(item) } }
@@ -1128,6 +1250,8 @@ struct FavoritesAndRecentsView: View {
 private struct FileGridItemCard: View {
     let item: RemoteFileItem
     let overridePoster: RemoteFileItem?
+    let hasSiblingNfo: Bool
+    let canWriteDirectory: Bool
     let isSelected: Bool
     let isFavorite: Bool
     let client: OpenListClient?
@@ -1164,6 +1288,8 @@ private struct FileGridItemCard: View {
                 MediaThumbnailView(
                     item: item,
                     overridePoster: overridePoster,
+                    hasSiblingNfo: hasSiblingNfo,
+                    canWriteDirectory: canWriteDirectory,
                     client: client,
                     database: database,
                     siteID: siteID,

@@ -10,6 +10,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
@@ -59,6 +60,7 @@
                 <Button Content="上传文件夹" Click="UploadFolder_Click" />
                 <Button Content="新建文件夹" Click="NewFolder_Click" />
                 <Button x:Name="BuildIndexBtn" Content="本地索引" Click="BuildLocalIndex_Click" ToolTipService.ToolTip="建立 SQLite 本地目录索引，大幅提升深层目录打开、文件夹封面与搜索速度" />
+                <Button x:Name="BackfillSidecarsBtn" Content="补全 NFO/海报" Click="BackfillSidecars_Click" ToolTipService.ToolTip="复用本地索引数据库全盘扫描缺失 NFO/海报的视频，调用 FFmpeg 自动抽帧并回传网盘" />
             </StackPanel>
         </Grid>
 
@@ -99,8 +101,36 @@
             </StackPanel>
         </Grid>
 
+        <!-- Live FFmpeg / Video Sidecar Generation & Cloud Upload Activity Bar -->
+        <Border x:Name="SidecarStatusBar"
+                Grid.Row="2"
+                Visibility="Collapsed"
+                Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                BorderThickness="1"
+                CornerRadius="8"
+                Padding="12,6">
+            <Grid ColumnSpacing="10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <ProgressRing x:Name="SidecarBusyRing" IsActive="False" Width="16" Height="16" VerticalAlignment="Center" />
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                    <TextBlock x:Name="SidecarStatusText" FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                    <TextBlock x:Name="SidecarCountsText" FontSize="11" Opacity="0.72" VerticalAlignment="Center" />
+                </StackPanel>
+                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <CheckBox x:Name="SidecarAutoCheck" Content="自动生成并回传" IsChecked="True" MinWidth="0" Checked="SidecarAutoCheck_Changed" Unchecked="SidecarAutoCheck_Changed" />
+                    <Button x:Name="StopSidecarBtn" Content="停止" Visibility="Collapsed" Click="StopSidecarBtn_Click" Padding="10,3" />
+                    <Button x:Name="CloseSidecarBannerBtn" Content="✕" Visibility="Collapsed" Click="CloseSidecarBanner_Click" Padding="8,3" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
         <!-- Main File Canvas: Default Rich Fluent GridView + Optional ListView -->
-        <Border Grid.Row="2"
+        <Border Grid.Row="3"
                 Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                 BorderThickness="1"
@@ -124,6 +154,9 @@
                             </MenuFlyoutItem>
                             <MenuFlyoutItem Text="添加到时光相册并扫描" Click="AddToPhotos_Click">
                                 <MenuFlyoutItem.Icon><FontIcon Glyph="&#xEB9F;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutItem Text="FFmpeg 生成并回传 NFO 与海报" Click="GenerateSidecarsContext_Click">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE76E;" /></MenuFlyoutItem.Icon>
                             </MenuFlyoutItem>
                             <MenuFlyoutItem Text="下载到本地" Click="DownloadSelected_Click">
                                 <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE896;" /></MenuFlyoutItem.Icon>
@@ -161,13 +194,15 @@
                                         <RowDefinition Height="*" />
                                     </Grid.RowDefinitions>
 
-                                    <!-- Top 16:9 Widescreen Visual Cover / Folder Tile / File Badge -->
+                                    <!-- Top 16:9 Widescreen Visual Cover / Folder Tile / File Badge (strictly uniform 240x135) -->
                                     <Border Grid.Row="0"
+                                            Width="240"
+                                            Height="135"
                                             CornerRadius="10"
                                             Background="{Binding CardBackgroundBrush}"
                                             BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                             BorderThickness="1">
-                                        <Grid>
+                                        <Grid Width="240" Height="135">
                                             <!-- Styled Folder Tile (when folder has no media cover yet) -->
                                             <Grid Visibility="{Binding FolderPlaceholderVisibility}" HorizontalAlignment="Center" VerticalAlignment="Center">
                                                 <StackPanel HorizontalAlignment="Center" Spacing="0">
@@ -194,6 +229,8 @@
                                             <!-- Loaded Poster / Real 16:9 Video Frame / Image Thumbnail -->
                                             <Image Source="{Binding ThumbnailSource}"
                                                    Visibility="{Binding ThumbnailVisibility}"
+                                                   Width="240"
+                                                   Height="135"
                                                    Stretch="UniformToFill" />
 
                                             <!-- Bottom-right Duration / Format Pill for Videos (e.g. 33:53) -->
@@ -262,6 +299,9 @@
                             <MenuFlyoutItem Text="添加到时光相册并扫描" Click="AddToPhotos_Click">
                                 <MenuFlyoutItem.Icon><FontIcon Glyph="&#xEB9F;" /></MenuFlyoutItem.Icon>
                             </MenuFlyoutItem>
+                            <MenuFlyoutItem Text="FFmpeg 生成并回传 NFO 与海报" Click="GenerateSidecarsContext_Click">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE76E;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
                             <MenuFlyoutItem Text="下载到本地" Click="DownloadSelected_Click">
                                 <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE896;" /></MenuFlyoutItem.Icon>
                             </MenuFlyoutItem>
@@ -323,7 +363,7 @@
         </Border>
 
         <!-- Footer index info -->
-        <Grid Grid.Row="3">
+        <Grid Grid.Row="4">
             <TextBlock x:Name="FooterIndexText" FontSize="12" Opacity="0.68" />
         </Grid>
     </Grid>

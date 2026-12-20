@@ -387,9 +387,17 @@ public sealed class MetadataDatabase : IDisposable
         finally { _gate.Release(); }
     }
 
+    public sealed record IndexedVideoMissingSidecar(
+        string DirPath,
+        RemoteFileItem Video,
+        bool MissingPoster,
+        bool MissingNfo,
+        bool CanWrite);
+
     public async Task<RemoteFileItem?> FindFolderPosterInIndexAsync(Guid siteId, string folderPath, CancellationToken ct = default)
     {
         var normDir = OpenListPath.Normalize(folderPath);
+        var depth = normDir == "/" ? 0 : normDir.Split('/', StringSplitOptions.RemoveEmptyEntries).Length;
         await _gate.WaitAsync(ct);
         try
         {
@@ -411,11 +419,124 @@ public sealed class MetadataDatabase : IDisposable
                     images.Add(entry);
             }
             if (images.Count == 0) return null;
-            return images.FirstOrDefault(i =>
+            var exact = images.FirstOrDefault(i =>
             {
                 var stem = Path.GetFileNameWithoutExtension(i.Name).ToLowerInvariant();
-                return stem is "poster" or "folder" or "cover" || stem.EndsWith("-poster") || stem.EndsWith("_poster");
-            }) ?? images[0];
+                return stem is "poster" or "folder" or "cover"
+                    || stem.EndsWith("-poster") || stem.EndsWith("_poster")
+                    || stem.EndsWith("-thumb") || stem.EndsWith("_thumb");
+            });
+            if (exact is not null) return exact;
+            return depth <= 1 ? null : images[0];
+        }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>
+    /// Scans the shared SQLite Local Directory Index (`dir_index_entries` + `dir_index_meta`)
+    /// to locate every video missing a sibling poster/thumb or `.nfo` metadata file.
+    /// </summary>
+    public async Task<(int TotalVideos, List<IndexedVideoMissingSidecar> Missing)> FindIndexedVideosMissingSidecarsAsync(
+        Guid siteId,
+        string rootPath = "/",
+        CancellationToken ct = default)
+    {
+        var normRoot = OpenListPath.Normalize(rootPath);
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var canWriteByDir = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            using (var mCmd = _conn.CreateCommand())
+            {
+                if (normRoot == "/")
+                {
+                    mCmd.CommandText = "SELECT dir_path, can_write FROM dir_index_meta WHERE site_id = $sid;";
+                    mCmd.Parameters.AddWithValue("$sid", siteId.ToString("D"));
+                }
+                else
+                {
+                    mCmd.CommandText = "SELECT dir_path, can_write FROM dir_index_meta WHERE site_id = $sid AND (dir_path = $dp OR dir_path LIKE $dpSub);";
+                    mCmd.Parameters.AddWithValue("$sid", siteId.ToString("D"));
+                    mCmd.Parameters.AddWithValue("$dp", normRoot);
+                    mCmd.Parameters.AddWithValue("$dpSub", normRoot + "/%");
+                }
+                using var r = mCmd.ExecuteReader();
+                while (r.Read())
+                    canWriteByDir[r.GetString(0)] = r.GetInt32(1) != 0;
+            }
+
+            var byDir = new Dictionary<string, List<RemoteFileItem>>(StringComparer.OrdinalIgnoreCase);
+            using (var eCmd = _conn.CreateCommand())
+            {
+                if (normRoot == "/")
+                {
+                    eCmd.CommandText = """
+                        SELECT remote_path, name, is_dir, size, modified, created, sign, thumb, file_type, provider, can_write, dir_path
+                        FROM dir_index_entries
+                        WHERE site_id = $sid AND is_dir = 0
+                        ORDER BY dir_path ASC;
+                        """;
+                    eCmd.Parameters.AddWithValue("$sid", siteId.ToString("D"));
+                }
+                else
+                {
+                    eCmd.CommandText = """
+                        SELECT remote_path, name, is_dir, size, modified, created, sign, thumb, file_type, provider, can_write, dir_path
+                        FROM dir_index_entries
+                        WHERE site_id = $sid AND is_dir = 0 AND (dir_path = $dp OR dir_path LIKE $dpSub)
+                        ORDER BY dir_path ASC;
+                        """;
+                    eCmd.Parameters.AddWithValue("$sid", siteId.ToString("D"));
+                    eCmd.Parameters.AddWithValue("$dp", normRoot);
+                    eCmd.Parameters.AddWithValue("$dpSub", normRoot + "/%");
+                }
+                using var r = eCmd.ExecuteReader();
+                while (r.Read())
+                {
+                    var item = ReadDirIndexEntry(r);
+                    if (!byDir.TryGetValue(item.ParentPath, out var list))
+                    {
+                        list = [];
+                        byDir[item.ParentPath] = list;
+                    }
+                    list.Add(item);
+                }
+            }
+
+            int totalVideos = 0;
+            var missing = new List<IndexedVideoMissingSidecar>();
+            foreach (var (dirPath, files) in byDir.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                var videos = files.Where(f => MediaSidecarMatcher.IsVideoFileName(f.Name)).ToList();
+                if (videos.Count == 0) continue;
+                totalVideos += videos.Count;
+
+                var analysis = MediaSidecarMatcher.Analyze(files, enabled: true, hideMatchedSidecars: false);
+                var nfoStems = new HashSet<string>(
+                    files.Where(f => Path.GetExtension(f.Name).Equals(".nfo", StringComparison.OrdinalIgnoreCase))
+                         .Select(f => Path.GetFileNameWithoutExtension(f.Name)),
+                    StringComparer.OrdinalIgnoreCase);
+                var dirWritable = !canWriteByDir.TryGetValue(dirPath, out var cw) || cw;
+
+                foreach (var video in videos)
+                {
+                    var stem = Path.GetFileNameWithoutExtension(video.Name);
+                    analysis.PairingsByVideoPath.TryGetValue(video.Path, out var pairing);
+                    var hasPoster = pairing is not null;
+                    var hasNfo = pairing?.NfoItem is not null || nfoStems.Contains(stem);
+                    if (!hasPoster || !hasNfo)
+                    {
+                        missing.Add(new IndexedVideoMissingSidecar(
+                            dirPath,
+                            video,
+                            MissingPoster: !hasPoster,
+                            MissingNfo: !hasNfo,
+                            CanWrite: dirWritable && video.CanWrite));
+                    }
+                }
+            }
+
+            return (totalVideos, missing);
         }
         finally { _gate.Release(); }
     }
@@ -447,6 +568,21 @@ public sealed class MetadataDatabase : IDisposable
             using var c1 = _conn.CreateCommand();
             c1.CommandText = "DELETE FROM dir_index_entries WHERE site_id = $sid; DELETE FROM dir_index_meta WHERE site_id = $sid;";
             c1.Parameters.AddWithValue("$sid", siteId.ToString("D"));
+            c1.ExecuteNonQuery();
+        }
+        finally { _gate.Release(); }
+    }
+
+    public async Task InvalidateDirectoryCacheAsync(Guid siteId, string dirPath, CancellationToken ct = default)
+    {
+        var normDir = OpenListPath.Normalize(dirPath);
+        await _gate.WaitAsync(ct);
+        try
+        {
+            using var c1 = _conn.CreateCommand();
+            c1.CommandText = "DELETE FROM dir_index_entries WHERE site_id = $sid AND dir_path = $dp; DELETE FROM dir_index_meta WHERE site_id = $sid AND dir_path = $dp;";
+            c1.Parameters.AddWithValue("$sid", siteId.ToString("D"));
+            c1.Parameters.AddWithValue("$dp", normDir);
             c1.ExecuteNonQuery();
         }
         finally { _gate.Release(); }

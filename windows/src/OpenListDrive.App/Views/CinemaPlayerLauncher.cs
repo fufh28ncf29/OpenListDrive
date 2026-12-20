@@ -64,6 +64,8 @@ internal static class CinemaPlayerLauncher
         return uris;
     }
 
+    public const string BrowserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
     public static bool TryLaunchMpv(Uri streamUri, string title, IEnumerable<Uri>? subtitleUris = null)
     {
         var exe = ResolveMpvExecutable();
@@ -85,6 +87,8 @@ internal static class CinemaPlayerLauncher
 
             if (Directory.Exists(uiDir))
                 psi.ArgumentList.Add("--config-dir=" + uiDir);
+            else
+                psi.ArgumentList.Add("--no-config");
 
             psi.ArgumentList.Add("--no-terminal");
             psi.ArgumentList.Add("--osc=no");
@@ -92,7 +96,7 @@ internal static class CinemaPlayerLauncher
             psi.ArgumentList.Add("--snap-window=yes");
             psi.ArgumentList.Add("--force-media-title=" + safeTitle);
             psi.ArgumentList.Add("--autofit=85%x85%");
-            psi.ArgumentList.Add("--force-window=yes");
+            psi.ArgumentList.Add("--force-window=immediate");
             psi.ArgumentList.Add("--hwdec=auto-safe");
             psi.ArgumentList.Add("--input-default-bindings=yes");
             psi.ArgumentList.Add("--sub-auto=no");
@@ -100,6 +104,14 @@ internal static class CinemaPlayerLauncher
             psi.ArgumentList.Add("--slang=zh,chi,zho,chs,eng");
             psi.ArgumentList.Add("--alang=zh,chi,zho,jpn,eng");
             psi.ArgumentList.Add("--cache=yes");
+            psi.ArgumentList.Add("--cache-secs=20");
+            psi.ArgumentList.Add("--demuxer-readahead-secs=15");
+            psi.ArgumentList.Add("--demuxer-max-bytes=64MiB");
+            psi.ArgumentList.Add("--demuxer-lavf-probesize=1048576");
+            psi.ArgumentList.Add("--demuxer-lavf-analyzeduration=1.5");
+            psi.ArgumentList.Add("--network-timeout=15");
+            psi.ArgumentList.Add("--user-agent=" + BrowserUserAgent);
+            psi.ArgumentList.Add("--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=2");
 
             if (subtitleUris is not null)
             {

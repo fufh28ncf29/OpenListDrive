@@ -185,6 +185,8 @@ public enum BundledMediaTools {
         return urls
     }
 
+    public static let browserUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
     @discardableResult
     public static func launchMpv(
         streamURL: URL,
@@ -200,11 +202,13 @@ public enum BundledMediaTools {
            FileManager.default.fileExists(atPath: uiDir.path) {
             args.append("--config-dir=\(uiDir.path)")
             args.append("--osc=no")
+        } else {
+            args.append("--no-config")
         }
         let cleanTitle = title.replacingOccurrences(of: "\n", with: " ").prefix(180)
         args.append(contentsOf: [
             "--no-terminal",
-            "--force-window=yes",
+            "--force-window=immediate",
             "--autofit=85%x85%",
             "--hwdec=auto-safe",
             "--force-media-title=\(cleanTitle)",
@@ -212,7 +216,15 @@ public enum BundledMediaTools {
             "--ytdl=no",
             "--slang=zh,chi,zho,chs,eng",
             "--alang=zh,chi,zho,jpn,eng",
-            "--cache=yes"
+            "--cache=yes",
+            "--cache-secs=20",
+            "--demuxer-readahead-secs=15",
+            "--demuxer-max-bytes=64MiB",
+            "--demuxer-lavf-probesize=1048576",
+            "--demuxer-lavf-analyzeduration=1.5",
+            "--network-timeout=15",
+            "--user-agent=\(browserUserAgent)",
+            "--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=2"
         ])
         if startFullscreen { args.append("--fs=yes") }
         for sub in subtitleURLs {
@@ -248,10 +260,31 @@ public enum BundledMediaTools {
 public struct MediaCoverMeta: Codable, Sendable, Hashable {
     public var durationText: String?
     public var resolutionText: String?
+    public var durationSeconds: Double?
+    public var width: Int?
+    public var height: Int?
+    public var videoCodec: String?
+    public var audioCodec: String?
+    public var audioChannels: Int?
 
-    public init(durationText: String? = nil, resolutionText: String? = nil) {
+    public init(
+        durationText: String? = nil,
+        resolutionText: String? = nil,
+        durationSeconds: Double? = nil,
+        width: Int? = nil,
+        height: Int? = nil,
+        videoCodec: String? = nil,
+        audioCodec: String? = nil,
+        audioChannels: Int? = nil
+    ) {
         self.durationText = durationText
         self.resolutionText = resolutionText
+        self.durationSeconds = durationSeconds
+        self.width = width
+        self.height = height
+        self.videoCodec = videoCodec
+        self.audioCodec = audioCodec
+        self.audioChannels = audioChannels
     }
 }
 
@@ -305,9 +338,24 @@ public final class MediaCoverCache {
         )
     }
 
+    public func seedVideoCover(for item: RemoteFileItem, cgImage: CGImage, jpegData: Data, meta: MediaCoverMeta) {
+        let rawKey = "vid2|\(item.path)|\(item.size)|\(item.modified?.timeIntervalSince1970 ?? 0)"
+        let cacheKey = rawKey as NSString
+        let image = NSImage(cgImage: cgImage, size: .zero)
+        let entry = MediaCoverEntry(image: image, meta: meta)
+        cache.setObject(entry, forKey: cacheKey, cost: cgImage.bytesPerRow * cgImage.height)
+        let paths = diskPaths(forKey: rawKey)
+        try? jpegData.write(to: paths.img, options: .atomic)
+        if let metaBytes = try? JSONEncoder().encode(meta) {
+            try? metaBytes.write(to: paths.meta, options: .atomic)
+        }
+    }
+
     public func loadCoverEntry(
         for item: RemoteFileItem,
         overridePoster: RemoteFileItem? = nil,
+        hasSiblingNfo: Bool = false,
+        canWriteDirectory: Bool = false,
         client: OpenListClient,
         database: MetadataDatabase? = nil,
         siteID: UUID? = nil,
@@ -339,11 +387,20 @@ public final class MediaCoverCache {
 
         // 4. Video without paired poster: extract crisp 16:9 frame + duration + resolution via FFmpeg/AVFoundation (disk cached!)
         if kind == .video {
+            if allowVideoFrameFallback {
+                if let entry = await loadVideoSnapshot(
+                    for: item,
+                    hasSiblingNfo: hasSiblingNfo,
+                    canWriteDirectory: canWriteDirectory,
+                    client: client,
+                    database: database,
+                    siteID: siteID
+                ) {
+                    return entry
+                }
+            }
             if !item.thumb.isEmpty, let serverThumb = await loadLightweightImage(for: item, client: client) {
                 return serverThumb
-            }
-            if allowVideoFrameFallback {
-                return await loadVideoSnapshot(for: item, client: client)
             }
         }
 
@@ -413,7 +470,14 @@ public final class MediaCoverCache {
         return entry
     }
 
-    private func loadVideoSnapshot(for item: RemoteFileItem, client: OpenListClient) async -> MediaCoverEntry? {
+    private func loadVideoSnapshot(
+        for item: RemoteFileItem,
+        hasSiblingNfo: Bool,
+        canWriteDirectory: Bool,
+        client: OpenListClient,
+        database: MetadataDatabase?,
+        siteID: UUID?
+    ) async -> MediaCoverEntry? {
         let rawKey = "vid2|\(item.path)|\(item.size)|\(item.modified?.timeIntervalSince1970 ?? 0)"
         let cacheKey = rawKey as NSString
         if let hit = cache.object(forKey: cacheKey) { return hit }
@@ -424,6 +488,20 @@ public final class MediaCoverCache {
             let meta = (try? JSONDecoder().decode(MediaCoverMeta.self, from: Data(contentsOf: paths.meta))) ?? MediaCoverMeta()
             let entry = MediaCoverEntry(image: diskImg, meta: meta)
             cache.setObject(entry, forKey: cacheKey, cost: data.count * 3)
+            if let siteID, canWriteDirectory {
+                MediaSidecarGeneratorService.shared.enqueueAutoWriteback(
+                    siteID: siteID,
+                    dirPath: item.parentPath,
+                    video: item,
+                    missingPoster: true,
+                    missingNfo: !hasSiblingNfo,
+                    jpegData: data,
+                    meta: meta,
+                    client: client,
+                    database: database,
+                    canWrite: canWriteDirectory
+                )
+            }
             return entry
         }
 
@@ -435,7 +513,11 @@ public final class MediaCoverCache {
         guard !Task.isCancelled, startEpoch == navigationEpoch, currentGen == generation else { return nil }
 
         activeVideoFrameJobs += 1
-        defer { activeVideoFrameJobs -= 1 }
+        MediaSidecarGeneratorService.shared.beginFFmpegProbe(fileName: item.name)
+        defer {
+            activeVideoFrameJobs -= 1
+            MediaSidecarGeneratorService.shared.endFFmpegProbe()
+        }
 
         // Resolve proxy URL (fetch sign once if missing so Quark/Crypt/115 work!)
         var sign = item.sign
@@ -443,31 +525,51 @@ public final class MediaCoverCache {
             sign = full.sign
         }
         guard let streamURL = client.proxyStreamURL(for: item.path, sign: sign) else {
-            failedUntil[rawKey] = Date().addingTimeInterval(90)
+            failedUntil[rawKey] = Date().addingTimeInterval(60)
             return nil
         }
 
         // Prefer bundled FFmpeg/FFprobe (handles Quark, MKV, AVI, HEVC, Crypt, all formats!), fallback to AVFoundation
-        var extracted: (cg: CGImage, meta: MediaCoverMeta)? = await Task.detached(priority: .utility) {
-            Self.extractWithFFmpeg(url: streamURL)
+        var extracted: (cg: CGImage, jpegData: Data, meta: MediaCoverMeta)? = await Task.detached(priority: .utility) {
+            Self.extractVideoFrameAndMetadata(url: streamURL)
         }.value
 
-        if extracted == nil {
-            extracted = try? await Self.extractVideoWithAVFoundation(from: streamURL)
+        if extracted == nil, let av = try? await Self.extractVideoWithAVFoundation(from: streamURL) {
+            let rep = NSBitmapImageRep(cgImage: av.cg)
+            if let jpg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.84]) {
+                extracted = (av.cg, jpg, av.meta)
+            }
         }
 
         guard let result = extracted, !Task.isCancelled, currentGen == generation else {
-            failedUntil[rawKey] = Date().addingTimeInterval(90)
+            failedUntil[rawKey] = Date().addingTimeInterval(60)
             return nil
         }
 
         let image = NSImage(cgImage: result.cg, size: .zero)
         let entry = MediaCoverEntry(image: image, meta: result.meta)
         cache.setObject(entry, forKey: cacheKey, cost: result.cg.bytesPerRow * result.cg.height)
-        Self.writeJPEGToDisk(result.cg, to: paths.img)
+        try? result.jpegData.write(to: paths.img, options: .atomic)
         if let metaBytes = try? JSONEncoder().encode(result.meta) {
             try? metaBytes.write(to: paths.meta, options: .atomic)
         }
+
+        // Auto-generate & upload `<stem>-poster.jpg` + `<stem>.nfo` back to cloud when writable!
+        if let siteID, canWriteDirectory {
+            MediaSidecarGeneratorService.shared.enqueueAutoWriteback(
+                siteID: siteID,
+                dirPath: item.parentPath,
+                video: item,
+                missingPoster: true,
+                missingNfo: !hasSiblingNfo,
+                jpegData: result.jpegData,
+                meta: result.meta,
+                client: client,
+                database: database,
+                canWrite: canWriteDirectory
+            )
+        }
+
         return entry
     }
 
@@ -478,19 +580,22 @@ public final class MediaCoverCache {
         }
     }
 
-    /// Extracts a 16:9 video frame + real duration + resolution using bundled Jellyfin FFmpeg / FFprobe.
-    private nonisolated static func extractWithFFmpeg(url: URL) -> (cg: CGImage, meta: MediaCoverMeta)? {
+    /// Extracts a crisp 16:9 JPEG video frame + full technical metadata (duration, resolution, codecs)
+    /// using bundled Jellyfin FFmpeg / FFprobe with browser User-Agent + HTTP reconnect for Quark/Tianyi/Crypt reliability.
+    public nonisolated static func extractVideoFrameAndMetadata(url: URL) -> (cg: CGImage, jpegData: Data, meta: MediaCoverMeta)? {
         guard let ffmpeg = BundledMediaTools.ffmpegURL else { return nil }
         var meta = MediaCoverMeta()
+        let ua = BundledMediaTools.browserUserAgent
 
-        // 1. Probe duration & resolution quickly with ffprobe (5s timeout)
+        // 1. Probe duration, resolution & codecs with ffprobe (12s timeout)
         if let ffprobe = BundledMediaTools.ffprobeURL {
             let p = Process()
             p.executableURL = ffprobe
             p.arguments = [
                 "-v", "error",
-                "-select_streams", "v:0",
-                "-show_entries", "stream=width,height:format=duration",
+                "-user_agent", ua,
+                "-rw_timeout", "12000000",
+                "-show_entries", "stream=codec_type,codec_name,width,height,channels:format=duration",
                 "-of", "json",
                 url.absoluteString
             ]
@@ -498,51 +603,97 @@ public final class MediaCoverCache {
             p.standardOutput = out
             p.standardError = FileHandle.nullDevice
             if (try? p.run()) != nil {
-                let deadline = Date().addingTimeInterval(6)
+                let deadline = Date().addingTimeInterval(12)
                 while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
                 if p.isRunning { p.terminate() }
                 let data = out.fileHandleForReading.readDataToEndOfFile()
                 if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                     if let fmt = obj["format"] as? [String: Any],
                        let durStr = fmt["duration"] as? String,
-                       let dur = Double(durStr) {
+                       let dur = Double(durStr), dur.isFinite, dur > 0 {
+                        meta.durationSeconds = dur
                         meta.durationText = BundledMediaTools.formatDuration(dur)
                     }
-                    if let streams = obj["streams"] as? [[String: Any]], let first = streams.first,
-                       let w = first["width"] as? Int, let h = first["height"] as? Int, w > 0, h > 0 {
-                        meta.resolutionText = "\(w) × \(h)"
+                    if let streams = obj["streams"] as? [[String: Any]] {
+                        for st in streams {
+                            let stype = (st["codec_type"] as? String)?.lowercased()
+                            if stype == "video", meta.width == nil {
+                                if let w = st["width"] as? Int, let h = st["height"] as? Int, w > 0, h > 0 {
+                                    meta.width = w
+                                    meta.height = h
+                                    meta.resolutionText = "\(w) × \(h)"
+                                }
+                                if let c = st["codec_name"] as? String, !c.isEmpty {
+                                    meta.videoCodec = c
+                                }
+                            } else if stype == "audio", meta.audioCodec == nil {
+                                if let c = st["codec_name"] as? String, !c.isEmpty {
+                                    meta.audioCodec = c
+                                }
+                                if let ch = st["channels"] as? Int, ch > 0 {
+                                    meta.audioChannels = ch
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // 2. Grab crisp frame at 12s (or 0s fallback) via ffmpeg piped to stdout as MJPEG
-        for seekSec in ["12", "1"] {
+        // 2. Smart seek candidates: ~12% into video (clamped 3..25s), then 1s fast seek, then post-input 0s decode fallback
+        let smartSeek: String = {
+            if let d = meta.durationSeconds, d > 10 {
+                return String(format: "%.1f", min(max(d * 0.12, 3.0), 25.0))
+            }
+            return "4.0"
+        }()
+
+        let attempts: [(fastSeek: String?, postSeek: String?)] = [
+            (smartSeek, nil),
+            ("1.0", nil),
+            (nil, "0.5")
+        ]
+
+        for attempt in attempts {
             let p = Process()
             p.executableURL = ffmpeg
-            p.arguments = [
+            var args: [String] = [
                 "-hide_banner", "-loglevel", "error",
-                "-ss", seekSec,
-                "-i", url.absoluteString,
+                "-user_agent", ua,
+                "-reconnect", "1",
+                "-reconnect_streamed", "1",
+                "-reconnect_delay_max", "2",
+                "-rw_timeout", "18000000"
+            ]
+            if let fast = attempt.fastSeek {
+                args.append(contentsOf: ["-ss", fast])
+            }
+            args.append(contentsOf: ["-i", url.absoluteString])
+            if let post = attempt.postSeek {
+                args.append(contentsOf: ["-ss", post])
+            }
+            args.append(contentsOf: [
                 "-frames:v", "1",
-                "-vf", "scale=520:-2:force_original_aspect_ratio=decrease",
-                "-q:v", "4",
+                "-vf", "scale=640:-2:force_original_aspect_ratio=decrease",
+                "-q:v", "3",
                 "-f", "image2pipe",
                 "-vcodec", "mjpeg",
                 "pipe:1"
-            ]
+            ])
+            p.arguments = args
+
             let out = Pipe()
             p.standardOutput = out
             p.standardError = FileHandle.nullDevice
             guard (try? p.run()) != nil else { continue }
-            let deadline = Date().addingTimeInterval(10)
+            let deadline = Date().addingTimeInterval(18)
             while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
             if p.isRunning { p.terminate() }
             let data = out.fileHandleForReading.readDataToEndOfFile()
             if data.count > 256,
                let src = CGImageSourceCreateWithData(data as CFData, nil),
                let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
-                return (cg, meta)
+                return (cg, data, meta)
             }
         }
         return nil
@@ -596,6 +747,8 @@ public final class MediaCoverCache {
 struct MediaThumbnailView: View {
     let item: RemoteFileItem
     let overridePoster: RemoteFileItem?
+    let hasSiblingNfo: Bool
+    let canWriteDirectory: Bool
     let client: OpenListClient?
     let database: MetadataDatabase?
     let siteID: UUID?
@@ -608,6 +761,8 @@ struct MediaThumbnailView: View {
     init(
         item: RemoteFileItem,
         overridePoster: RemoteFileItem? = nil,
+        hasSiblingNfo: Bool = false,
+        canWriteDirectory: Bool = false,
         client: OpenListClient?,
         database: MetadataDatabase? = nil,
         siteID: UUID? = nil,
@@ -617,6 +772,8 @@ struct MediaThumbnailView: View {
     ) {
         self.item = item
         self.overridePoster = overridePoster
+        self.hasSiblingNfo = hasSiblingNfo
+        self.canWriteDirectory = canWriteDirectory
         self.client = client
         self.database = database
         self.siteID = siteID
@@ -642,6 +799,8 @@ struct MediaThumbnailView: View {
             let loaded = await MediaCoverCache.shared.loadCoverEntry(
                 for: item,
                 overridePoster: overridePoster,
+                hasSiblingNfo: hasSiblingNfo,
+                canWriteDirectory: canWriteDirectory,
                 client: client,
                 database: database,
                 siteID: siteID,
@@ -654,67 +813,72 @@ struct MediaThumbnailView: View {
         }
     }
 
+    /// Strictly geometry-locked 16:9 widescreen card:
+    /// `Color.clear.aspectRatio(16/9, contentMode: .fit)` defines the EXACT layout frame;
+    /// images live inside `.overlay { GeometryReader { ... } }` so portrait/tall images NEVER expand or distort grid alignment!
     @ViewBuilder
     private func widescreenCard(kind: MediaKind) -> some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(kind == .video ? Color.black.opacity(0.86) : Color.primary.opacity(0.045))
-
-            if let loaded = entry {
-                Image(nsImage: loaded.image)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
-            } else if kind == .video {
-                VStack(spacing: 8) {
-                    Image(systemName: "play.rectangle.fill")
-                        .font(.system(size: 36))
-                        .foregroundStyle(.white.opacity(0.72))
-                    Text((item.name as NSString).pathExtension.uppercased())
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.55))
-                }
-            } else {
-                let nativeIcon = NativeFinderIconProvider.icon(for: item)
-                Image(nsImage: nativeIcon)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFit()
-                    .frame(width: item.isDir ? 78 : 68, height: item.isDir ? 78 : 68)
-                    .shadow(color: .black.opacity(0.10), radius: 5, x: 0, y: 2)
-            }
-        }
-        .aspectRatio(16.0 / 9.0, contentMode: .fit)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
-        )
-        .overlay(alignment: .bottomTrailing) {
-            if kind == .video {
-                let badge = entry?.meta.durationText
-                HStack(spacing: 4) {
-                    if badge == nil {
-                        Image(systemName: "play.fill").font(.system(size: 9, weight: .bold))
+        Color.clear
+            .aspectRatio(16.0 / 9.0, contentMode: .fit)
+            .background(kind == .video ? Color.black.opacity(0.88) : Color.primary.opacity(0.045))
+            .overlay {
+                if let loaded = entry {
+                    GeometryReader { geo in
+                        Image(nsImage: loaded.image)
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFill()
+                            .frame(width: geo.size.width, height: geo.size.height, alignment: .center)
+                            .clipped()
                     }
-                    Text(badge ?? (item.name as NSString).pathExtension.uppercased())
-                        .font(.caption2.monospacedDigit().weight(.semibold))
+                } else if kind == .video {
+                    VStack(spacing: 6) {
+                        Image(systemName: "play.rectangle.fill")
+                            .font(.system(size: 34))
+                            .foregroundStyle(.white.opacity(0.72))
+                        Text((item.name as NSString).pathExtension.uppercased())
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.55))
+                    }
+                } else {
+                    let nativeIcon = NativeFinderIconProvider.icon(for: item)
+                    Image(nsImage: nativeIcon)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                        .frame(width: item.isDir ? 74 : 64, height: item.isDir ? 74 : 64)
+                        .shadow(color: .black.opacity(0.10), radius: 5, x: 0, y: 2)
                 }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                .padding(7)
-            } else if kind == .folder && entry != nil {
-                Image(systemName: "folder.fill")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(5)
-                    .background(Color.black.opacity(0.65), in: Circle())
-                    .padding(7)
             }
-        }
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+            )
+            .overlay(alignment: .bottomTrailing) {
+                if kind == .video {
+                    let badge = entry?.meta.durationText
+                    HStack(spacing: 4) {
+                        if badge == nil {
+                            Image(systemName: "play.fill").font(.system(size: 9, weight: .bold))
+                        }
+                        Text(badge ?? (item.name as NSString).pathExtension.uppercased())
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .padding(7)
+                } else if kind == .folder && entry != nil {
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(5)
+                        .background(Color.black.opacity(0.65), in: Circle())
+                        .padding(7)
+                }
+            }
     }
 
     @ViewBuilder
@@ -856,14 +1020,19 @@ final class MediaTheaterWindowController: NSObject, NSWindowDelegate {
            BundledMediaTools.mpvURL != nil,
            let site = coordinator.selectedSite,
            let client = coordinator.client(for: site.id) {
+            let subs = BundledMediaTools.collectSiblingSubtitleURLs(for: initialItem, siblings: allDirectoryItems, client: client)
+            // Fast 0ms path: if sign is already present on listing item, spawn mpv synchronously with ZERO network wait!
+            if !initialItem.sign.isEmpty,
+               let url = client.proxyStreamURL(for: initialItem.path, sign: initialItem.sign),
+               BundledMediaTools.launchMpv(streamURL: url, title: initialItem.name, subtitleURLs: subs) {
+                return
+            }
             Task {
                 var sign = initialItem.sign
                 if sign.isEmpty, let full = try? await client.getItem(path: initialItem.path) { sign = full.sign }
-                if let url = client.proxyStreamURL(for: initialItem.path, sign: sign) {
-                    let subs = BundledMediaTools.collectSiblingSubtitleURLs(for: initialItem, siblings: allDirectoryItems, client: client)
-                    if BundledMediaTools.launchMpv(streamURL: url, title: initialItem.name, subtitleURLs: subs) {
-                        return
-                    }
+                if let url = client.proxyStreamURL(for: initialItem.path, sign: sign),
+                   BundledMediaTools.launchMpv(streamURL: url, title: initialItem.name, subtitleURLs: subs) {
+                    return
                 }
                 self.presentTheaterWindow(coordinator: coordinator, items: items, initialItem: initialItem, allDirectoryItems: allDirectoryItems)
             }

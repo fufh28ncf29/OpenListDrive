@@ -187,13 +187,38 @@ public sealed partial class FileBrowserPage : Page
         Loaded += (_, _) =>
         {
             _coordinator.DirectoryChanged += OnDirectoryChanged;
+            MediaSidecarGeneratorService.Shared.Changed += OnSidecarServiceChanged;
             RefreshUi(forceRebuild: true);
+            RefreshSidecarBanner();
         };
         Unloaded += (_, _) =>
         {
             _coordinator.DirectoryChanged -= OnDirectoryChanged;
+            MediaSidecarGeneratorService.Shared.Changed -= OnSidecarServiceChanged;
             _thumbCts?.Cancel();
         };
+    }
+
+    private void OnSidecarServiceChanged() => DispatcherQueue.TryEnqueue(RefreshSidecarBanner);
+
+    private void RefreshSidecarBanner()
+    {
+        if (SidecarStatusBar is null) return;
+        var svc = MediaSidecarGeneratorService.Shared;
+        BackfillSidecarsBtn.Content = svc.IsBatchRunning ? "停止补全" : "补全 NFO/海报";
+        if (!svc.IsBusy && string.IsNullOrEmpty(svc.LastSummary))
+        {
+            SidecarStatusBar.Visibility = Visibility.Collapsed;
+            return;
+        }
+        SidecarStatusBar.Visibility = Visibility.Visible;
+        SidecarBusyRing.IsActive = svc.IsBusy;
+        SidecarStatusText.Text = svc.LiveActivityLine;
+        SidecarCountsText.Text = (svc.UploadedPosterCount > 0 || svc.UploadedNfoCount > 0)
+            ? $"已回传 海报 {svc.UploadedPosterCount} · NFO {svc.UploadedNfoCount}"
+            : "";
+        StopSidecarBtn.Visibility = svc.IsBatchRunning ? Visibility.Visible : Visibility.Collapsed;
+        CloseSidecarBannerBtn.Visibility = !svc.IsBusy ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void OnDirectoryChanged() => DispatcherQueue.TryEnqueue(() => RefreshUi(forceRebuild: false));
@@ -312,6 +337,26 @@ public sealed partial class FileBrowserPage : Page
             var snap = await ThumbnailLoaderService.Shared.LoadVideoSnapshotAsync(siteId, client, tile.Item, ct);
             if (ct.IsCancellationRequested || snap is null || snap.ImageBytes.Length == 0) return;
 
+            // Auto-generate & upload `<stem>-poster.jpg` + `<stem>.nfo` back to cloud when writable!
+            if (_coordinator.CanModifyCurrentDirectory)
+            {
+                var stem = Path.GetFileNameWithoutExtension(tile.Item.Name);
+                var hasNfo = _coordinator.DirectoryItems.Any(i =>
+                    !i.IsDir
+                    && Path.GetExtension(i.Name).Equals(".nfo", StringComparison.OrdinalIgnoreCase)
+                    && Path.GetFileNameWithoutExtension(i.Name).Equals(stem, StringComparison.OrdinalIgnoreCase));
+                MediaSidecarGeneratorService.Shared.EnqueueAutoWriteback(
+                    siteId,
+                    tile.Item.ParentPath,
+                    tile.Item,
+                    missingPoster: true,
+                    missingNfo: !hasNfo,
+                    snap,
+                    client,
+                    _coordinator.Database,
+                    canWrite: true);
+            }
+
             DispatcherQueue.TryEnqueue(async () =>
             {
                 if (ct.IsCancellationRequested) return;
@@ -363,12 +408,16 @@ public sealed partial class FileBrowserPage : Page
             if (ct.IsCancellationRequested || cached is null || cached.Value.Listing.Items.Count == 0) return;
 
             var childItems = cached.Value.Listing.Items;
-            // Priority: explicit folder poster (`poster.jpg` / `folder.jpg` / `cover.jpg`) -> first paired video poster -> first image!
+            var normDir = OpenListPath.Normalize(folderTile.Item.Path);
+            var depth = normDir == "/" ? 0 : normDir.Split('/', StringSplitOptions.RemoveEmptyEntries).Length;
+            // Priority: explicit folder poster (`poster.jpg` / `folder.jpg` / `cover.jpg` / `*-poster` / `*-thumb`) -> first paired video poster -> first image (for depth > 1 only)
             var coverItem =
                 childItems.FirstOrDefault(i => !i.IsDir && MediaSidecarMatcher.IsPosterImageFileName(i.Name)
-                    && Path.GetFileNameWithoutExtension(i.Name).ToLowerInvariant() is "poster" or "folder" or "cover")
+                    && (Path.GetFileNameWithoutExtension(i.Name).ToLowerInvariant() is "poster" or "folder" or "cover"
+                        || Path.GetFileNameWithoutExtension(i.Name).EndsWith("-poster", StringComparison.OrdinalIgnoreCase)
+                        || Path.GetFileNameWithoutExtension(i.Name).EndsWith("-thumb", StringComparison.OrdinalIgnoreCase)))
                 ?? MediaSidecarMatcher.Analyze(childItems, true, false).PairingsByVideoPath.Values.FirstOrDefault()?.PosterItem
-                ?? childItems.FirstOrDefault(i => !i.IsDir && MediaSidecarMatcher.IsPosterImageFileName(i.Name));
+                ?? (depth > 1 ? childItems.FirstOrDefault(i => !i.IsDir && MediaSidecarMatcher.IsPosterImageFileName(i.Name)) : null);
 
             if (coverItem is not null)
                 await LoadTileImageAsync(folderTile, siteId, client, coverItem, preferFull: false, ct);
@@ -445,6 +494,69 @@ public sealed partial class FileBrowserPage : Page
         else _coordinator.StartLocalDirectoryIndexing(_coordinator.CurrentPath);
     }
 
+    private void BackfillSidecars_Click(object sender, RoutedEventArgs e)
+    {
+        var svc = MediaSidecarGeneratorService.Shared;
+        if (svc.IsBatchRunning)
+        {
+            svc.StopBatch();
+            return;
+        }
+        StartSidecarBackfillForPath(_coordinator.CurrentPath);
+    }
+
+    private void StartSidecarBackfillForPath(string rootPath)
+    {
+        if (_coordinator.SelectedSite is not { } site || site.IsWebDav || _coordinator.GetClient(site.Id) is not { } client)
+        {
+            _coordinator.PostError("请先连接一个 OpenList 站点再执行视频 NFO/海报补全");
+            return;
+        }
+        MediaSidecarGeneratorService.Shared.StartFullDriveBackfill(
+            site, client, _coordinator.Database, rootPath,
+            updatedDir =>
+            {
+                if (OpenListPath.Normalize(_coordinator.CurrentPath).Equals(OpenListPath.Normalize(updatedDir), StringComparison.OrdinalIgnoreCase))
+                    DispatcherQueue.TryEnqueue(() => _ = _coordinator.LoadDirectoryAsync(_coordinator.CurrentPath, recordHistory: false, refresh: true));
+            });
+    }
+
+    private void GenerateSidecarsContext_Click(object sender, RoutedEventArgs e)
+    {
+        var tile = GetPrimarySelectedTile();
+        if (tile is null) return;
+        if (tile.Item.IsDir)
+        {
+            StartSidecarBackfillForPath(tile.Item.Path);
+            return;
+        }
+        if (!tile.IsVideo)
+        {
+            _coordinator.PostError("请选择一个视频文件或包含视频的文件夹");
+            return;
+        }
+        if (_coordinator.SelectedSite is not { } site || site.IsWebDav || _coordinator.GetClient(site.Id) is not { } client)
+        {
+            _coordinator.PostError("请先连接一个 OpenList 站点");
+            return;
+        }
+        MediaSidecarGeneratorService.Shared.GenerateForSingleVideo(
+            site, _coordinator.CurrentPath, tile.Item, client, _coordinator.Database,
+            _ => DispatcherQueue.TryEnqueue(() => _ = _coordinator.LoadDirectoryAsync(_coordinator.CurrentPath, recordHistory: false, refresh: true)));
+    }
+
+    private void SidecarAutoCheck_Changed(object sender, RoutedEventArgs e)
+    {
+        if (SidecarAutoCheck is not null)
+            MediaSidecarGeneratorService.Shared.AutoWritebackEnabled = SidecarAutoCheck.IsChecked == true;
+    }
+
+    private void StopSidecarBtn_Click(object sender, RoutedEventArgs e)
+        => MediaSidecarGeneratorService.Shared.StopBatch();
+
+    private void CloseSidecarBanner_Click(object sender, RoutedEventArgs e)
+        => MediaSidecarGeneratorService.Shared.ClearSummary();
+
     private void FilesContainer_RightTapped(object sender, RightTappedRoutedEventArgs e)
     {
         if ((e.OriginalSource as FrameworkElement)?.DataContext is FileTileViewModel tile)
@@ -460,7 +572,7 @@ public sealed partial class FileBrowserPage : Page
     private async void OpenSelectedContext_Click(object sender, RoutedEventArgs e)
         => await OpenSelectedTileAsync();
 
-    private async void PlayWithMpvContext_Click(object sender, RoutedEventArgs e)
+    private void PlayWithMpvContext_Click(object sender, RoutedEventArgs e)
     {
         var tile = GetPrimarySelectedTile();
         if (tile is null || tile.Item.IsDir || (!tile.IsVideo && !tile.IsAudio))
@@ -475,8 +587,8 @@ public sealed partial class FileBrowserPage : Page
         }
         try
         {
-            var full = await client.GetItemAsync(tile.Item.Path);
-            var streamUri = _coordinator.MediaStreamProxy.RegisterPlaybackUri(client, full);
+            // Instant 0ms launch: LocalMediaStreamProxy resolves RawUrl/Sign lazily on HTTP connect!
+            var streamUri = _coordinator.MediaStreamProxy.RegisterPlaybackUri(client, tile.Item);
             var subs = CinemaPlayerLauncher.CollectSiblingSubtitleUris(client, tile.Item, _coordinator.DirectoryItems);
             if (!CinemaPlayerLauncher.TryLaunchMpv(streamUri, tile.Item.Name, subs))
             {
@@ -517,20 +629,15 @@ public sealed partial class FileBrowserPage : Page
                 }
             }
 
-            // 3. Video or Audio -> Sleek standalone Theater Window (or bundled mpv for MKV/HEVC/TS containers)
+            // 3. Video or Audio -> Sleek standalone Theater Window (or instant 0ms bundled mpv for MKV/HEVC/TS containers)
             if (tile.IsVideo || tile.IsAudio)
             {
                 if (tile.IsVideo && CinemaPlayerLauncher.ShouldPreferMpv(tile.Item.Name) && CinemaPlayerLauncher.IsBundledMpvAvailable)
                 {
-                    try
-                    {
-                        var full = await client.GetItemAsync(tile.Item.Path);
-                        var streamUri = _coordinator.MediaStreamProxy.RegisterPlaybackUri(client, full);
-                        var subs = CinemaPlayerLauncher.CollectSiblingSubtitleUris(client, tile.Item, _coordinator.DirectoryItems);
-                        if (CinemaPlayerLauncher.TryLaunchMpv(streamUri, tile.Item.Name, subs))
-                            return;
-                    }
-                    catch { /* fallback to WinUI theater window */ }
+                    var streamUri = _coordinator.MediaStreamProxy.RegisterPlaybackUri(client, tile.Item);
+                    var subs = CinemaPlayerLauncher.CollectSiblingSubtitleUris(client, tile.Item, _coordinator.DirectoryItems);
+                    if (CinemaPlayerLauncher.TryLaunchMpv(streamUri, tile.Item.Name, subs))
+                        return;
                 }
 
                 var playerWindow = new VideoPlayerWindow(client, tile.Item, _coordinator.DirectoryItems, item => _ = DownloadItemsAsync([item]));
