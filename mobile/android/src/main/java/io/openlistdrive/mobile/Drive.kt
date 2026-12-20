@@ -722,6 +722,19 @@ class Drive(
             val body = response.body ?: return null
             if (response.code !in listOf(200, 206) || body.contentLength() > max ||
                 (response.code == 206 && response.header("Content-Range")?.startsWith("bytes 0-") != true)) return null
+            val size = body.contentLength()
+            if (size in 1L..max.toLong()) {
+                // Avoid holding a full segmented buffer and another copy of the same image.
+                val bytes = ByteArray(size.toInt())
+                var pos = 0
+                while (pos < bytes.size) {
+                    currentCoroutineContext().ensureActive()
+                    val n = body.source().read(bytes, pos, minOf(32768,bytes.size-pos))
+                    if (n < 0) return null
+                    pos += n
+                }
+                return bytes
+            }
             val buffer = okio.Buffer()
             while (buffer.size <= max) {
                 currentCoroutineContext().ensureActive()

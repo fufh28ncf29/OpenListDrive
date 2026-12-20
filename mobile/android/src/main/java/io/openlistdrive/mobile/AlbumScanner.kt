@@ -22,7 +22,6 @@ internal class AlbumScanner(
         var last = System.nanoTime()
         var steps = 0
         var faults = 0
-        var networkFailures = 0
         while (true) {
             currentCoroutineContext().ensureActive()
             val job = withContext(Dispatchers.IO) { index.next() } ?: break
@@ -37,20 +36,14 @@ internal class AlbumScanner(
                         delay(750L * attempt)
                     }
                 }
-                val page = result
-                networkFailures = 0
-                page
+                result
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 faults++
-                if (e is IOException) networkFailures++ else networkFailures = 0
                 Diagnostics.warn("Album", "dir=${job.id.take(8)} page=${job.page} error=${e.javaClass.simpleName}")
+                // A transient network failure must leave the same page pending.
+                if (e is IOException) { update(); throw e }
                 null
-            }
-            // A transient network failure must leave the same page pending.
-            if (networkFailures > 0) {
-                update()
-                throw IOException("网络请求超时")
             }
             withContext(Dispatchers.IO) { index.accept(job, batch) }
             steps++

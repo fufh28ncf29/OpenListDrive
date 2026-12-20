@@ -150,7 +150,7 @@ class DeviceTest {
                 checkFullscreen()
                 device.wait(Until.findObject(By.desc("关闭")),5000)?.click() ?: device.pressBack()
                 device.wait(Until.findObject(By.textContains("other.mkv")), 20000)?.click() ?: fail("MKV absent")
-                assertTrue("VLC did not advance MKV", device.wait(Until.hasObject(By.textMatches("00:0[1-9]")), 30000))
+                assertTrue("VLC did not advance MKV", device.wait(Until.hasObject(By.text(java.util.regex.Pattern.compile("00:0[1-9]"))), 30000))
                 android.util.Log.i("DriveCheck","MKV advanced on VLC")
                 device.wait(Until.findObject(By.desc("关闭")),5000)?.click() ?: device.pressBack()
                 (device.wait(Until.findObject(By.descContains("时光")), 6000) ?: device.wait(Until.findObject(By.textContains("时光")), 6000))?.click() ?: fail("album tab absent")

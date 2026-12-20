@@ -128,4 +128,27 @@ class IndexTest {
         assertEquals(DayGroup("2026-02",0,13),dateGroups(days,1).first())
         assertEquals(DayGroup("2025",15,1),dateGroups(days,2).last())
     }
+
+    @Test fun timeoutResumesOnSamePageWithoutLosingEarlierRows() {
+        var db = open()
+        db.begin("/album", false, false)
+        db.accept(db.next()!!, Batch(List(35) { file("/album/$it.jpg") }, 2, 36))
+        var attempts = 0
+        runBlocking {
+            val result = runCatching {
+                AlbumScanner(db) { attempts++; throw java.net.SocketTimeoutException() }.scan({false}) {}
+            }
+            assertTrue(result.exceptionOrNull() is java.net.SocketTimeoutException)
+        }
+        assertEquals(3, attempts)
+        db.close()
+        db = open()
+        db.begin("/album",false,false)
+        assertEquals(2,db.next()!!.page)
+        assertEquals(35,db.timeline(0).slots.size)
+        db.accept(db.next()!!, Batch(listOf(file("/album/another.mkv")),0,36))
+        db.finish()
+        assertEquals(36,db.timeline(0).slots.size)
+        db.close()
+    }
 }

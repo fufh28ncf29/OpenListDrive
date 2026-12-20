@@ -42,6 +42,16 @@ import Foundation
         for ext in ["avi","wmv","webm","ts","m2ts","mpg","flv","mov","mkv","mp4"] {
             precondition(file("video."+ext).video)
         }
+        let manyRun = try await db.beginAlbum(site:site,root:root,refresh:true)
+        for page in 0..<500 {
+            let job = try await db.nextAlbum(manyRun)!
+            let rows = (0..<100).map { file("IMG_20260101_\(page)_\($0).jpg") }
+            try await db.commitAlbum(job,site:site,root:root,batch:Page(content:rows,total:50000))
+            if page == 29 { db = MobileDatabase(testRoot: temp) }
+        }
+        let large = await db.loadPhotos(siteID:site,sourcePath:root)
+        precondition(large.count == 50000)
+        print("50000 items persisted, resumed at 31 and reopened without limit")
         print("SQLite: 35-row resume, repeated-page rollback, cross-page pairing and retained snapshots passed")
     }
 }
