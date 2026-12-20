@@ -48,5 +48,15 @@ jobs:
         with:
           path: core
           key: ${{ steps.sim.outputs.cache-primary-key }}
-      - name: Check dynamic loading, first launch, authenticated HTTP and restart
+      - name: Compile and sign the simulator app and embedded DriveEngine
+        timeout-minutes: 6
         run: bash tests/ios-boot/run.sh
+      - name: Boot iPhone simulator and install
+        timeout-minutes: 5
+        run: bash tests/ios-boot/launch.sh install
+      - name: Cold start and authenticated loopback request
+        timeout-minutes: 3
+        run: bash tests/ios-boot/launch.sh first
+      - name: Restart against existing data and authenticate
+        timeout-minutes: 3
+        run: bash tests/ios-boot/launch.sh restart

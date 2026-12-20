@@ -29,25 +29,5 @@ xcrun --sdk iphonesimulator swiftc "${flags[@]}" -enable-bare-slash-regex \
   "$RUNNER_TEMP"/probe-src/*.swift tests/ios-boot/BootProbe.swift -o "$app/OpenListDrive"
 codesign -fs - "$engine"
 codesign -fs - "$app"
-id=$(xcrun simctl list devices available -j | python3 -c 'import sys,json
-devices=json.load(sys.stdin)["devices"]
-phones=[d for k in sorted(devices,reverse=True) if ".iOS-" in k for d in devices[k] if d["name"].startswith("iPhone")]
-print(phones[0]["udid"])')
-xcrun simctl boot "$id"
-xcrun simctl bootstatus "$id" -b
-bundle=io.openlistdrive.mobile
-xcrun simctl install "$id" "$app"
-data=$(xcrun simctl get_app_container "$id" "$bundle" data)
-dir="$data/Library/Application Support"
-for cycle in first restart; do
-  rm -f "$dir/probe.ok"
-  xcrun simctl launch "$id" "$bundle"
-  for i in {1..90}; do
-    if [[ -f "$dir/probe.ok" ]]; then break; fi
-    sleep 1
-  done
-  grep -F '[Engine]' "$dir/OpenListDrive/Logs/openlistdrive-ios.log" | tail -24 || true
-  test "$(cat "$dir/probe.ok")" = ready
-  echo "$cycle: DriveEngine dlopen, database, loopback and /api/me admin verified"
-  xcrun simctl terminate "$id" "$bundle"
-done
+
+echo "Signed arm64 simulator application"
