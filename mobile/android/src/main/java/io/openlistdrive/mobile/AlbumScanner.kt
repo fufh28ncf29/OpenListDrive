@@ -70,3 +70,10 @@ internal fun dateGroups(days: List<DayGroup>, period: Int): List<DayGroup> {
     }
     return groups
 }
+
+// A row has a single height, with width allocated in proportion to oriented thumbnails.
+// Keep a sparse last row from magnifying a single portrait to screen height.
+internal fun photoRowHeight(width: Float, density: Int, ratios: List<Float>): Float {
+    val fitted = (width - 2f * (ratios.size - 1)) / ratios.sum().coerceAtLeast(0.1f)
+    return if (ratios.size == density) fitted else minOf(fitted, width / density * 1.28f)
+}

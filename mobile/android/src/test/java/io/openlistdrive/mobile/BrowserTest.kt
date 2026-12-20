@@ -4,6 +4,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BrowserTest {
+    @Test fun mixedOrientationKeepsAspectAndFillsRow() {
+        val ratios = listOf(.5f, 1f, 2f)
+        val h = photoRowHeight(354f, 3, ratios)
+        assertEquals(100f, h, .01f)
+        assertEquals(354f, ratios.sum()*h + 4f, .01f)
+        assertTrue(photoRowHeight(354f, 3, listOf(.5f)) < 160f)
+    }
     @Test fun dnsFailureIsTransientButNotAnAuthFailure() {
         assertTrue(isNameResolutionFailure("dial tcp: lookup api.cloud.189.cn: no such host"))
         assertTrue(isNameResolutionFailure("Unable to resolve host"))

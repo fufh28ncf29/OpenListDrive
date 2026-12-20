@@ -1054,7 +1054,7 @@ private fun PhotosScreen(
     var retryRequested by remember { mutableStateOf(false) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val db = drive.index
-    val grid = rememberLazyGridState()
+    val grid = rememberLazyListState()
     var revision by remember { mutableIntStateOf(0) }
     var loaded by remember { mutableStateOf(false) }
 
@@ -1147,39 +1147,59 @@ private fun PhotosScreen(
         }
         problem?.let { Text(it, Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.labelMedium) }
         Box(Modifier.fillMaxSize()) {
-        LazyVerticalGrid(
-            state = grid,
-            columns = GridCells.Fixed(columns),
-            contentPadding = PaddingValues(1.dp),
-            verticalArrangement = Arrangement.spacedBy(1.dp),
-            horizontalArrangement = Arrangement.spacedBy(1.dp)
-        ) {
-            if (data != null) groups.forEach { group ->
-                item(key = "hdr_${group.date}", span = { GridItemSpan(maxLineSpan) }) {
-                    Text("${group.date} · ${group.count} 项", Modifier.padding(horizontal = 10.dp, vertical = 8.dp), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val rowWidth = maxWidth.value
+            val density = if (maxWidth >= 580.dp) (columns * 1.5f).toInt() else columns
+            val starts = remember(groups, density) {
+                var n = 0
+                IntArray(groups.size) { g ->
+                    val header = n
+                    n += 1 + (groups[g].count + density - 1) / density
+                    header
                 }
-                items(count = group.count, key = { data.slots[group.start + it] }) { offset ->
-                    val idx = group.start + offset
-                    val e = gallery.at(drive, idx)
-                    Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(2.dp))
-                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                        .clickable(enabled = e != null) { onOpenViewer(gallery, idx) }, contentAlignment = Alignment.Center
-                    ) {
-                        if (e?.photo == true) ThumbImage(drive, e, allowFull, budgetMB)
-                        else if (e != null) Icon(Icons.Default.PlayCircleOutline, "视频", modifier = Modifier.size(32.dp))
+            }
+            LazyColumn(
+                state = grid, modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                if (data != null) groups.forEach { group ->
+                    item(key = "hdr_${group.date}") {
+                        Text("${group.date} · ${group.count} 项", Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    }
+                    items(count = (group.count + density - 1) / density,
+                        key = { data.slots[group.start + it * density] }) { row ->
+                        val start = group.start + row * density
+                        val count = minOf(density, group.count - row * density)
+                        val ratios = remember(gallery, start, count) { mutableStateListOf<Float>().apply { repeat(count) { add(1f) } } }
+                        val height = photoRowHeight(rowWidth, density, ratios)
+                        Row(Modifier.fillMaxWidth().height(height.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            repeat(count) { n ->
+                                val idx = start + n
+                                val entry = gallery.at(drive, idx)
+                                Box(Modifier.width((height * ratios[n]).dp).fillMaxHeight().clipToBounds()
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                                    .clickable(enabled = entry != null) { onOpenViewer(gallery, idx) },
+                                    contentAlignment = Alignment.Center) {
+                                    if (entry != null && (entry.photo || entry.thumb.isNotBlank())) {
+                                        ThumbImage(drive, entry, allowFull, budgetMB, onRatio = { if (ratios[n] != it) ratios[n] = it })
+                                    }
+                                    if (entry?.video == true) Icon(Icons.Default.PlayCircleOutline, "视频", Modifier.size(26.dp))
+                                }
+                            }
+                        }
                     }
                 }
             }
-        }
             if (groups.size > 1) {
                 var target by remember(groups) { mutableIntStateOf(-1) }
-                val current by remember(groups) { derivedStateOf {
+                val current by remember(groups, starts) { derivedStateOf {
                     val found = run {
                         var low = 0
                         var high = groups.lastIndex
                         while (low <= high) {
                             val m = (low + high) ushr 1
-                            if (groups[m].start + m <= grid.firstVisibleItemIndex) low = m+1 else high = m-1
+                            if (starts[m] <= grid.firstVisibleItemIndex) low = m+1 else high = m-1
                         }
                         high.coerceAtLeast(0)
                     }
@@ -1212,7 +1232,7 @@ private fun PhotosScreen(
                         }
                     }
                     // Capture only the handle, leaving the last photo column tappable.
-                    Box(Modifier.offset(y=y).size(44.dp).pointerInput(groups, travel) {
+                    Box(Modifier.offset(y=y).size(44.dp).pointerInput(groups, travel, starts) {
                         awaitEachGesture {
                             val down = awaitFirstDown()
                             down.consume()
@@ -1228,7 +1248,7 @@ private fun PhotosScreen(
                                     val i = (fraction.coerceIn(0f,1f)*groups.lastIndex + .5f).toInt()
                                     if (i != target) {
                                         target = i
-                                        grid.requestScrollToItem(groups[i].start + i)
+                                        grid.requestScrollToItem(starts[i])
                                     }
                                 } while (change.pressed)
                             } finally { target = -1 }
@@ -1243,6 +1263,7 @@ private fun PhotosScreen(
                     }
                 }
             }
+        }
         }
     }
 }
@@ -1604,7 +1625,8 @@ private fun ThumbImage(
     allowFull: Boolean,
     budgetMB: Int,
     large: Boolean = false,
-    contentScale: ContentScale = ContentScale.Crop
+    contentScale: ContentScale = ContentScale.Crop,
+    onRatio: ((Float) -> Unit)? = null
 ) {
     var bmp by remember(entry.key, large) { mutableStateOf<Bitmap?>(null) }
     var failed by remember(entry.key, large) { mutableStateOf(false) }
@@ -1617,6 +1639,7 @@ private fun ThumbImage(
 
     val b = bmp
     if (b != null) {
+        if (onRatio != null) SideEffect { onRatio((b.width.toFloat() / b.height.coerceAtLeast(1)).coerceIn(.42f, 2.5f)) }
         Image(b.asImageBitmap(), entry.name, Modifier.fillMaxSize(), contentScale = contentScale)
     } else {
         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) {

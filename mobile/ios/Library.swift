@@ -660,3 +660,23 @@ struct Cursor {
 func formatByteCount(_ bytes: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
 }
+
+// Use the current window, including split-screen and an unfolded phone.
+struct DriveWindowLayout {
+    let width: CGFloat
+    let height: CGFloat
+    let tablet: Bool
+    var sidebar: Bool { min(width, height) >= 520 && width >= (tablet ? 820 : 760) }
+    var photoDensity: Int {
+        if width < 360 { return 3 }
+        return min(8, max(4, Int(width / (tablet ? 112 : 104))))
+    }
+    var inspectorWidth: CGFloat { min(328, max(246, width * 0.34)) }
+    var inlineInspector: Bool { width >= 690 && height >= 500 }
+}
+
+func photoRowSize(width: CGFloat, density: Int, ratios: [CGFloat], gap: CGFloat) -> CGFloat {
+    let usable = max(1, width - gap * CGFloat(max(0, ratios.count - 1)))
+    let fit = usable / max(0.1, ratios.reduce(0, +))
+    return ratios.count == density ? fit : min(fit, width * 1.28 / CGFloat(max(1,density)))
+}

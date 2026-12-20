@@ -192,18 +192,12 @@ private struct RootShellView: View {
     @State private var incomingUploadStatus: String?
     @State private var incomingToast: String?
 
-    private var useSplitSidebar: Bool {
-        if UIDevice.current.userInterfaceIdiom == .pad { return true }
-        // Only enable sidebar on truly wide foldable displays (unfolded iPhone Duo),
-        // NEVER when rotating a standard iPhone Pro Max to landscape (prevents dismissing video player & resetting scroll!).
-        let bounds = UIScreen.main.bounds
-        return min(bounds.width, bounds.height) >= 600
-    }
-
     var body: some View {
-        Group {
+        GeometryReader { proxy in
+            let layout = DriveWindowLayout(width: proxy.size.width, height: proxy.size.height,
+                                           tablet: UIDevice.current.userInterfaceIdiom == .pad)
             if let drive = session.activeDrive {
-                if useSplitSidebar {
+                if layout.sidebar {
                     // Adaptive Split View for iPad mini & unfolded iPhone Duo!
                     NavigationSplitView {
                         List(AppTab.allCases, selection: Binding<AppTab?>(
@@ -213,6 +207,7 @@ private struct RootShellView: View {
                             Label(tab.rawValue, systemImage: tab.icon).tag(tab)
                         }
                         .navigationTitle("OpenList Drive")
+                        .navigationSplitViewColumnWidth(min: 175, ideal: layout.tablet ? 216 : 184, max: 248)
                         .safeAreaInset(edge: .bottom) {
                             siteStatusPill(drive: drive)
                                 .padding(12)

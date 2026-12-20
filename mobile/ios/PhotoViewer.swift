@@ -178,9 +178,11 @@ struct PhotoPagerSheet: View {
         return exifOverrides[c.id] ?? c.exif
     }
 
-    private var useSideInspector: Bool {
-        UIDevice.current.userInterfaceIdiom == .pad
+    @State private var viewerSize: CGSize = .zero
+    private var layout: DriveWindowLayout {
+        DriveWindowLayout(width: viewerSize.width, height: viewerSize.height, tablet: UIDevice.current.userInterfaceIdiom == .pad)
     }
+    private var useSideInspector: Bool { layout.inlineInspector }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -338,12 +340,13 @@ struct PhotoPagerSheet: View {
                     onDownload: { startDownload(for: current) },
                     onClose: { withAnimation { showInspector = false } }
                 )
-                .frame(width: 340)
+                .frame(width: layout.inspectorWidth)
                 .background(Color(uiColor: .secondarySystemGroupedBackground))
                 .transition(.move(edge: .trailing))
             }
         }
         .background(Color.black.ignoresSafeArea())
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { viewerSize = $0 }
         .sheet(isPresented: Binding(
             get: { showInspector && !useSideInspector },
             set: { showInspector = $0 }

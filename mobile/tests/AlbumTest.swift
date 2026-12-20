@@ -4,6 +4,14 @@ import Foundation
     static func main() async throws {
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temp) }
+        let outside = DriveWindowLayout(width: 340, height: 800, tablet: false)
+        let inside = DriveWindowLayout(width: 790, height: 680, tablet: false)
+        let mini = DriveWindowLayout(width: 1024, height: 744, tablet: true)
+        precondition(!outside.sidebar && outside.photoDensity == 3 && !outside.inlineInspector)
+        precondition(inside.sidebar && inside.inlineInspector && mini.sidebar && mini.inspectorWidth <= 328)
+        precondition(!DriveWindowLayout(width: 900,height: 432,tablet: false).sidebar)
+        precondition(photoRowSize(width:354,density:3,ratios:[0.5,1,2],gap:2) == 100)
+        print("Adaptive windows and mixed-orientation row sizes verified")
         let root = "/照片"
         var db = MobileDatabase(testRoot: temp)
         let site = "fixture"

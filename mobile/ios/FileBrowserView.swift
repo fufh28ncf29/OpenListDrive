@@ -99,7 +99,7 @@ struct FileBrowserView: View {
     }
 
     private var gridColumns: [GridItem] {
-        let minWidth: CGFloat = UIDevice.current.userInterfaceIdiom == .pad ? 168 : 152
+        let minWidth: CGFloat = UIDevice.current.userInterfaceIdiom == .pad ? 152 : 132
         return [GridItem(.adaptive(minimum: minWidth), spacing: 12)]
     }
 

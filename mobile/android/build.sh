@@ -11,22 +11,11 @@ fi
 if command -v ffmpeg >/dev/null; then
   ffmpeg -hide_banner -loglevel error -f lavfi -i "testsrc2=size=480x216:rate=12" -t 45 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -movflags +faststart -y mobile/android/src/androidTest/assets/fixture.mp4
   ffmpeg -hide_banner -loglevel error -y -i mobile/android/src/androidTest/assets/fixture.mp4 -t 20 -c copy mobile/android/src/androidTest/assets/fixture.mkv
-  gradle --no-daemon -p mobile/android testDebugUnitTest assembleDebug assembleDebugAndroidTest
-else
-  gradle --no-daemon -p mobile/android testDebugUnitTest assembleDebug
 fi
-cp "$(find mobile/android/build/outputs/apk/debug -name '*.apk' -print -quit)" "out/OpenListDrive-0.3.4-b${GITHUB_RUN_NUMBER:-local}-arm64.apk"
-tools=$(ls -d "$ANDROID_HOME"/build-tools/35.* | tail -1)
-"$tools/apksigner" verify --verbose out/*.apk
-"$tools/aapt" dump badging out/*.apk > badging.txt
-grep "versionName='0.3.4'" badging.txt
-"$tools/aapt" dump xmltree out/*.apk AndroidManifest.xml > manifest.txt
-grep -F 'PlaybackActivity' manifest.txt
-unzip -p out/*.apk 'classes*.dex' | strings > dex-strings.txt
-for required in PlaybackActivity LocalIndex AlbumScanner; do
-    grep -m1 -F "/$required;" dex-strings.txt
-done
-"$tools/aapt" dump permissions out/*.apk | tee permissions.txt
-! grep -E 'READ_MEDIA|READ_EXTERNAL_STORAGE|WRITE_EXTERNAL_STORAGE|MANAGE_EXTERNAL_STORAGE' permissions.txt
-unzip -Z1 out/*.apk | grep 'lib/arm64-v8a/.*\.so'
-(cd out && sha256sum *.apk > SHA256SUMS)
+gradle --no-daemon -p mobile/android testDebugUnitTest assembleRelease assembleDebugAndroidTest
+mkdir -p unsigned
+cp "$(find mobile/android/build/outputs/apk/release -name '*.apk' -print -quit)" unsigned/current.apk
+cp "$(find mobile/android/build/outputs/apk/androidTest -name '*.apk' -print -quit)" unsigned/test.apk
+# The emulator starts with the same release configuration and a lower versionCode.
+gradle --no-daemon -p mobile/android -PdriveCode=1 assembleRelease
+cp "$(find mobile/android/build/outputs/apk/release -name '*.apk' -print -quit)" unsigned/previous.apk

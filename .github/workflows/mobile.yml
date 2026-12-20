@@ -90,10 +90,15 @@ jobs:
       - name: Package and verify
         if: hashFiles(format('mobile/{0}/build.sh', matrix.platform)) != ''
         run: bash mobile/${{ matrix.platform }}/build.sh
+      - name: Sign stable Android builds and pin the certificate
+        if: matrix.platform == 'android'
+        env:
+          OPENLIST_ANDROID_SIGNING: ${{ secrets.OPENLIST_ANDROID_SIGNING }}
+        run: bash mobile/android/sign.sh
       - uses: actions/upload-artifact@v4
         if: hashFiles(format('mobile/{0}/build.sh', matrix.platform)) != ''
         with:
-          name: OpenListDrive-${{ matrix.platform }}-0.3.4-b${{ github.run_number }}
+          name: OpenListDrive-${{ matrix.platform }}-0.3.5-b${{ github.run_number }}
           path: out/
           if-no-files-found: error
           compression-level: ${{ runner.os == 'Linux' && '6' || '0' }}

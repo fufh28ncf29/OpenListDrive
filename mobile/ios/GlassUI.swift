@@ -254,6 +254,7 @@ struct RemoteThumbImage: View {
     var allowFull: Bool = true
     var budgetMB: Int = 256
     var contentMode: ContentMode = .fill
+    var onRatio: ((CGFloat) -> Void)? = nil
 
     @State private var image: UIImage?
     @State private var failed = false
@@ -280,7 +281,10 @@ struct RemoteThumbImage: View {
         .task(id: "\(drive.siteID)|\(item.key)|\(allowFull)") {
             failed = false
             do {
-                image = try await Images.shared.loadThumb(item, drive: drive, allowFull: allowFull, budgetMB: budgetMB)
+                let result = try await Images.shared.loadThumb(item, drive: drive, allowFull: allowFull, budgetMB: budgetMB)
+                try Task.checkCancellation()
+                image = result
+                if result.size.height > 0 { onRatio?(result.size.width / result.size.height) }
             } catch {
                 if !Task.isCancelled { failed = true }
             }
