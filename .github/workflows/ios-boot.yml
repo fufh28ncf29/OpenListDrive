@@ -1,0 +1,52 @@
+name: iOS engine startup
+on:
+  workflow_dispatch:
+  push:
+    branches: ['mobile/**']
+    paths: ['tests/ios-boot/**', '.github/workflows/ios-boot.yml', 'mobile/ios/Core/**', 'mobile/ios/Server.swift']
+permissions:
+  contents: read
+concurrency:
+  group: ios-boot-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  launch:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: OpenListTeam/OpenList-Mobile
+          ref: 74d1977d2bdcf6d5c6abc03c661486c0bcff1a52
+          path: bindings
+          persist-credentials: false
+      - uses: actions/cache/restore@v4
+        id: sim
+        with:
+          path: core
+          key: sim-ios-v1-${{ hashFiles('mobile/core.sh','bindings/openlist-lib/**','mobile/ios/Core/*.go','mobile/ios/Core/instrument.py') }}
+      - uses: actions/setup-go@v5
+        if: steps.sim.outputs.cache-hit != 'true'
+        with:
+          go-version: '1.27.3'
+          cache: false
+      - name: Build matching arm64 simulator archive
+        if: steps.sim.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cp mobile/ios/Core/drive_boot*.go bindings/openlist-lib/openlistlib/
+          sed 's/-target=ios\/arm64/-target=iossimulator\/arm64/' mobile/core.sh > "$RUNNER_TEMP/sim-core.sh"
+          grep -F -- '-target=iossimulator/arm64' "$RUNNER_TEMP/sim-core.sh"
+          bash "$RUNNER_TEMP/sim-core.sh" ios
+      - uses: actions/cache/save@v4
+        if: steps.sim.outputs.cache-hit != 'true'
+        with:
+          path: core
+          key: ${{ steps.sim.outputs.cache-primary-key }}
+      - name: Check dynamic loading, first launch, authenticated HTTP and restart
+        run: bash tests/ios-boot/run.sh

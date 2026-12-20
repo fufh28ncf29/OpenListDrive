@@ -1,0 +1,33 @@
+import SwiftUI
+
+// Only compiled into a disposable simulator app. Use the production Swift
+// loader and DriveEngine interface. Never print token, HTTP body or config.
+@main
+struct BootProbe: App {
+    init() { MobileDiagnostics.shared.installHandlersAndCheckPreviousSession() }
+
+    var body: some Scene {
+        WindowGroup {
+            Text("Local startup probe").task {
+                do {
+                    let drive = try await Server.shared.connectLocal()
+                    guard drive.base.host == "127.0.0.1", !drive.token.isEmpty else { return }
+                    var request = URLRequest(url: drive.base.appendingPathComponent("api/me"))
+                    request.setValue(drive.token, forHTTPHeaderField: "Authorization")
+                    request.timeoutInterval = 10
+                    let (data, response) = try await URLSession.shared.data(for: request)
+                    guard (response as? HTTPURLResponse)?.statusCode == 200,
+                          let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          json["code"] as? Int == 200,
+                          let profile = json["data"] as? [String: Any],
+                          profile["username"] as? String == "admin" else { return }
+                    let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                    guard FileManager.default.fileExists(atPath: dir.appendingPathComponent("OpenList/data.db").path) else { return }
+                    try "ready".write(to: dir.appendingPathComponent("probe.ok"), atomically: true, encoding: .utf8)
+                } catch {
+                    MobileDiagnostics.shared.error("BootProbe", "startup or HTTP failure")
+                }
+            }
+        }
+    }
+}
