@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import AVKit
+import CryptoKit
 import ImageIO
 import OpenListCore
 import OpenListSDK
@@ -76,8 +77,7 @@ public enum MediaKind: String, Sendable {
     }
 }
 
-/// Resolves crisp, full-resolution native macOS Finder icons (real 3D blue glass folders,
-/// PDF, Pages, Office, ZIP, DMG, Swift, MP4, PNG, etc.) via `NSWorkspace.shared.icon(for:)`.
+/// Resolves crisp, full-resolution native macOS Finder icons via `NSWorkspace.shared.icon(for:)`.
 @MainActor
 public enum NativeFinderIconProvider {
     private static var cache: [String: NSImage] = [:]
@@ -108,54 +108,219 @@ public enum NativeFinderIconProvider {
     }
 }
 
-/// Fast, navigation-cancellation-aware thumbnail & poster cover cache:
-/// - Paired video + NFO + Poster: loads ONLY the lightweight poster image (ZERO video frame extraction!)
-/// - Folder covers: checks local SQLite index first with ZERO extra directory RPCs (NEVER runs AVAssetImageGenerator for folders!)
-/// - Cancels pending requests immediately on subfolder navigation so browsing never lags.
+// MARK: - Bundled Universal Media Tools (FFmpeg / FFprobe / mpv)
+
+public enum BundledMediaTools {
+    private static let mpvPreferredExtensions: Set<String> = [
+        "mkv", "ts", "m2ts", "mts", "flv", "rmvb", "wmv", "avi", "mxf", "vob", "ogv", "webm"
+    ]
+
+    private static let subtitleExtensions: Set<String> = ["srt", "ass", "ssa", "vtt"]
+
+    public static var cinemaResourcesDir: URL? {
+        Bundle.main.resourceURL?.appendingPathComponent("Cinema", isDirectory: true)
+    }
+
+    public static var ffmpegURL: URL? {
+        if let dir = cinemaResourcesDir {
+            let bundled = dir.appendingPathComponent("ffmpeg/ffmpeg")
+            if FileManager.default.isExecutableFile(atPath: bundled.path) { return bundled }
+        }
+        for path in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+            if FileManager.default.isExecutableFile(atPath: path) { return URL(fileURLWithPath: path) }
+        }
+        return nil
+    }
+
+    public static var ffprobeURL: URL? {
+        if let dir = cinemaResourcesDir {
+            let bundled = dir.appendingPathComponent("ffmpeg/ffprobe")
+            if FileManager.default.isExecutableFile(atPath: bundled.path) { return bundled }
+        }
+        for path in ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe"] {
+            if FileManager.default.isExecutableFile(atPath: path) { return URL(fileURLWithPath: path) }
+        }
+        return nil
+    }
+
+    public static var mpvURL: URL? {
+        if let dir = cinemaResourcesDir {
+            let pathFile = dir.appendingPathComponent("player-path.txt")
+            if let rel = try? String(contentsOf: pathFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+               !rel.isEmpty {
+                let exe = dir.appendingPathComponent(rel)
+                if FileManager.default.isExecutableFile(atPath: exe.path) { return exe }
+            }
+            let direct = dir.appendingPathComponent("mpv.app/Contents/MacOS/mpv")
+            if FileManager.default.isExecutableFile(atPath: direct.path) { return direct }
+        }
+        for path in ["/opt/homebrew/bin/mpv", "/usr/local/bin/mpv"] {
+            if FileManager.default.isExecutableFile(atPath: path) { return URL(fileURLWithPath: path) }
+        }
+        return nil
+    }
+
+    public static func shouldPreferMpv(fileName: String) -> Bool {
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        return mpvPreferredExtensions.contains(ext)
+    }
+
+    public static func collectSiblingSubtitleURLs(
+        for item: RemoteFileItem,
+        siblings: [RemoteFileItem],
+        client: OpenListClient
+    ) -> [URL] {
+        let stem = (item.name as NSString).deletingPathExtension.lowercased()
+        guard !stem.isEmpty else { return [] }
+        var urls: [URL] = []
+        for s in siblings where !s.isDir {
+            let ext = (s.name as NSString).pathExtension.lowercased()
+            guard subtitleExtensions.contains(ext) else { continue }
+            if s.name.lowercased().hasPrefix(stem + "."),
+               let u = client.proxyStreamURL(for: s.path, sign: s.sign) {
+                urls.append(u)
+                if urls.count >= 12 { break }
+            }
+        }
+        return urls
+    }
+
+    @discardableResult
+    public static func launchMpv(
+        streamURL: URL,
+        title: String,
+        subtitleURLs: [URL] = [],
+        startFullscreen: Bool = false
+    ) -> Bool {
+        guard let exe = mpvURL else { return false }
+        let proc = Process()
+        proc.executableURL = exe
+        var args: [String] = []
+        if let uiDir = cinemaResourcesDir?.appendingPathComponent("ui"),
+           FileManager.default.fileExists(atPath: uiDir.path) {
+            args.append("--config-dir=\(uiDir.path)")
+            args.append("--osc=no")
+        }
+        let cleanTitle = title.replacingOccurrences(of: "\n", with: " ").prefix(180)
+        args.append(contentsOf: [
+            "--no-terminal",
+            "--force-window=yes",
+            "--autofit=85%x85%",
+            "--hwdec=auto-safe",
+            "--force-media-title=\(cleanTitle)",
+            "--sub-auto=no",
+            "--ytdl=no",
+            "--slang=zh,chi,zho,chs,eng",
+            "--alang=zh,chi,zho,jpn,eng",
+            "--cache=yes"
+        ])
+        if startFullscreen { args.append("--fs=yes") }
+        for sub in subtitleURLs {
+            args.append("--sub-file=\(sub.absoluteString)")
+        }
+        args.append("--")
+        args.append(streamURL.absoluteString)
+        proc.arguments = args
+        if let dir = cinemaResourcesDir { proc.currentDirectoryURL = dir }
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    public static func formatDuration(_ seconds: Double) -> String? {
+        guard seconds.isFinite && seconds >= 1 else { return nil }
+        let total = Int(seconds.rounded())
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 { return String(format: "%d:%02d:%02d", h, m, s) }
+        return String(format: "%02d:%02d", m, s)
+    }
+}
+
+// MARK: - Media Cover + Video Metadata Cache (FFmpeg + AVFoundation + Disk Cache)
+
+public struct MediaCoverMeta: Codable, Sendable, Hashable {
+    public var durationText: String?
+    public var resolutionText: String?
+
+    public init(durationText: String? = nil, resolutionText: String? = nil) {
+        self.durationText = durationText
+        self.resolutionText = resolutionText
+    }
+}
+
+public final class MediaCoverEntry: NSObject {
+    public let image: NSImage
+    public let meta: MediaCoverMeta
+    public init(image: NSImage, meta: MediaCoverMeta = MediaCoverMeta()) {
+        self.image = image
+        self.meta = meta
+    }
+}
+
 @MainActor
 public final class MediaCoverCache {
     public static let shared = MediaCoverCache()
 
-    private let cache = NSCache<NSString, NSImage>()
+    private let cache = NSCache<NSString, MediaCoverEntry>()
+    private var failedUntil: [String: Date] = [:]
     private var activeImageJobs = 0
     private var activeVideoFrameJobs = 0
     public var generation = UUID()
     public var navigationEpoch: Int = 0
 
+    private let diskCacheDir: URL
+
     private init() {
-        cache.countLimit = 400
-        cache.totalCostLimit = 96 * 1024 * 1024
+        cache.countLimit = 450
+        cache.totalCostLimit = 128 * 1024 * 1024
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        diskCacheDir = caches.appendingPathComponent("OpenListDrive/MediaCovers", isDirectory: true)
+        try? FileManager.default.createDirectory(at: diskCacheDir, withIntermediateDirectories: true)
     }
 
     public func reset() {
         cache.removeAllObjects()
+        failedUntil.removeAll()
         generation = UUID()
         navigationEpoch &+= 1
     }
 
-    /// Cancels stale pending thumbnail jobs from the previous folder without flushing cached images.
     public func cancelPendingForNavigation() {
         navigationEpoch &+= 1
     }
 
-    public func loadCover(
+    private func diskPaths(forKey key: String) -> (img: URL, meta: URL) {
+        let hex = SHA256.hash(data: Data(key.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
+        return (
+            diskCacheDir.appendingPathComponent("\(hex).jpg"),
+            diskCacheDir.appendingPathComponent("\(hex).json")
+        )
+    }
+
+    public func loadCoverEntry(
         for item: RemoteFileItem,
         overridePoster: RemoteFileItem? = nil,
         client: OpenListClient,
         database: MetadataDatabase? = nil,
         siteID: UUID? = nil,
         allowVideoFrameFallback: Bool = true
-    ) async -> NSImage? {
-        // 1. If a paired same-stem Poster exists (video + NFO + poster), ALWAYS load the poster directly
-        //    and NEVER invoke AVAssetImageGenerator on the video!
+    ) async -> MediaCoverEntry? {
+        // 1. Paired same-stem Poster/Thumb -> load ONLY the lightweight poster image (ZERO video frame probing!)
         if let poster = overridePoster {
             return await loadLightweightImage(for: poster, client: client)
         }
 
         let kind = MediaKind.classify(item)
 
-        // 2. For folders: ONLY use explicit item.thumb OR zero-network local SQLite index lookup!
-        //    NEVER fire recursive listDirectory or video frame extraction per folder row (that caused subfolder lag!).
+        // 2. Folder: server thumb or zero-network SQLite cached poster
         if kind == .folder {
             if !item.thumb.isEmpty {
                 return await loadLightweightImage(for: item, client: client)
@@ -167,23 +332,53 @@ public final class MediaCoverCache {
             return nil
         }
 
-        // 3. Photos or items with server-provided thumb
-        if kind == .photo || !item.thumb.isEmpty {
+        // 3. Photo or server-provided thumb
+        if kind == .photo || (!item.thumb.isEmpty && kind != .video) {
             return await loadLightweightImage(for: item, client: client)
         }
 
-        // 4. Video without paired poster: optional lightweight fallback (strictly capped to 2 concurrent jobs)
-        if kind == .video && allowVideoFrameFallback {
-            return await loadVideoFrame(for: item, client: client)
+        // 4. Video without paired poster: extract crisp 16:9 frame + duration + resolution via FFmpeg/AVFoundation (disk cached!)
+        if kind == .video {
+            if !item.thumb.isEmpty, let serverThumb = await loadLightweightImage(for: item, client: client) {
+                return serverThumb
+            }
+            if allowVideoFrameFallback {
+                return await loadVideoSnapshot(for: item, client: client)
+            }
         }
 
         return nil
     }
 
-    private func loadLightweightImage(for item: RemoteFileItem, client: OpenListClient) async -> NSImage? {
-        let cacheKey = "img|\(item.path)|\(item.size)|\(item.modified?.timeIntervalSince1970 ?? 0)" as NSString
-        if let hit = cache.object(forKey: cacheKey) {
-            return hit
+    public func loadCover(
+        for item: RemoteFileItem,
+        overridePoster: RemoteFileItem? = nil,
+        client: OpenListClient,
+        database: MetadataDatabase? = nil,
+        siteID: UUID? = nil,
+        allowVideoFrameFallback: Bool = true
+    ) async -> NSImage? {
+        await loadCoverEntry(
+            for: item,
+            overridePoster: overridePoster,
+            client: client,
+            database: database,
+            siteID: siteID,
+            allowVideoFrameFallback: allowVideoFrameFallback
+        )?.image
+    }
+
+    private func loadLightweightImage(for item: RemoteFileItem, client: OpenListClient) async -> MediaCoverEntry? {
+        let rawKey = "img|\(item.path)|\(item.size)|\(item.modified?.timeIntervalSince1970 ?? 0)"
+        let cacheKey = rawKey as NSString
+        if let hit = cache.object(forKey: cacheKey) { return hit }
+        if let until = failedUntil[rawKey], until > Date() { return nil }
+
+        let paths = diskPaths(forKey: rawKey)
+        if let data = try? Data(contentsOf: paths.img), let diskImg = NSImage(data: data) {
+            let entry = MediaCoverEntry(image: diskImg)
+            cache.setObject(entry, forKey: cacheKey, cost: data.count * 3)
+            return entry
         }
 
         let startEpoch = navigationEpoch
@@ -198,50 +393,164 @@ public final class MediaCoverCache {
 
         var cgImage: CGImage?
         if !item.thumb.isEmpty, let thumbURL = URL(string: item.thumb, relativeTo: client.baseURL) {
-            cgImage = try? await Self.loadImageThumbnail(from: thumbURL, maxPixels: 480, maxBytes: 4 * 1024 * 1024)
+            cgImage = try? await Self.loadImageThumbnail(from: thumbURL, maxPixels: 560, maxBytes: 4 * 1024 * 1024)
         }
         if cgImage == nil,
            !item.isDir,
            item.size <= 16 * 1024 * 1024,
            let streamURL = client.proxyStreamURL(for: item.path, sign: item.sign) {
-            cgImage = try? await Self.loadImageThumbnail(from: streamURL, maxPixels: 480, maxBytes: 16 * 1024 * 1024)
+            cgImage = try? await Self.loadImageThumbnail(from: streamURL, maxPixels: 560, maxBytes: 16 * 1024 * 1024)
         }
 
-        guard let cg = cgImage, !Task.isCancelled, currentGen == generation else { return nil }
+        guard let cg = cgImage, !Task.isCancelled, currentGen == generation else {
+            failedUntil[rawKey] = Date().addingTimeInterval(60)
+            return nil
+        }
         let image = NSImage(cgImage: cg, size: .zero)
-        cache.setObject(image, forKey: cacheKey, cost: cg.bytesPerRow * cg.height)
-        return image
+        let entry = MediaCoverEntry(image: image)
+        cache.setObject(entry, forKey: cacheKey, cost: cg.bytesPerRow * cg.height)
+        Self.writeJPEGToDisk(cg, to: paths.img)
+        return entry
     }
 
-    private func loadVideoFrame(for item: RemoteFileItem, client: OpenListClient) async -> NSImage? {
-        let cacheKey = "vid|\(item.path)|\(item.size)|\(item.modified?.timeIntervalSince1970 ?? 0)" as NSString
-        if let hit = cache.object(forKey: cacheKey) {
-            return hit
+    private func loadVideoSnapshot(for item: RemoteFileItem, client: OpenListClient) async -> MediaCoverEntry? {
+        let rawKey = "vid2|\(item.path)|\(item.size)|\(item.modified?.timeIntervalSince1970 ?? 0)"
+        let cacheKey = rawKey as NSString
+        if let hit = cache.object(forKey: cacheKey) { return hit }
+        if let until = failedUntil[rawKey], until > Date() { return nil }
+
+        let paths = diskPaths(forKey: rawKey)
+        if let data = try? Data(contentsOf: paths.img), let diskImg = NSImage(data: data) {
+            let meta = (try? JSONDecoder().decode(MediaCoverMeta.self, from: Data(contentsOf: paths.meta))) ?? MediaCoverMeta()
+            let entry = MediaCoverEntry(image: diskImg, meta: meta)
+            cache.setObject(entry, forKey: cacheKey, cost: data.count * 3)
+            return entry
         }
 
         let startEpoch = navigationEpoch
         let currentGen = generation
-        while activeVideoFrameJobs >= 2 && !Task.isCancelled && startEpoch == navigationEpoch {
-            try? await Task.sleep(nanoseconds: 80_000_000)
+        while activeVideoFrameJobs >= 3 && !Task.isCancelled && startEpoch == navigationEpoch {
+            try? await Task.sleep(nanoseconds: 70_000_000)
         }
         guard !Task.isCancelled, startEpoch == navigationEpoch, currentGen == generation else { return nil }
 
         activeVideoFrameJobs += 1
         defer { activeVideoFrameJobs -= 1 }
 
-        guard let streamURL = client.proxyStreamURL(for: item.path, sign: item.sign),
-              let cg = try? await Self.extractVideoFrame(from: streamURL),
-              !Task.isCancelled, currentGen == generation else {
+        // Resolve proxy URL (fetch sign once if missing so Quark/Crypt/115 work!)
+        var sign = item.sign
+        if sign.isEmpty, let full = try? await client.getItem(path: item.path) {
+            sign = full.sign
+        }
+        guard let streamURL = client.proxyStreamURL(for: item.path, sign: sign) else {
+            failedUntil[rawKey] = Date().addingTimeInterval(90)
             return nil
         }
-        let image = NSImage(cgImage: cg, size: .zero)
-        cache.setObject(image, forKey: cacheKey, cost: cg.bytesPerRow * cg.height)
-        return image
+
+        // Prefer bundled FFmpeg/FFprobe (handles Quark, MKV, AVI, HEVC, Crypt, all formats!), fallback to AVFoundation
+        var extracted: (cg: CGImage, meta: MediaCoverMeta)? = await Task.detached(priority: .utility) {
+            Self.extractWithFFmpeg(url: streamURL)
+        }.value
+
+        if extracted == nil {
+            extracted = try? await Self.extractVideoWithAVFoundation(from: streamURL)
+        }
+
+        guard let result = extracted, !Task.isCancelled, currentGen == generation else {
+            failedUntil[rawKey] = Date().addingTimeInterval(90)
+            return nil
+        }
+
+        let image = NSImage(cgImage: result.cg, size: .zero)
+        let entry = MediaCoverEntry(image: image, meta: result.meta)
+        cache.setObject(entry, forKey: cacheKey, cost: result.cg.bytesPerRow * result.cg.height)
+        Self.writeJPEGToDisk(result.cg, to: paths.img)
+        if let metaBytes = try? JSONEncoder().encode(result.meta) {
+            try? metaBytes.write(to: paths.meta, options: .atomic)
+        }
+        return entry
+    }
+
+    private nonisolated static func writeJPEGToDisk(_ cg: CGImage, to url: URL) {
+        let rep = NSBitmapImageRep(cgImage: cg)
+        if let jpg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.80]) {
+            try? jpg.write(to: url, options: .atomic)
+        }
+    }
+
+    /// Extracts a 16:9 video frame + real duration + resolution using bundled Jellyfin FFmpeg / FFprobe.
+    private nonisolated static func extractWithFFmpeg(url: URL) -> (cg: CGImage, meta: MediaCoverMeta)? {
+        guard let ffmpeg = BundledMediaTools.ffmpegURL else { return nil }
+        var meta = MediaCoverMeta()
+
+        // 1. Probe duration & resolution quickly with ffprobe (5s timeout)
+        if let ffprobe = BundledMediaTools.ffprobeURL {
+            let p = Process()
+            p.executableURL = ffprobe
+            p.arguments = [
+                "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=width,height:format=duration",
+                "-of", "json",
+                url.absoluteString
+            ]
+            let out = Pipe()
+            p.standardOutput = out
+            p.standardError = FileHandle.nullDevice
+            if (try? p.run()) != nil {
+                let deadline = Date().addingTimeInterval(6)
+                while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
+                if p.isRunning { p.terminate() }
+                let data = out.fileHandleForReading.readDataToEndOfFile()
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    if let fmt = obj["format"] as? [String: Any],
+                       let durStr = fmt["duration"] as? String,
+                       let dur = Double(durStr) {
+                        meta.durationText = BundledMediaTools.formatDuration(dur)
+                    }
+                    if let streams = obj["streams"] as? [[String: Any]], let first = streams.first,
+                       let w = first["width"] as? Int, let h = first["height"] as? Int, w > 0, h > 0 {
+                        meta.resolutionText = "\(w) × \(h)"
+                    }
+                }
+            }
+        }
+
+        // 2. Grab crisp frame at 12s (or 0s fallback) via ffmpeg piped to stdout as MJPEG
+        for seekSec in ["12", "1"] {
+            let p = Process()
+            p.executableURL = ffmpeg
+            p.arguments = [
+                "-hide_banner", "-loglevel", "error",
+                "-ss", seekSec,
+                "-i", url.absoluteString,
+                "-frames:v", "1",
+                "-vf", "scale=520:-2:force_original_aspect_ratio=decrease",
+                "-q:v", "4",
+                "-f", "image2pipe",
+                "-vcodec", "mjpeg",
+                "pipe:1"
+            ]
+            let out = Pipe()
+            p.standardOutput = out
+            p.standardError = FileHandle.nullDevice
+            guard (try? p.run()) != nil else { continue }
+            let deadline = Date().addingTimeInterval(10)
+            while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
+            if p.isRunning { p.terminate() }
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            if data.count > 256,
+               let src = CGImageSourceCreateWithData(data as CFData, nil),
+               let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+                return (cg, meta)
+            }
+        }
+        return nil
     }
 
     public nonisolated static func loadImageThumbnail(from url: URL, maxPixels: Int, maxBytes: Int) async throws -> CGImage {
         var req = URLRequest(url: url)
-        req.timeoutInterval = 12
+        req.timeoutInterval = 14
         let (data, response) = try await URLSession.shared.data(for: req)
         try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse, http.statusCode == 200, data.count <= maxBytes else {
@@ -259,22 +568,31 @@ public final class MediaCoverCache {
         return cg
     }
 
-    public nonisolated static func extractVideoFrame(from url: URL) async throws -> CGImage {
+    public nonisolated static func extractVideoWithAVFoundation(from url: URL) async throws -> (cg: CGImage, meta: MediaCoverMeta) {
         let asset = AVURLAsset(url: url)
+        var meta = MediaCoverMeta()
+        if let dur = try? await asset.load(.duration) {
+            meta.durationText = BundledMediaTools.formatDuration(dur.seconds)
+        }
+        if let track = try? await asset.loadTracks(withMediaType: .video).first,
+           let nat = try? await track.load(.naturalSize), nat.width > 0, nat.height > 0 {
+            meta.resolutionText = "\(Int(abs(nat.width))) × \(Int(abs(nat.height)))"
+        }
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 480, height: 320)
+        generator.maximumSize = CGSize(width: 520, height: 340)
+        let cg: CGImage
         do {
-            return try await generator.image(at: CMTime(seconds: 1, preferredTimescale: 600)).image
+            cg = try await generator.image(at: CMTime(seconds: 5, preferredTimescale: 600)).image
         } catch {
-            return try await generator.image(at: .zero).image
+            cg = try await generator.image(at: .zero).image
         }
+        return (cg, meta)
     }
 }
 
-/// High-DPI Finder-native icon & media cover renderer.
-/// - Renders full-res macOS Finder 3D folders & document icons when no media cover exists
-/// - Uses paired poster artwork directly when a video has matching `.nfo` + poster (skipping video frame extraction!)
+// MARK: - Media Thumbnail Renderer (Cinema-Style 16:9 Widescreen Cards + Compact List Mode)
+
 struct MediaThumbnailView: View {
     let item: RemoteFileItem
     let overridePoster: RemoteFileItem?
@@ -283,8 +601,9 @@ struct MediaThumbnailView: View {
     let siteID: UUID?
     let allowVideoFrameFallback: Bool
     let large: Bool
+    var onMetaLoaded: ((MediaCoverMeta) -> Void)? = nil
 
-    @ViewState private var thumbnail: NSImage?
+    @ViewState private var entry: MediaCoverEntry?
 
     init(
         item: RemoteFileItem,
@@ -293,7 +612,8 @@ struct MediaThumbnailView: View {
         database: MetadataDatabase? = nil,
         siteID: UUID? = nil,
         allowVideoFrameFallback: Bool = true,
-        large: Bool
+        large: Bool,
+        onMetaLoaded: ((MediaCoverMeta) -> Void)? = nil
     ) {
         self.item = item
         self.overridePoster = overridePoster
@@ -302,55 +622,24 @@ struct MediaThumbnailView: View {
         self.siteID = siteID
         self.allowVideoFrameFallback = allowVideoFrameFallback
         self.large = large
+        self.onMetaLoaded = onMetaLoaded
     }
 
     var body: some View {
         let kind = MediaKind.classify(item)
-        let boxWidth: CGFloat = large ? 136 : 36
-        let boxHeight: CGFloat = large ? 96 : 30
-
-        ZStack {
-            if let thumbnail {
-                Image(nsImage: thumbnail)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: boxWidth, height: boxHeight)
-                    .clipped()
-                    .clipShape(RoundedRectangle(cornerRadius: large ? 12 : 6, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: large ? 12 : 6, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.26), lineWidth: 0.75)
-                    )
-                    .shadow(color: .black.opacity(large ? 0.14 : 0.08), radius: large ? 8 : 3, x: 0, y: large ? 4 : 1)
-                    .overlay(alignment: .bottomTrailing) {
-                        if kind == .video || kind == .folder {
-                            Image(systemName: kind == .folder ? "folder.fill" : "play.fill")
-                                .font(.system(size: large ? 10 : 7, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(large ? 5 : 3)
-                                .background(.ultraThinMaterial, in: Circle())
-                                .environment(\.colorScheme, .dark)
-                                .padding(large ? 6 : 2)
-                        }
-                    }
+        Group {
+            if large {
+                widescreenCard(kind: kind)
             } else {
-                let nativeIcon = NativeFinderIconProvider.icon(for: item)
-                let iconSize: CGFloat = large ? (item.isDir ? 82 : 74) : 28
-                Image(nsImage: nativeIcon)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFit()
-                    .frame(width: iconSize, height: iconSize)
-                    .shadow(color: .black.opacity(large ? 0.12 : 0.04), radius: large ? 6 : 1, x: 0, y: large ? 3 : 1)
+                compactListIcon(kind: kind)
             }
         }
-        .frame(width: boxWidth, height: boxHeight)
         .task(id: "\(item.path)|\(overridePoster?.path ?? "")|\(item.size)|\(MediaCoverCache.shared.generation.uuidString)") {
-            thumbnail = nil
+            entry = nil
             guard let client else { return }
-            try? await Task.sleep(nanoseconds: 35_000_000)
+            try? await Task.sleep(nanoseconds: 25_000_000)
             guard !Task.isCancelled else { return }
-            thumbnail = await MediaCoverCache.shared.loadCover(
+            let loaded = await MediaCoverCache.shared.loadCoverEntry(
                 for: item,
                 overridePoster: overridePoster,
                 client: client,
@@ -358,31 +647,297 @@ struct MediaThumbnailView: View {
                 siteID: siteID,
                 allowVideoFrameFallback: allowVideoFrameFallback
             )
+            entry = loaded
+            if let meta = loaded?.meta {
+                onMetaLoaded?(meta)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func widescreenCard(kind: MediaKind) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(kind == .video ? Color.black.opacity(0.86) : Color.primary.opacity(0.045))
+
+            if let loaded = entry {
+                Image(nsImage: loaded.image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+            } else if kind == .video {
+                VStack(spacing: 8) {
+                    Image(systemName: "play.rectangle.fill")
+                        .font(.system(size: 36))
+                        .foregroundStyle(.white.opacity(0.72))
+                    Text((item.name as NSString).pathExtension.uppercased())
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+            } else {
+                let nativeIcon = NativeFinderIconProvider.icon(for: item)
+                Image(nsImage: nativeIcon)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(width: item.isDir ? 78 : 68, height: item.isDir ? 78 : 68)
+                    .shadow(color: .black.opacity(0.10), radius: 5, x: 0, y: 2)
+            }
+        }
+        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+        )
+        .overlay(alignment: .bottomTrailing) {
+            if kind == .video {
+                let badge = entry?.meta.durationText
+                HStack(spacing: 4) {
+                    if badge == nil {
+                        Image(systemName: "play.fill").font(.system(size: 9, weight: .bold))
+                    }
+                    Text(badge ?? (item.name as NSString).pathExtension.uppercased())
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .padding(7)
+            } else if kind == .folder && entry != nil {
+                Image(systemName: "folder.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(5)
+                    .background(Color.black.opacity(0.65), in: Circle())
+                    .padding(7)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func compactListIcon(kind: MediaKind) -> some View {
+        ZStack {
+            if let loaded = entry {
+                Image(nsImage: loaded.image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 44, height: 28)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            } else {
+                Image(nsImage: NativeFinderIconProvider.icon(for: item))
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(width: 26, height: 26)
+            }
+        }
+        .frame(width: 44, height: 28)
+    }
+}
+
+// MARK: - Reusable Native Fullscreen AVPlayerView & Continuous Zoomable Image Canvas
+
+/// Wraps AppKit's `AVPlayerView` with native fullscreen toggle button, PiP, floating transport controls,
+/// and playback speed menu — vastly superior to SwiftUI `VideoPlayer` on macOS!
+struct NativeFullscreenAVPlayerView: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.player = player
+        view.controlsStyle = .floating
+        view.showsFullScreenToggleButton = true
+        view.allowsPictureInPicturePlayback = true
+        view.showsFrameSteppingButtons = false
+        view.showsSharingServiceButton = false
+        view.videoGravity = .resizeAspect
+        return view
+    }
+
+    func updateNSView(_ nsView: AVPlayerView, context: Context) {
+        if nsView.player !== player {
+            nsView.player = player
         }
     }
 }
 
-/// Payload for opening the gallery-enabled media preview sheet with sibling navigation.
+/// Reusable smooth continuous image zoom & pan canvas for macOS (Trackpad pinch + drag pan + double-click toggle).
+struct ZoomableMacImageView: View {
+    let image: NSImage
+    @Binding var zoomScale: CGFloat
+    @Binding var panOffset: CGSize
+    @ViewState private var gestureMagnification: CGFloat = 1.0
+    @ViewState private var dragStartOffset: CGSize = .zero
+    @ViewState private var isDragging = false
+
+    private var effectiveScale: CGFloat {
+        min(6.0, max(1.0, zoomScale * gestureMagnification))
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            Image(nsImage: image)
+                .resizable()
+                .scaledToFit()
+                .frame(width: geo.size.width, height: geo.size.height)
+                .scaleEffect(effectiveScale)
+                .offset(panOffset)
+                .contentShape(Rectangle())
+                .gesture(
+                    MagnifyGesture()
+                        .onChanged { value in
+                            gestureMagnification = value.magnification
+                        }
+                        .onEnded { value in
+                            let next = min(6.0, max(1.0, zoomScale * value.magnification))
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                zoomScale = next
+                                gestureMagnification = 1.0
+                                if next <= 1.01 { panOffset = .zero }
+                            }
+                        }
+                )
+                .simultaneousGesture(
+                    DragGesture()
+                        .onChanged { value in
+                            guard effectiveScale > 1.02 else { return }
+                            if !isDragging {
+                                isDragging = true
+                                dragStartOffset = panOffset
+                            }
+                            panOffset = CGSize(
+                                width: dragStartOffset.width + value.translation.width,
+                                height: dragStartOffset.height + value.translation.height
+                            )
+                        }
+                        .onEnded { _ in
+                            isDragging = false
+                        }
+                )
+                .onTapGesture(count: 2) {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        if zoomScale > 1.05 {
+                            zoomScale = 1.0
+                            panOffset = .zero
+                        } else {
+                            zoomScale = 2.5
+                        }
+                    }
+                }
+        }
+        .clipped()
+    }
+}
+
+// MARK: - Dedicated Fullscreen-Capable Native Theater Window (Replaces Cramped Non-Fullscreen Sheet!)
+
 struct MediaGallerySession: Identifiable {
     let id = UUID()
     let items: [RemoteFileItem]
     let initialItem: RemoteFileItem
 }
 
-/// Built-in native online media gallery & player (Hi-DPI Image Gallery with Left/Right prev/next
-/// navigation & adjacent prefetching + AVPlayer for Video/Audio + one-click Quick Look).
+@MainActor
+final class MediaTheaterWindowController: NSObject, NSWindowDelegate {
+    static let shared = MediaTheaterWindowController()
+
+    private var window: NSWindow?
+
+    func open(coordinator: AppCoordinator, items: [RemoteFileItem], initialItem: RemoteFileItem, allDirectoryItems: [RemoteFileItem] = []) {
+        let kind = MediaKind.classify(initialItem)
+
+        // For MKV / AVI / FLV / TS / WMV / WebM / RMVB, immediately launch bundled universal mpv player!
+        if kind == .video,
+           BundledMediaTools.shouldPreferMpv(fileName: initialItem.name),
+           BundledMediaTools.mpvURL != nil,
+           let site = coordinator.selectedSite,
+           let client = coordinator.client(for: site.id) {
+            Task {
+                var sign = initialItem.sign
+                if sign.isEmpty, let full = try? await client.getItem(path: initialItem.path) { sign = full.sign }
+                if let url = client.proxyStreamURL(for: initialItem.path, sign: sign) {
+                    let subs = BundledMediaTools.collectSiblingSubtitleURLs(for: initialItem, siblings: allDirectoryItems, client: client)
+                    if BundledMediaTools.launchMpv(streamURL: url, title: initialItem.name, subtitleURLs: subs) {
+                        return
+                    }
+                }
+                self.presentTheaterWindow(coordinator: coordinator, items: items, initialItem: initialItem, allDirectoryItems: allDirectoryItems)
+            }
+            return
+        }
+
+        presentTheaterWindow(coordinator: coordinator, items: items, initialItem: initialItem, allDirectoryItems: allDirectoryItems)
+    }
+
+    private func presentTheaterWindow(
+        coordinator: AppCoordinator,
+        items: [RemoteFileItem],
+        initialItem: RemoteFileItem,
+        allDirectoryItems: [RemoteFileItem]
+    ) {
+        if let existing = window {
+            existing.close()
+            window = nil
+        }
+
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1120, height: 720),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = initialItem.name
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        win.backgroundColor = .black
+        win.appearance = NSAppearance(named: .darkAqua)
+        win.collectionBehavior = [.fullScreenPrimary, .managed]
+        win.isReleasedWhenClosed = false
+        win.delegate = self
+
+        let rootView = OnlineMediaPreviewSheet(
+            coordinator: coordinator,
+            items: items,
+            initialItem: initialItem,
+            allDirectoryItems: allDirectoryItems,
+            hostWindow: win
+        )
+        win.contentViewController = NSHostingController(rootView: rootView)
+        win.center()
+        win.makeKeyAndOrderFront(nil)
+        self.window = win
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if let w = notification.object as? NSWindow, w === window {
+            window = nil
+        }
+    }
+}
+
+/// Fullscreen-capable native theater media player & zoomable image gallery (ZERO Quick Look bloat!).
 struct OnlineMediaPreviewSheet: View {
     @Bindable var coordinator: AppCoordinator
     let items: [RemoteFileItem]
     let initialItem: RemoteFileItem
+    let allDirectoryItems: [RemoteFileItem]
+    weak var hostWindow: NSWindow?
     @Environment(\.dismiss) private var dismiss
 
     @ViewState private var currentIndex: Int = 0
     @ViewState private var image: NSImage?
     @ViewState private var player: AVPlayer?
+    @ViewState private var currentStreamURL: URL?
     @ViewState private var errorMessage: String?
     @ViewState private var isLoading = true
     @ViewState private var prefetchedImages: [String: NSImage] = [:]
+    @ViewState private var zoomScale: CGFloat = 1.0
+    @ViewState private var panOffset: CGSize = .zero
+    @ViewState private var statusObservation: NSKeyValueObservation?
 
     private var currentItem: RemoteFileItem {
         guard items.indices.contains(currentIndex) else { return initialItem }
@@ -392,11 +947,19 @@ struct OnlineMediaPreviewSheet: View {
     private var hasPrevious: Bool { currentIndex > 0 }
     private var hasNext: Bool { currentIndex < items.count - 1 }
 
-    init(coordinator: AppCoordinator, items: [RemoteFileItem], initialItem: RemoteFileItem) {
+    init(
+        coordinator: AppCoordinator,
+        items: [RemoteFileItem],
+        initialItem: RemoteFileItem,
+        allDirectoryItems: [RemoteFileItem] = [],
+        hostWindow: NSWindow? = nil
+    ) {
         self.coordinator = coordinator
         let effectiveItems = items.isEmpty ? [initialItem] : items
         self.items = effectiveItems
         self.initialItem = initialItem
+        self.allDirectoryItems = allDirectoryItems
+        self.hostWindow = hostWindow
         let startIdx = effectiveItems.firstIndex(where: { $0.path == initialItem.path }) ?? 0
         self._currentIndex = ViewState(initialValue: startIdx)
     }
@@ -405,193 +968,246 @@ struct OnlineMediaPreviewSheet: View {
         let activeItem = currentItem
         let kind = MediaKind.classify(activeItem)
         VStack(spacing: 0) {
-            // Top Bar
-            HStack(spacing: 12) {
-                Image(nsImage: NativeFinderIconProvider.icon(for: activeItem))
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 28, height: 28)
+            // Sleek Dark Theater Top Bar (No Quick Look bloat, clean dark-glass buttons, true Fullscreen & Zoom!)
+            HStack(spacing: 10) {
+                Color.clear.frame(width: hostWindow != nil ? 68 : 0, height: 1)
+
                 VStack(alignment: .leading, spacing: 1) {
                     Text(activeItem.name)
                         .font(.headline)
+                        .foregroundStyle(.white)
                         .lineLimit(1)
                     HStack(spacing: 6) {
                         if items.count > 1 {
                             Text("\(currentIndex + 1) / \(items.count)")
                                 .font(.caption.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(Color.accentColor)
-                            Text("·").foregroundStyle(.tertiary)
+                            Text("·").foregroundStyle(.white.opacity(0.4))
                         }
                         Text("\(kind.displayName) · \(Formatters.byteCount(activeItem.size))")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.white.opacity(0.68))
                     }
                 }
+
                 Spacer()
-                Button("使用 Quick Look 打开") {
-                    dismiss()
-                    Task { await coordinator.quickLookItem(activeItem) }
+
+                if kind == .photo {
+                    HStack(spacing: 4) {
+                        theaterIconButton("minus.magnifyingglass", help: "缩小 (⌘-)") {
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                zoomScale = max(1.0, zoomScale - 0.5)
+                                if zoomScale <= 1.01 { panOffset = .zero }
+                            }
+                        }
+                        .disabled(zoomScale <= 1.01)
+
+                        Button {
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                zoomScale = 1.0
+                                panOffset = .zero
+                            }
+                        } label: {
+                            Text("\(Int((zoomScale * 100).rounded()))%")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(minWidth: 44)
+                                .padding(.vertical, 5)
+                                .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .help("重置为 100%")
+
+                        theaterIconButton("plus.magnifyingglass", help: "放大 (⌘+)") {
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                zoomScale = min(6.0, zoomScale + 0.5)
+                            }
+                        }
+                    }
                 }
-                Button("下载到本地") {
+
+                if (kind == .video || kind == .audio) && BundledMediaTools.mpvURL != nil {
+                    theaterLabelButton("mpv 全格式", systemImage: "film.stack") {
+                        handoffToMpv(activeItem)
+                    }
+                    .help("使用内置 mpv 引擎播放（支持 MKV / HEVC / HDR / 多音轨与外挂字幕）")
+                }
+
+                theaterLabelButton("全屏", systemImage: "arrow.up.left.and.arrow.down.right") {
+                    toggleFullscreen()
+                }
+                .help("切换全屏 (F)")
+
+                theaterLabelButton("下载", systemImage: "arrow.down.circle") {
                     Task { await coordinator.downloadItemToDefaultFolder(activeItem) }
                 }
-                Button("关闭") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
+
+                theaterIconButton("xmark", help: "关闭 (Esc)") {
+                    closeTheater()
+                }
+                .keyboardShortcut(.cancelAction)
             }
-            .padding(16)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(Color(white: 0.08))
 
-            Divider()
-
-            // Main Gallery / Player Canvas with Floating Liquid Glass Prev/Next Controls
+            // Main Theater Canvas
             ZStack {
-                Color.black.opacity(kind == .photo ? 0.92 : 0.96)
+                Color.black
 
                 if let errorMessage {
-                    ContentUnavailableView(
-                        "无法在线预览",
-                        systemImage: "exclamationmark.triangle",
-                        description: Text(errorMessage)
-                    )
-                    .environment(\.colorScheme, .dark)
+                    VStack(spacing: 14) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 36))
+                            .foregroundStyle(.orange)
+                        Text("播放或预览遇到问题")
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                        Text(errorMessage)
+                            .font(.callout)
+                            .foregroundStyle(.white.opacity(0.75))
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 480)
+                        if (kind == .video || kind == .audio) && BundledMediaTools.mpvURL != nil {
+                            Button {
+                                handoffToMpv(activeItem)
+                            } label: {
+                                Label("使用内置 mpv 全格式引擎播放", systemImage: "play.fill")
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
+                    .padding(24)
                 } else if let player {
-                    VideoPlayer(player: player)
+                    NativeFullscreenAVPlayerView(player: player)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let image {
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFit()
+                    ZoomableMacImageView(image: image, zoomScale: $zoomScale, panOffset: $panOffset)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .padding(.horizontal, items.count > 1 ? 64 : 16)
-                        .padding(.vertical, 16)
-                        .transition(.opacity)
+                        .padding(.horizontal, items.count > 1 ? 56 : 12)
+                        .padding(.vertical, 12)
                 } else if isLoading {
                     VStack(spacing: 10) {
-                        ProgressView()
-                            .controlSize(.large)
+                        ProgressView().controlSize(.large).tint(.white)
                         Text("正在加载 \(activeItem.name)…")
                             .font(.callout)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.white.opacity(0.75))
                     }
-                    .environment(\.colorScheme, .dark)
                 }
 
-                // Floating Left / Right Chevron Arrows
+                // Floating Left / Right Arrows
                 if items.count > 1 {
                     HStack {
-                        Button {
-                            stepPrevious()
-                        } label: {
+                        Button { stepPrevious() } label: {
                             Image(systemName: "chevron.left")
-                                .font(.system(size: 20, weight: .semibold))
+                                .font(.system(size: 18, weight: .semibold))
                                 .foregroundStyle(.white)
-                                .frame(width: 44, height: 44)
-                                .liquidGlassCapsule(interactive: true)
-                                .environment(\.colorScheme, .dark)
+                                .frame(width: 40, height: 40)
+                                .background(Color.black.opacity(0.55), in: Circle())
                         }
                         .buttonStyle(.plain)
                         .disabled(!hasPrevious)
-                        .opacity(hasPrevious ? 0.95 : 0.25)
-                        .help("上一张 (←)")
-                        .padding(.leading, 18)
+                        .opacity(hasPrevious ? 0.92 : 0.22)
+                        .padding(.leading, 14)
 
                         Spacer()
 
-                        Button {
-                            stepNext()
-                        } label: {
+                        Button { stepNext() } label: {
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 20, weight: .semibold))
+                                .font(.system(size: 18, weight: .semibold))
                                 .foregroundStyle(.white)
-                                .frame(width: 44, height: 44)
-                                .liquidGlassCapsule(interactive: true)
-                                .environment(\.colorScheme, .dark)
+                                .frame(width: 40, height: 40)
+                                .background(Color.black.opacity(0.55), in: Circle())
                         }
                         .buttonStyle(.plain)
                         .disabled(!hasNext)
-                        .opacity(hasNext ? 0.95 : 0.25)
-                        .help("下一张 (→)")
-                        .padding(.trailing, 18)
-                    }
-                }
-
-                // Bottom Floating Liquid Glass Gallery Pill (Photos only so video scrub bar stays unobstructed)
-                if items.count > 1 && kind == .photo {
-                    VStack {
-                        Spacer()
-                        HStack(spacing: 14) {
-                            Button {
-                                stepPrevious()
-                            } label: {
-                                Label("上一张", systemImage: "chevron.left")
-                                    .font(.caption.weight(.medium))
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(!hasPrevious)
-                            .opacity(hasPrevious ? 1 : 0.35)
-
-                            Text("\(currentIndex + 1) / \(items.count)")
-                                .font(.caption.weight(.semibold).monospacedDigit())
-                                .frame(minWidth: 52)
-
-                            Button {
-                                stepNext()
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text("下一张")
-                                    Image(systemName: "chevron.right")
-                                }
-                                .font(.caption.weight(.medium))
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(!hasNext)
-                            .opacity(hasNext ? 1 : 0.35)
-                        }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .liquidGlassCapsule(interactive: true)
-                        .environment(\.colorScheme, .dark)
-                        .padding(.bottom, 16)
+                        .opacity(hasNext ? 0.92 : 0.22)
+                        .padding(.trailing, 14)
                     }
                 }
             }
-            .frame(minWidth: 880, minHeight: 540)
+            .frame(minWidth: 860, minHeight: 520)
             .focusable()
-            .onKeyPress(.leftArrow) {
-                stepPrevious()
-                return .handled
-            }
-            .onKeyPress(.rightArrow) {
-                stepNext()
-                return .handled
-            }
+            .onKeyPress(.leftArrow) { stepPrevious(); return .handled }
+            .onKeyPress(.rightArrow) { stepNext(); return .handled }
+            .onKeyPress("f") { toggleFullscreen(); return .handled }
+            .onKeyPress("+") { if kind == .photo { zoomScale = min(6.0, zoomScale + 0.5) }; return .handled }
+            .onKeyPress("=") { if kind == .photo { zoomScale = min(6.0, zoomScale + 0.5) }; return .handled }
+            .onKeyPress("-") { if kind == .photo { zoomScale = max(1.0, zoomScale - 0.5); if zoomScale <= 1.01 { panOffset = .zero } }; return .handled }
+            .onKeyPress("0") { if kind == .photo { zoomScale = 1.0; panOffset = .zero }; return .handled }
         }
+        .preferredColorScheme(.dark)
         .task(id: currentItem.path) {
+            zoomScale = 1.0
+            panOffset = .zero
+            hostWindow?.title = currentItem.name
             await loadMedia(for: currentItem)
         }
         .onDisappear {
-            player?.pause()
-            player?.replaceCurrentItem(with: nil)
-            player = nil
+            cleanupPlayer()
             prefetchedImages.removeAll()
         }
     }
 
-    private func stepPrevious() {
-        guard hasPrevious else { return }
-        currentIndex -= 1
+    private func theaterIconButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 30, height: 28)
+                .background(Color.white.opacity(0.15), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help(help)
     }
 
-    private func stepNext() {
-        guard hasNext else { return }
-        currentIndex += 1
+    private func theaterLabelButton(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(Color.white.opacity(0.15), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
     }
 
-    private func loadMedia(for target: RemoteFileItem) async {
+    private func toggleFullscreen() {
+        (hostWindow ?? NSApp.keyWindow)?.toggleFullScreen(nil)
+    }
+
+    private func closeTheater() {
+        cleanupPlayer()
+        if let hostWindow { hostWindow.close() } else { dismiss() }
+    }
+
+    private func cleanupPlayer() {
+        statusObservation?.invalidate()
+        statusObservation = nil
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
+    }
+
+    private func handoffToMpv(_ item: RemoteFileItem) {
+        cleanupPlayer()
+        guard let url = currentStreamURL,
+              let site = coordinator.selectedSite,
+              let client = coordinator.client(for: site.id) else { return }
+        let subs = BundledMediaTools.collectSiblingSubtitleURLs(for: item, siblings: allDirectoryItems, client: client)
+        if BundledMediaTools.launchMpv(streamURL: url, title: item.name, subtitleURLs: subs) {
+            closeTheater()
+        }
+    }
+
+    private func stepPrevious() { guard hasPrevious else { return }; currentIndex -= 1 }
+    private func stepNext() { guard hasNext else { return }; currentIndex += 1 }
+
+    private func loadMedia(for target: RemoteFileItem) async {
+        cleanupPlayer()
         errorMessage = nil
+        currentStreamURL = nil
 
         let kind = MediaKind.classify(target)
         if kind == .photo, let cached = prefetchedImages[target.path] {
@@ -607,13 +1223,14 @@ struct OnlineMediaPreviewSheet: View {
 
         guard let site = coordinator.selectedSite,
               let client = coordinator.client(for: site.id) else {
-            errorMessage = "当前站点不支持在线流媒体预览，请点击上方「使用 Quick Look 打开」。"
+            errorMessage = "当前站点未连接，请重新连接后重试。"
             return
         }
 
         do {
             let streamURL = try await resolveStreamURL(for: target, client: client)
             try Task.checkCancellation()
+            currentStreamURL = streamURL
 
             if kind == .photo {
                 let cg = try await MediaCoverCache.loadImageThumbnail(from: streamURL, maxPixels: 4096, maxBytes: 64 * 1024 * 1024)
@@ -624,23 +1241,42 @@ struct OnlineMediaPreviewSheet: View {
                 trimPrefetchWindow(around: currentIndex)
                 prefetchNeighbors(around: currentIndex)
             } else if kind == .video || kind == .audio {
+                // If format requires mpv (MKV/AVI/TS/FLV/WMV/WebM/RMVB), hand off automatically!
+                if kind == .video && BundledMediaTools.shouldPreferMpv(fileName: target.name) && BundledMediaTools.mpvURL != nil {
+                    let subs = BundledMediaTools.collectSiblingSubtitleURLs(for: target, siblings: allDirectoryItems, client: client)
+                    if BundledMediaTools.launchMpv(streamURL: streamURL, title: target.name, subtitleURLs: subs) {
+                        closeTheater()
+                        return
+                    }
+                }
                 let avItem = AVPlayerItem(url: streamURL)
                 avItem.preferredForwardBufferDuration = 8
+                statusObservation = avItem.observe(\.status, options: [.new]) { item, _ in
+                    if item.status == .failed {
+                        let msg = item.error?.localizedDescription ?? "AVPlayer 无法解码此媒体编码格式"
+                        Task { @MainActor in
+                            if BundledMediaTools.mpvURL != nil {
+                                self.handoffToMpv(target)
+                            } else {
+                                self.errorMessage = msg
+                            }
+                        }
+                    }
+                }
                 let p = AVPlayer(playerItem: avItem)
                 player = p
                 p.play()
             } else {
-                errorMessage = "此格式支持通过系统 Quick Look 预览（支持 PDF、Word/Excel/PPT、代码与压缩包）。"
+                errorMessage = "暂不支持在线播放此文件格式，请点击右上角「下载」保存到本地。"
             }
         } catch is CancellationError {
             return
         } catch {
-            errorMessage = "加载失败: \(error.localizedDescription)"
+            errorMessage = "加载失败：\(error.localizedDescription)"
         }
     }
 
     private func resolveStreamURL(for target: RemoteFileItem, client: OpenListClient) async throws -> URL {
-        // Fast path: if sign is already present, use proxyStreamURL directly without an extra /api/fs/get round trip!
         if !target.sign.isEmpty, let proxy = client.proxyStreamURL(for: target.path, sign: target.sign) {
             return proxy
         }

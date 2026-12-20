@@ -11,7 +11,6 @@ import SwiftUI
 public enum SidebarSection: Hashable, Identifiable {
     case files
     case photos
-    case cinema
     case favorites
     case recents
     case transfers
@@ -44,7 +43,6 @@ public final class AppCoordinator {
     public var sites: [SiteProfile] = []
     public var selectedSiteID: UUID?
     public var selectedSection: SidebarSection = .files
-    var cinemaPath: String?
 
     // Local OpenList service state
     public var localServiceState: LocalServiceState = .stopped

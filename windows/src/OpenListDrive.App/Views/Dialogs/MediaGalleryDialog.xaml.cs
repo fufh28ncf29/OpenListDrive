@@ -8,7 +8,8 @@ using Windows.System;
 namespace OpenListDrive.App.Views.Dialogs;
 
 /// <summary>
-/// Full gallery image viewer with Left/Right keyboard & button navigation (feature parity with macOS gallery preview!).
+/// Full gallery image viewer with Left/Right navigation and continuous 1x–6x zoom/pan
+/// (Ctrl+wheel, touchpad pinch, +/- buttons, double-click toggle).
 /// </summary>
 public sealed partial class MediaGalleryDialog : ContentDialog
 {
@@ -29,6 +30,30 @@ public sealed partial class MediaGalleryDialog : ContentDialog
     private void PrevButton_Click(object sender, RoutedEventArgs e) => Step(-1);
     private void NextButton_Click(object sender, RoutedEventArgs e) => Step(1);
 
+    private void ZoomIn_Click(object sender, RoutedEventArgs e)
+    {
+        var next = Math.Min(6.0f, ImageZoomViewer.ZoomFactor + 0.5f);
+        ImageZoomViewer.ChangeView(null, null, next);
+    }
+
+    private void ZoomOut_Click(object sender, RoutedEventArgs e)
+    {
+        var next = Math.Max(1.0f, ImageZoomViewer.ZoomFactor - 0.5f);
+        ImageZoomViewer.ChangeView(null, null, next);
+    }
+
+    private void ZoomReset_Click(object sender, RoutedEventArgs e)
+        => ImageZoomViewer.ChangeView(0, 0, 1.0f);
+
+    private void ImageZoomViewer_ViewChanged(object sender, ScrollViewerViewChangedEventArgs e)
+        => ZoomResetBtn.Content = $"{Math.Round(ImageZoomViewer.ZoomFactor * 100)}%";
+
+    private void ImageZoomViewer_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+    {
+        var next = ImageZoomViewer.ZoomFactor > 1.05f ? 1.0f : 2.5f;
+        ImageZoomViewer.ChangeView(null, null, next);
+    }
+
     private void Dialog_KeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (e.Key == VirtualKey.Left)
@@ -39,6 +64,21 @@ public sealed partial class MediaGalleryDialog : ContentDialog
         else if (e.Key == VirtualKey.Right)
         {
             Step(1);
+            e.Handled = true;
+        }
+        else if (e.Key == VirtualKey.Add)
+        {
+            ZoomIn_Click(this, new RoutedEventArgs());
+            e.Handled = true;
+        }
+        else if (e.Key == VirtualKey.Subtract)
+        {
+            ZoomOut_Click(this, new RoutedEventArgs());
+            e.Handled = true;
+        }
+        else if (e.Key == VirtualKey.Number0)
+        {
+            ZoomReset_Click(this, new RoutedEventArgs());
             e.Handled = true;
         }
     }
@@ -60,9 +100,12 @@ public sealed partial class MediaGalleryDialog : ContentDialog
         var item = _images[_currentIndex];
         FileNameText.Text = item.Name;
         CounterText.Text = $"{_currentIndex + 1} / {_images.Count}";
-        MetaInfoText.Text = $"{UiHelpers.FormatBytes(item.Size)}  •  {item.Path}";
+        MetaInfoText.Text = $"{UiHelpers.FormatBytes(item.Size)}  •  {item.Path}  •  双击或滚轮缩放";
         PrevButton.IsEnabled = _images.Count > 1;
         NextButton.IsEnabled = _images.Count > 1;
+
+        ImageZoomViewer.ChangeView(0, 0, 1.0f, true);
+        ZoomResetBtn.Content = "100%";
 
         PreviewImage.Source = null;
         ErrorText.Visibility = Visibility.Collapsed;

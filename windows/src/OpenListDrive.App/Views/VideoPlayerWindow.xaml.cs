@@ -153,6 +153,17 @@ public sealed partial class VideoPlayerWindow : Window
             _player.MediaFailed += (_, args) => DispatcherQueue.TryEnqueue(() =>
             {
                 if (_closed) return;
+                // Seamless universal-format fallback: if system MediaPlayer can't decode the codec/container,
+                // immediately hand off to bundled mpv + uosc so every video plays without user friction!
+                if (_streamUri is not null && CinemaPlayerLauncher.IsBundledMpvAvailable)
+                {
+                    var subs = CinemaPlayerLauncher.CollectSiblingSubtitleUris(_client, _item, _siblings);
+                    if (CinemaPlayerLauncher.TryLaunchMpv(_streamUri, _item.Name, subs))
+                    {
+                        Close();
+                        return;
+                    }
+                }
                 BufferingRing.IsActive = false;
                 BufferingPanel.Visibility = Visibility.Collapsed;
                 ErrorText.Text = $"错误类型：{args.Error}。建议使用内置 mpv 播放器，原生支持 MKV / HEVC / HDR / 多音轨与外挂字幕。";

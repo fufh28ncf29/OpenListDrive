@@ -53,7 +53,7 @@ public sealed partial class MainWindow : Window
         var pageType = tag switch
         {
             "files" => typeof(FileBrowserPage),
-            "cinema" => typeof(CinemaPage),
+            "photos" => typeof(PhotosPage),
             "clouddrives" => typeof(CloudDrivesPage),
             "sync" => typeof(SyncManagerPage),
             "transfers" => typeof(TransferCenterPage),

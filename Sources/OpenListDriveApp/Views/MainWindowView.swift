@@ -93,7 +93,6 @@ struct MainWindowView: View {
                     }
                 }
                 .tag(SidebarSection.photos)
-                Label("媒体中心", systemImage: "film.stack.fill").tag(SidebarSection.cinema)
                 Label("收藏夹", systemImage: "star.fill")
                     .tag(SidebarSection.favorites)
                 Label("最近使用", systemImage: "clock.fill")
@@ -383,8 +382,8 @@ struct MainWindowView: View {
             }
 
             storageRow(
-                title: "相册与媒体中心缩略图缓存",
-                subtitle: "360px 轻量缩略图与海报本地缓存（毫秒开图）",
+                title: "相册与视频缩略图缓存",
+                subtitle: "轻量缩略图、视频封面与海报本地缓存（毫秒开图）",
                 bytes: b.mediaAndPhotoThumbBytes,
                 buttonTitle: "清理缩略图"
             ) {
@@ -449,8 +448,6 @@ struct MainWindowView: View {
         switch coordinator.selectedSection {
         case .photos:
             PhotosView(coordinator: coordinator)
-        case .cinema:
-            CinemaView(coordinator: coordinator)
         case .files:
             FileBrowserView(coordinator: coordinator)
         case .favorites:

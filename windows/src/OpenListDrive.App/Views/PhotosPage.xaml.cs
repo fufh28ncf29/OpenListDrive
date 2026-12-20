@@ -1,0 +1,553 @@
+using System.ComponentModel;
+using System.Runtime.CompilerServices;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media.Imaging;
+using OpenListDrive.App.State;
+using OpenListDrive.App.Views.Dialogs;
+using OpenListDrive.Core.Paths;
+using Windows.System;
+
+namespace OpenListDrive.App.Views;
+
+public sealed class PhotoTileViewModel : INotifyPropertyChanged
+{
+    public PhotoAssetItem Asset { get; }
+    public string DateTag { get; }
+    public string PlaceholderGlyph => Asset.IsVideo ? "\uE714" : "\uE91B";
+    public string MediaBadgeText => Asset.IsLivePhoto ? "实况" : "视频";
+    public Visibility VideoBadgeVisibility => (Asset.IsVideo || Asset.IsLivePhoto) ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility FavoriteVisibility => Asset.IsFavorite ? Visibility.Visible : Visibility.Collapsed;
+
+    private double _tileSize;
+    public double TileSize
+    {
+        get => _tileSize;
+        set { _tileSize = value; OnPropertyChanged(); }
+    }
+
+    private BitmapImage? _thumbnailSource;
+    public BitmapImage? ThumbnailSource
+    {
+        get => _thumbnailSource;
+        set { _thumbnailSource = value; OnPropertyChanged(); }
+    }
+
+    public bool LoadRequested { get; set; }
+    public event PropertyChangedEventHandler? PropertyChanged;
+    private void OnPropertyChanged([CallerMemberName] string? n = null) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(n));
+
+    public PhotoTileViewModel(PhotoAssetItem asset, string dateTag, double tileSize)
+    {
+        Asset = asset;
+        DateTag = dateTag;
+        _tileSize = tileSize;
+    }
+}
+
+public sealed class PhotoFolderViewModel : INotifyPropertyChanged
+{
+    public string FolderPath { get; }
+    public string FolderName { get; }
+    public string CountText { get; }
+    public PhotoAssetItem CoverAsset { get; }
+
+    private BitmapImage? _coverSource;
+    public BitmapImage? CoverSource
+    {
+        get => _coverSource;
+        set { _coverSource = value; PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(CoverSource))); }
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    public PhotoFolderViewModel(string path, int count, PhotoAssetItem cover)
+    {
+        FolderPath = path;
+        FolderName = OpenListPath.Basename(path);
+        if (string.IsNullOrWhiteSpace(FolderName)) FolderName = "根目录";
+        CountText = $"{count} 项";
+        CoverAsset = cover;
+    }
+}
+
+public sealed partial class PhotosPage : Page
+{
+    private readonly AppCoordinator _coordinator = App.Coordinator;
+    private List<PhotoTileViewModel> _tiles = [];
+    private List<PhotoAssetItem> _lightboxItems = [];
+    private int _lightboxIndex = -1;
+    private string? _selectedFolder;
+    private CancellationTokenSource? _thumbCts;
+    private CancellationTokenSource? _lightboxCts;
+
+    public PhotosPage()
+    {
+        InitializeComponent();
+        Loaded += (_, _) =>
+        {
+            _coordinator.PhotoLibrary.Changed += OnLibraryChanged;
+            RefreshUi();
+        };
+        Unloaded += (_, _) =>
+        {
+            _coordinator.PhotoLibrary.Changed -= OnLibraryChanged;
+            _thumbCts?.Cancel();
+            _lightboxCts?.Cancel();
+        };
+    }
+
+    private void OnLibraryChanged() => DispatcherQueue.TryEnqueue(RefreshUi);
+
+    private void RefreshUi()
+    {
+        if (CountBadgeText is null || PhotosGridView is null || BrowseModeCombo is null) return;
+        var lib = _coordinator.PhotoLibrary;
+        ScanRing.IsActive = lib.IsScanning;
+        ScanStatusText.Text = lib.ScanStatus;
+        RescanBtnText.Text = lib.IsScanning ? "停止扫描" : "增量扫描";
+
+        if (lib.Sources.Count == 0)
+        {
+            CountBadgeText.Text = "0 项";
+            EmptyStatePanel.Visibility = Visibility.Visible;
+            PhotosGridView.Visibility = Visibility.Collapsed;
+            FoldersGridView.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        EmptyStatePanel.Visibility = Visibility.Collapsed;
+
+        var mode = BrowseModeCombo.SelectedIndex; // 0=timeline, 1=folders
+        var granularity = GranularityCombo.SelectedIndex; // 0=day, 1=month, 2=year
+        var kind = FilterKindCombo.SelectedIndex; // 0=all, 1=photo, 2=video, 3=fav
+        var q = SearchBox.Text?.Trim() ?? "";
+
+        GranularityCombo.Visibility = mode == 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        var filtered = lib.Assets.Where(a =>
+        {
+            if (mode == 1 && !string.IsNullOrEmpty(_selectedFolder) && !a.ParentDir.Equals(_selectedFolder, StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (kind == 1 && a.IsVideo) return false;
+            if (kind == 2 && !a.IsVideo) return false;
+            if (kind == 3 && !a.IsFavorite) return false;
+            if (!string.IsNullOrEmpty(q))
+            {
+                bool hit = a.Name.Contains(q, StringComparison.OrdinalIgnoreCase)
+                    || a.ParentDir.Contains(q, StringComparison.OrdinalIgnoreCase)
+                    || (a.CameraSummary?.Contains(q, StringComparison.OrdinalIgnoreCase) == true);
+                if (!hit) return false;
+            }
+            return true;
+        }).ToList();
+
+        CountBadgeText.Text = $"{filtered.Count} 项";
+
+        if (mode == 1 && string.IsNullOrEmpty(_selectedFolder))
+        {
+            BackFolderBtn.Visibility = Visibility.Collapsed;
+            ActiveFolderText.Visibility = Visibility.Collapsed;
+            PhotosGridView.Visibility = Visibility.Collapsed;
+            FoldersGridView.Visibility = Visibility.Visible;
+
+            var groups = filtered.GroupBy(a => a.ParentDir)
+                .OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(g => new PhotoFolderViewModel(g.Key, g.Count(), g.First()))
+                .ToList();
+            FoldersGridView.ItemsSource = groups;
+            foreach (var g in groups)
+                _ = LoadFolderCoverAsync(g);
+            return;
+        }
+
+        BackFolderBtn.Visibility = mode == 1 ? Visibility.Visible : Visibility.Collapsed;
+        ActiveFolderText.Visibility = mode == 1 ? Visibility.Visible : Visibility.Collapsed;
+        ActiveFolderText.Text = _selectedFolder ?? "";
+
+        FoldersGridView.Visibility = Visibility.Collapsed;
+        PhotosGridView.Visibility = Visibility.Visible;
+
+        var tileSize = TileSizeSlider.Value;
+        var prevThumbs = _tiles.Where(t => t.ThumbnailSource is not null)
+            .GroupBy(t => t.Asset.Id)
+            .ToDictionary(g => g.Key, g => g.First().ThumbnailSource!);
+
+        _thumbCts?.Cancel();
+        _thumbCts = new CancellationTokenSource();
+
+        _tiles = filtered.Select(a =>
+        {
+            string tag = granularity switch
+            {
+                1 => a.TakenAt.ToLocalTime().ToString("yyyy-MM"),
+                2 => a.TakenAt.ToLocalTime().ToString("yyyy"),
+                _ => a.TakenAt.ToLocalTime().ToString("yyyy-MM-dd")
+            };
+            var vm = new PhotoTileViewModel(a, tag, tileSize);
+            if (prevThumbs.TryGetValue(a.Id, out var bmp))
+            {
+                vm.ThumbnailSource = bmp;
+                vm.LoadRequested = true;
+            }
+            return vm;
+        }).ToList();
+
+        PhotosGridView.ItemsSource = _tiles;
+    }
+
+    private async Task LoadFolderCoverAsync(PhotoFolderViewModel vm)
+    {
+        var client = _coordinator.GetClient(vm.CoverAsset.SiteId);
+        if (client is null) return;
+        var bytes = vm.CoverAsset.IsVideo
+            ? (await ThumbnailLoaderService.Shared.LoadVideoSnapshotAsync(vm.CoverAsset.SiteId, client, vm.CoverAsset.ToRemoteFileItem(), CancellationToken.None))?.ImageBytes
+            : await ThumbnailLoaderService.Shared.LoadImageBytesAsync(vm.CoverAsset.SiteId, client, vm.CoverAsset.ToRemoteFileItem(), preferFullImageOverSmallThumb: false, CancellationToken.None);
+        if (bytes is null) return;
+        DispatcherQueue.TryEnqueue(async () =>
+        {
+            vm.CoverSource = await UiHelpers.CreateBitmapFromBytesAsync(bytes, decodePixelWidth: 320);
+        });
+    }
+
+    private void PhotosGridView_ContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
+    {
+        if (args.InRecycleQueue || args.Item is not PhotoTileViewModel vm) return;
+        if (vm.LoadRequested || vm.ThumbnailSource is not null) return;
+        var client = _coordinator.GetClient(vm.Asset.SiteId);
+        if (client is null) return;
+
+        vm.LoadRequested = true;
+        var ct = _thumbCts?.Token ?? CancellationToken.None;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                byte[]? bytes = vm.Asset.IsVideo
+                    ? (await ThumbnailLoaderService.Shared.LoadVideoSnapshotAsync(vm.Asset.SiteId, client, vm.Asset.ToRemoteFileItem(), ct))?.ImageBytes
+                    : await ThumbnailLoaderService.Shared.LoadImageBytesAsync(vm.Asset.SiteId, client, vm.Asset.ToRemoteFileItem(), preferFullImageOverSmallThumb: false, ct);
+                if (bytes is null || ct.IsCancellationRequested) return;
+                DispatcherQueue.TryEnqueue(async () =>
+                {
+                    if (ct.IsCancellationRequested) return;
+                    vm.ThumbnailSource = await UiHelpers.CreateBitmapFromBytesAsync(bytes, decodePixelWidth: 320);
+                });
+            }
+            catch { }
+        }, ct);
+    }
+
+    private void Filter_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (BrowseModeCombo is null || GranularityCombo is null || FilterKindCombo is null) return;
+        if (BrowseModeCombo.SelectedIndex == 0) _selectedFolder = null;
+        RefreshUi();
+    }
+
+    private void SearchBox_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args) => RefreshUi();
+
+    private void TileSizeSlider_ValueChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
+    {
+        foreach (var t in _tiles) t.TileSize = e.NewValue;
+    }
+
+    private void BackFolder_Click(object sender, RoutedEventArgs e)
+    {
+        _selectedFolder = null;
+        RefreshUi();
+    }
+
+    private void FoldersGridView_ItemClick(object sender, ItemClickEventArgs e)
+    {
+        if (e.ClickedItem is PhotoFolderViewModel folder)
+        {
+            _selectedFolder = folder.FolderPath;
+            RefreshUi();
+        }
+    }
+
+    private async void AddSource_Click(object sender, RoutedEventArgs e)
+    {
+        if (_coordinator.SelectedSite is not { } site || _coordinator.GetClient(site.Id) is not { } client)
+        {
+            _coordinator.PostError("请先连接一个 OpenList 站点");
+            return;
+        }
+        var picker = new RemoteFolderPickerDialog(client, "/")
+        {
+            Title = "选择要加入时光相册的云端目录",
+            XamlRoot = XamlRoot
+        };
+        if (await picker.ShowAsync() == ContentDialogResult.Primary)
+        {
+            var path = picker.SelectedPath;
+            _ = _coordinator.PhotoLibrary.AddSourceAndScanAsync(site.Id, path, OpenListPath.Basename(path), client);
+        }
+    }
+
+    private async void ManageSources_Click(object sender, RoutedEventArgs e)
+    {
+        var lib = _coordinator.PhotoLibrary;
+        var panel = new StackPanel { Spacing = 8, MinWidth = 420 };
+        if (lib.Sources.Count == 0)
+        {
+            panel.Children.Add(new TextBlock { Text = "尚未添加任何相册目录。", Opacity = 0.7 });
+        }
+        else
+        {
+            foreach (var src in lib.Sources.ToList())
+            {
+                var row = new Grid();
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                var info = new StackPanel();
+                info.Children.Add(new TextBlock { Text = src.Title, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+                info.Children.Add(new TextBlock { Text = src.RemotePath, FontSize = 11, Opacity = 0.7 });
+                row.Children.Add(info);
+                var rmBtn = new Button { Content = "移除" };
+                Grid.SetColumn(rmBtn, 1);
+                var capturedId = src.Id;
+                rmBtn.Click += async (_, _) =>
+                {
+                    await lib.RemoveSourceAsync(capturedId);
+                    rmBtn.IsEnabled = false;
+                    rmBtn.Content = "已移除";
+                };
+                row.Children.Add(rmBtn);
+                panel.Children.Add(row);
+            }
+        }
+        var dlg = new ContentDialog
+        {
+            Title = "管理相册来源目录",
+            Content = panel,
+            CloseButtonText = "完成",
+            XamlRoot = XamlRoot
+        };
+        await dlg.ShowAsync();
+    }
+
+    private void Rescan_Click(object sender, RoutedEventArgs e)
+    {
+        var lib = _coordinator.PhotoLibrary;
+        if (lib.IsScanning)
+        {
+            lib.CancelScan();
+            return;
+        }
+        _ = Task.Run(async () =>
+        {
+            foreach (var src in lib.Sources.ToList())
+            {
+                var client = _coordinator.GetClient(src.SiteId);
+                if (client is not null)
+                    await lib.ScanSourceAsync(src, client);
+            }
+        });
+    }
+
+    // MARK: - Lightbox Overlay (Zoomable Image + EXIF Inspector + Instant Video Player)
+
+    private void PhotosGridView_ItemClick(object sender, ItemClickEventArgs e)
+    {
+        if (e.ClickedItem is not PhotoTileViewModel vm) return;
+        _lightboxItems = _tiles.Select(t => t.Asset).ToList();
+        _lightboxIndex = _lightboxItems.FindIndex(a => a.Id == vm.Asset.Id);
+        if (_lightboxIndex < 0) return;
+
+        // If tapped item is a video -> open built-in fullscreen theater / mpv immediately!
+        if (vm.Asset.IsVideo)
+        {
+            LaunchVideoForAsset(vm.Asset);
+            return;
+        }
+
+        LightboxOverlay.Visibility = Visibility.Visible;
+        _ = LoadLightboxCurrentAsync();
+    }
+
+    private void LaunchVideoForAsset(PhotoAssetItem asset)
+    {
+        var client = _coordinator.GetClient(asset.SiteId);
+        if (client is null) return;
+        var remote = asset.ToRemoteFileItem();
+        if (CinemaPlayerLauncher.ShouldPreferMpv(remote.Name) && CinemaPlayerLauncher.IsBundledMpvAvailable)
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var full = await client.GetItemAsync(remote.Path);
+                    var uri = _coordinator.MediaStreamProxy.RegisterPlaybackUri(client, full);
+                    if (CinemaPlayerLauncher.TryLaunchMpv(uri, remote.Name)) return;
+                }
+                catch { }
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    new VideoPlayerWindow(client, remote, onDownloadRequested: item => _ = DownloadPhotoAsync(asset)).Activate();
+                });
+            });
+            return;
+        }
+        new VideoPlayerWindow(client, remote, onDownloadRequested: item => _ = DownloadPhotoAsync(asset)).Activate();
+    }
+
+    private async Task LoadLightboxCurrentAsync()
+    {
+        if (_lightboxIndex < 0 || _lightboxIndex >= _lightboxItems.Count) return;
+        _lightboxCts?.Cancel();
+        _lightboxCts = new CancellationTokenSource();
+        var ct = _lightboxCts.Token;
+
+        var asset = _lightboxItems[_lightboxIndex];
+        LightboxCounterText.Text = $"{_lightboxIndex + 1} / {_lightboxItems.Count}";
+        LightboxTitleText.Text = asset.Name;
+        FavIcon.Glyph = asset.IsFavorite ? "\uEB52" : "\uEB51";
+        PlayVideoBtn.Visibility = asset.IsVideo ? Visibility.Visible : Visibility.Collapsed;
+        LightboxPrevBtn.IsEnabled = _lightboxIndex > 0;
+        LightboxNextBtn.IsEnabled = _lightboxIndex < _lightboxItems.Count - 1;
+
+        LightboxZoomViewer.ChangeView(0, 0, 1.0f, true);
+        ZoomResetBtn.Content = "100%";
+        UpdateExifPanel(asset);
+
+        LightboxImage.Source = null;
+        LightboxLoadingRing.IsActive = true;
+
+        var client = _coordinator.GetClient(asset.SiteId);
+        if (client is null)
+        {
+            LightboxLoadingRing.IsActive = false;
+            return;
+        }
+
+        try
+        {
+            // Load EXIF lazily in background
+            _ = Task.Run(async () =>
+            {
+                var enriched = await _coordinator.PhotoLibrary.EnsureExifLoadedAsync(asset, client, ct);
+                if (!ct.IsCancellationRequested)
+                    DispatcherQueue.TryEnqueue(() => UpdateExifPanel(enriched));
+            }, ct);
+
+            byte[]? bytes = asset.IsVideo
+                ? (await ThumbnailLoaderService.Shared.LoadVideoSnapshotAsync(asset.SiteId, client, asset.ToRemoteFileItem(), ct))?.ImageBytes
+                : await ThumbnailLoaderService.Shared.LoadImageBytesAsync(asset.SiteId, client, asset.ToRemoteFileItem(), preferFullImageOverSmallThumb: true, ct);
+            if (bytes is not null && !ct.IsCancellationRequested)
+            {
+                LightboxImage.Source = await UiHelpers.CreateBitmapFromBytesAsync(bytes);
+            }
+        }
+        catch { }
+        finally
+        {
+            LightboxLoadingRing.IsActive = false;
+        }
+    }
+
+    private void UpdateExifPanel(PhotoAssetItem asset)
+    {
+        ExifDateText.Text = $"拍摄时间：{asset.TakenAt.ToLocalTime():yyyy-MM-dd HH:mm:ss}";
+        ExifTypeSizeText.Text = $"类型：{(asset.IsVideo ? "视频" : asset.IsLivePhoto ? "实况照片" : "照片")} · {UiHelpers.FormatBytes(asset.Size)}";
+        ExifResolutionText.Text = asset.PixelWidth > 0 ? $"分辨率：{asset.PixelWidth} × {asset.PixelHeight}" : "分辨率：—";
+        ExifCameraText.Text = !string.IsNullOrWhiteSpace(asset.CameraSummary) ? $"相机：{asset.CameraSummary}" : "相机：—";
+        ExifExposureText.Text = !string.IsNullOrWhiteSpace(asset.ExposureSummary) ? $"曝光参数：{asset.ExposureSummary}" : "曝光参数：—";
+        ExifGpsText.Text = (asset.GpsLatitude.HasValue && asset.GpsLongitude.HasValue)
+            ? $"GPS：{asset.GpsLatitude:F5}, {asset.GpsLongitude:F5}"
+            : "GPS：无位置信息";
+        ExifPathText.Text = $"云端路径：{asset.RemotePath}";
+    }
+
+    private void ZoomIn_Click(object sender, RoutedEventArgs e)
+    {
+        var next = Math.Min(6.0f, LightboxZoomViewer.ZoomFactor + 0.5f);
+        LightboxZoomViewer.ChangeView(null, null, next);
+    }
+
+    private void ZoomOut_Click(object sender, RoutedEventArgs e)
+    {
+        var next = Math.Max(1.0f, LightboxZoomViewer.ZoomFactor - 0.5f);
+        LightboxZoomViewer.ChangeView(null, null, next);
+    }
+
+    private void ZoomReset_Click(object sender, RoutedEventArgs e)
+        => LightboxZoomViewer.ChangeView(0, 0, 1.0f);
+
+    private void LightboxZoomViewer_ViewChanged(object sender, ScrollViewerViewChangedEventArgs e)
+        => ZoomResetBtn.Content = $"{Math.Round(LightboxZoomViewer.ZoomFactor * 100)}%";
+
+    private void LightboxZoomViewer_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+    {
+        var next = LightboxZoomViewer.ZoomFactor > 1.05f ? 1.0f : 2.5f;
+        LightboxZoomViewer.ChangeView(null, null, next);
+    }
+
+    private void LightboxPrev_Click(object sender, RoutedEventArgs e) => StepLightbox(-1);
+    private void LightboxNext_Click(object sender, RoutedEventArgs e) => StepLightbox(1);
+
+    private void StepLightbox(int delta)
+    {
+        int next = _lightboxIndex + delta;
+        if (next < 0 || next >= _lightboxItems.Count) return;
+        _lightboxIndex = next;
+        _ = LoadLightboxCurrentAsync();
+    }
+
+    private void LightboxPlayVideo_Click(object sender, RoutedEventArgs e)
+    {
+        if (_lightboxIndex >= 0 && _lightboxIndex < _lightboxItems.Count)
+            LaunchVideoForAsset(_lightboxItems[_lightboxIndex]);
+    }
+
+    private async void LightboxFav_Click(object sender, RoutedEventArgs e)
+    {
+        if (_lightboxIndex < 0 || _lightboxIndex >= _lightboxItems.Count) return;
+        var asset = _lightboxItems[_lightboxIndex];
+        await _coordinator.PhotoLibrary.ToggleFavoriteAsync(asset.Id);
+        FavIcon.Glyph = asset.IsFavorite ? "\uEB52" : "\uEB51";
+    }
+
+    private void LightboxDownload_Click(object sender, RoutedEventArgs e)
+    {
+        if (_lightboxIndex >= 0 && _lightboxIndex < _lightboxItems.Count)
+            _ = DownloadPhotoAsync(_lightboxItems[_lightboxIndex]);
+    }
+
+    private async Task DownloadPhotoAsync(PhotoAssetItem asset)
+    {
+        try
+        {
+            var destDir = _coordinator.Settings.DefaultDownloadDirectory;
+            Directory.CreateDirectory(destDir);
+            var dest = Path.Combine(destDir, asset.Name);
+            await _coordinator.TransferEngine.EnqueueDownloadAsync(asset.SiteId, asset.RemotePath, dest, asset.Size);
+            _coordinator.PostInfo($"已加入下载队列：{asset.Name}");
+        }
+        catch (Exception ex) { _coordinator.PostError($"下载失败：{ex.Message}"); }
+    }
+
+    private void ToggleInspector_Click(object sender, RoutedEventArgs e)
+        => InspectorPane.Visibility = InspectorPane.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+
+    private void CloseLightbox_Click(object sender, RoutedEventArgs e)
+    {
+        _lightboxCts?.Cancel();
+        LightboxOverlay.Visibility = Visibility.Collapsed;
+    }
+
+    private void Page_KeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (LightboxOverlay.Visibility != Visibility.Visible) return;
+        switch (e.Key)
+        {
+            case VirtualKey.Left: StepLightbox(-1); e.Handled = true; break;
+            case VirtualKey.Right: StepLightbox(1); e.Handled = true; break;
+            case VirtualKey.Escape: CloseLightbox_Click(this, new RoutedEventArgs()); e.Handled = true; break;
+            case VirtualKey.Add: ZoomIn_Click(this, new RoutedEventArgs()); e.Handled = true; break;
+            case VirtualKey.Subtract: ZoomOut_Click(this, new RoutedEventArgs()); e.Handled = true; break;
+            case VirtualKey.Number0: ZoomReset_Click(this, new RoutedEventArgs()); e.Handled = true; break;
+        }
+    }
+}

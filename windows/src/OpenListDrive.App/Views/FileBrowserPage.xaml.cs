@@ -25,7 +25,6 @@ public sealed class FileTileViewModel : INotifyPropertyChanged
     public RemoteFileItem? MatchedPosterItem { get; }
     public string Name { get; }
     public string Subtitle { get; }
-    public string CompactMeta { get; }
     public string IconGlyph { get; }
     public string TypePill { get; }
     public string SizeDisplay { get; }
@@ -36,6 +35,49 @@ public sealed class FileTileViewModel : INotifyPropertyChanged
     public bool IsVideo { get; }
     public bool IsAudio { get; }
     public bool IsImage { get; }
+
+    private string? _durationText;
+    public string? DurationText
+    {
+        get => _durationText;
+        set
+        {
+            _durationText = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(VideoBadgeText));
+        }
+    }
+
+    private string? _resolutionText;
+    public string? ResolutionText
+    {
+        get => _resolutionText;
+        set
+        {
+            _resolutionText = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(CompactMeta));
+        }
+    }
+
+    public string VideoBadgeText => !string.IsNullOrWhiteSpace(_durationText) ? _durationText! : TypePill;
+
+    public string CompactMeta
+    {
+        get
+        {
+            if (Item.IsDir)
+                return Item.Modified.HasValue ? $"文件夹 · {Item.Modified.Value.ToLocalTime():yyyy-MM-dd}" : "云端文件夹";
+
+            var parts = new List<string>(3);
+            if (Item.Modified.HasValue)
+                parts.Add(Item.Modified.Value.ToLocalTime().ToString("yyyy-MM-dd"));
+            if (!string.IsNullOrWhiteSpace(_resolutionText))
+                parts.Add(_resolutionText!);
+            parts.Add(SizeDisplay);
+            return string.Join(" · ", parts);
+        }
+    }
 
     private BitmapImage? _thumbnailSource;
     public BitmapImage? ThumbnailSource
@@ -101,9 +143,6 @@ public sealed class FileTileViewModel : INotifyPropertyChanged
         Subtitle = pairing is not null
             ? $"智能海报封面 ({pairing.PosterItem.Name})"
             : (item.IsDir ? "云端文件夹" : $"{TypePill} • {SizeDisplay}");
-        CompactMeta = item.IsDir
-            ? (item.Modified.HasValue ? $"文件夹 • {item.Modified.Value.ToLocalTime():MM-dd}" : "云端文件夹")
-            : $"{SizeDisplay}  •  {(item.Modified?.ToLocalTime().ToString("MM-dd") ?? TypePill)}";
 
         IconGlyph = item.IsDir ? "\uE8B7"
             : IsImage ? "\uE91B"
@@ -126,7 +165,9 @@ public sealed class FileTileViewModel : INotifyPropertyChanged
 
         var (badge, cardBg) = GetBrushes(accentColor);
         BadgeBrush = badge;
-        CardBackgroundBrush = cardBg;
+        CardBackgroundBrush = IsVideo
+            ? new SolidColorBrush(Color.FromArgb(255, 22, 23, 28))
+            : cardBg;
     }
 }
 
@@ -180,15 +221,17 @@ public sealed partial class FileBrowserPage : Page
         var existingThumbs = _tiles
             .Where(t => t.ThumbnailSource is not null)
             .GroupBy(t => t.Item.Path)
-            .ToDictionary(g => g.Key, g => g.First().ThumbnailSource!);
+            .ToDictionary(g => g.Key, g => g.First());
 
         var newTiles = _visibleItems.Select(item =>
         {
             analysis.PairingsByVideoPath.TryGetValue(item.Path, out var pairing);
             var vm = new FileTileViewModel(item, pairing, _coordinator.CurrentProvider);
-            if (existingThumbs.TryGetValue(item.Path, out var prevBmp))
+            if (existingThumbs.TryGetValue(item.Path, out var prevTile))
             {
-                vm.ThumbnailSource = prevBmp;
+                vm.ThumbnailSource = prevTile.ThumbnailSource;
+                vm.DurationText = prevTile.DurationText;
+                vm.ResolutionText = prevTile.ResolutionText;
                 vm.ThumbnailLoadRequested = true;
             }
             return vm;
@@ -248,7 +291,11 @@ public sealed partial class FileBrowserPage : Page
         {
             _ = Task.Run(() => LoadTileImageAsync(tile, siteId, client, poster, preferFull: true, ct), ct);
         }
-        else if (tile.IsImage || (tile.IsVideo && !string.IsNullOrWhiteSpace(tile.Item.Thumb)))
+        else if (tile.IsVideo)
+        {
+            _ = Task.Run(() => LoadTileVideoSnapshotAsync(tile, siteId, client, ct), ct);
+        }
+        else if (tile.IsImage)
         {
             _ = Task.Run(() => LoadTileImageAsync(tile, siteId, client, tile.Item, preferFull: false, ct), ct);
         }
@@ -256,6 +303,34 @@ public sealed partial class FileBrowserPage : Page
         {
             _ = Task.Run(() => LoadFolderCoverAsync(tile, siteId, client, ct), ct);
         }
+    }
+
+    private async Task LoadTileVideoSnapshotAsync(FileTileViewModel tile, Guid siteId, OpenListClient client, CancellationToken ct)
+    {
+        try
+        {
+            var snap = await ThumbnailLoaderService.Shared.LoadVideoSnapshotAsync(siteId, client, tile.Item, ct);
+            if (ct.IsCancellationRequested || snap is null || snap.ImageBytes.Length == 0) return;
+
+            DispatcherQueue.TryEnqueue(async () =>
+            {
+                if (ct.IsCancellationRequested) return;
+                try
+                {
+                    var bmp = await UiHelpers.CreateBitmapFromBytesAsync(snap.ImageBytes, decodePixelWidth: 480);
+                    if (bmp is not null && !ct.IsCancellationRequested)
+                    {
+                        tile.ThumbnailSource = bmp;
+                        if (!string.IsNullOrWhiteSpace(snap.DurationText))
+                            tile.DurationText = snap.DurationText;
+                        if (!string.IsNullOrWhiteSpace(snap.ResolutionText))
+                            tile.ResolutionText = snap.ResolutionText;
+                    }
+                }
+                catch { }
+            });
+        }
+        catch { }
     }
 
     private async Task LoadTileImageAsync(FileTileViewModel tile, Guid siteId, OpenListClient client, RemoteFileItem sourceItem, bool preferFull, CancellationToken ct)
@@ -351,16 +426,17 @@ public sealed partial class FileBrowserPage : Page
 
     private void ShowSidecarsCheck_Changed(object sender, RoutedEventArgs e) => RefreshUi(forceRebuild: true);
 
-    private void Cinema_Click(object sender, RoutedEventArgs e)
+    private void AddToPhotos_Click(object sender, RoutedEventArgs e)
     {
         var items = GetSelectedItems();
-        if (_coordinator.SelectedSite?.IsWebDav != false || items.Count != 1 || !items[0].IsDir)
+        if (_coordinator.SelectedSite is not { } site || _coordinator.GetClient(site.Id) is not { } client || items.Count != 1 || !items[0].IsDir)
         {
-            _coordinator.PostError("请选择一个 OpenList 影视文件夹");
+            _coordinator.PostError("请选择一个云端相册文件夹");
             return;
         }
-        _coordinator.CinemaPath = items[0].Path;
-        App.MainAppWindow?.NavigateToTag("cinema");
+        var dir = items[0];
+        _ = _coordinator.PhotoLibrary.AddSourceAndScanAsync(site.Id, dir.Path, dir.Name, client);
+        App.MainAppWindow?.NavigateToTag("photos");
     }
 
     private void BuildLocalIndex_Click(object sender, RoutedEventArgs e)

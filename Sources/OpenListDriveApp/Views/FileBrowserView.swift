@@ -305,13 +305,6 @@ struct FileBrowserView: View {
         .sheet(item: $migrateTarget) { item in
             CrossDriveMigrateSheet(coordinator: coordinator, item: item)
         }
-        .sheet(item: $previewSession) { session in
-            OnlineMediaPreviewSheet(
-                coordinator: coordinator,
-                items: session.items,
-                initialItem: session.initialItem
-            )
-        }
     }
 
     // MARK: - Floating Liquid Glass Path & Filter Bar
@@ -594,8 +587,8 @@ struct FileBrowserView: View {
         let allowVideoFrames = coordinator.settings.enableVideoFrameThumbnails
         return ScrollView {
             LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 154, maximum: 184), spacing: 18)],
-                spacing: 18
+                columns: [GridItem(.adaptive(minimum: 206, maximum: 268), spacing: 16)],
+                spacing: 20
             ) {
                 ForEach(sortedItems) { item in
                     FileGridItemCard(
@@ -703,7 +696,6 @@ struct FileBrowserView: View {
                         await coordinator.photoLibrary.addSource(siteID: siteID, remotePath: item.path, title: item.name, client: client)
                     }
                 }
-                Button("添加到媒体库…") { coordinator.cinemaPath = item.path; coordinator.selectedSection = .cinema }
             }
             Button("递归下载整个文件夹到…") { pickSaveAndDownload(item) }
             Button("递归下载到默认下载目录") { Task { await coordinator.downloadItemToDefaultFolder(item) } }
@@ -764,7 +756,12 @@ struct FileBrowserView: View {
             }
         }
         let gallery = siblings.contains(where: { $0.path == item.path }) ? siblings : [item]
-        previewSession = MediaGallerySession(items: gallery, initialItem: item)
+        MediaTheaterWindowController.shared.open(
+            coordinator: coordinator,
+            items: gallery,
+            initialItem: item,
+            allDirectoryItems: coordinator.directoryItems
+        )
     }
 
     private func pickAndUpload(directories: Bool) {
@@ -1126,8 +1123,8 @@ struct FavoritesAndRecentsView: View {
     }
 }
 
-/// Isolated grid cell with local hover state so moving the pointer across huge folders (thousands of items)
-/// NEVER triggers parent `FileBrowserView` re-sorting or sidecar re-analysis.
+/// Isolated grid cell styled like the clean 16:9 widescreen media card (Figure 1):
+/// crisp 16:9 rounded cover + duration badge + bold title + date/resolution/size metadata subline.
 private struct FileGridItemCard: View {
     let item: RemoteFileItem
     let overridePoster: RemoteFileItem?
@@ -1141,9 +1138,28 @@ private struct FileGridItemCard: View {
     let onOpen: () -> Void
 
     @ViewState private var isHovered = false
+    @ViewState private var videoMeta: MediaCoverMeta = MediaCoverMeta()
+
+    private var metaLine: String {
+        if item.isDir {
+            if let m = item.modified { return "文件夹 · \(Self.dayText(m))" }
+            return "文件夹"
+        }
+        var parts: [String] = []
+        if let m = item.modified { parts.append(Self.dayText(m)) }
+        if let res = videoMeta.resolutionText, !res.isEmpty { parts.append(res) }
+        parts.append(Formatters.byteCount(item.size))
+        return parts.joined(separator: " · ")
+    }
+
+    private static func dayText(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: date)
+    }
 
     var body: some View {
-        VStack(spacing: 9) {
+        VStack(alignment: .leading, spacing: 7) {
             ZStack(alignment: .topTrailing) {
                 MediaThumbnailView(
                     item: item,
@@ -1152,45 +1168,42 @@ private struct FileGridItemCard: View {
                     database: database,
                     siteID: siteID,
                     allowVideoFrameFallback: allowVideoFrameFallback,
-                    large: true
+                    large: true,
+                    onMetaLoaded: { meta in
+                        videoMeta = meta
+                    }
                 )
-                .scaleEffect(isHovered ? 1.035 : 1.0)
-                .animation(.spring(response: 0.22, dampingFraction: 0.80), value: isHovered)
+                .scaleEffect(isHovered ? 1.02 : 1.0)
+                .animation(.spring(response: 0.22, dampingFraction: 0.82), value: isHovered)
 
                 if isFavorite {
                     Image(systemName: "star.fill")
                         .font(.system(size: 11))
                         .foregroundStyle(.yellow)
                         .padding(5)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .shadow(color: .black.opacity(0.12), radius: 3, x: 0, y: 1)
-                        .offset(x: -4, y: 4)
+                        .background(Color.black.opacity(0.55), in: Circle())
+                        .padding(7)
                 }
             }
 
-            VStack(spacing: 3) {
+            VStack(alignment: .leading, spacing: 2.5) {
                 Text(item.name)
-                    .font(.callout.weight(isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? .white : .primary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2.5)
-                    .background(
-                        isSelected ? Color.accentColor : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    )
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(isSelected ? Color.accentColor : .primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
-                Text(item.isDir ? "文件夹" : Formatters.byteCount(item.size))
+                Text(metaLine)
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
+            .padding(.horizontal, 2)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity)
+        .padding(7)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(
                     isSelected
                         ? Color.accentColor.opacity(0.11)
@@ -1198,15 +1211,15 @@ private struct FileGridItemCard: View {
                 )
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(
                     isSelected
-                        ? Color.accentColor.opacity(0.38)
+                        ? Color.accentColor.opacity(0.45)
                         : (isHovered ? Color.primary.opacity(0.10) : Color.clear),
                     lineWidth: 1
                 )
         )
-        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .onHover { isHovered = $0 }
         .onTapGesture(count: 2) { onOpen() }
         .onTapGesture { onSelect() }

@@ -119,10 +119,12 @@
                             <MenuFlyoutItem Text="打开 / 在线流式预览" Click="OpenSelectedContext_Click">
                                 <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE768;" /></MenuFlyoutItem.Icon>
                             </MenuFlyoutItem>
-                            <MenuFlyoutItem Text="使用内置 mpv 影院播放" Click="PlayWithMpvContext_Click">
+                            <MenuFlyoutItem Text="使用内置 mpv 全格式播放" Click="PlayWithMpvContext_Click">
                                 <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8B2;" /></MenuFlyoutItem.Icon>
                             </MenuFlyoutItem>
-                            <MenuFlyoutItem Text="添加到媒体库…" Click="Cinema_Click" />
+                            <MenuFlyoutItem Text="添加到时光相册并扫描" Click="AddToPhotos_Click">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xEB9F;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
                             <MenuFlyoutItem Text="下载到本地" Click="DownloadSelected_Click">
                                 <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE896;" /></MenuFlyoutItem.Icon>
                             </MenuFlyoutItem>
@@ -148,23 +150,23 @@
                     </GridView.ItemContainerStyle>
                     <GridView.ItemTemplate>
                         <DataTemplate>
-                            <Border Width="212"
-                                    Height="218"
-                                    Background="{ThemeResource LayerFillColorDefaultBrush}"
-                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                                    BorderThickness="1"
+                            <Border Width="248"
+                                    Height="198"
+                                    Background="Transparent"
                                     CornerRadius="10"
-                                    Padding="10">
-                                <Grid RowSpacing="8">
+                                    Padding="4">
+                                <Grid RowSpacing="7">
                                     <Grid.RowDefinitions>
                                         <RowDefinition Height="138" />
                                         <RowDefinition Height="*" />
                                     </Grid.RowDefinitions>
 
-                                    <!-- Top Visual Cover / Folder Tile / File Badge -->
+                                    <!-- Top 16:9 Widescreen Visual Cover / Folder Tile / File Badge -->
                                     <Border Grid.Row="0"
-                                            CornerRadius="8"
-                                            Background="{Binding CardBackgroundBrush}">
+                                            CornerRadius="10"
+                                            Background="{Binding CardBackgroundBrush}"
+                                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                            BorderThickness="1">
                                         <Grid>
                                             <!-- Styled Folder Tile (when folder has no media cover yet) -->
                                             <Grid Visibility="{Binding FolderPlaceholderVisibility}" HorizontalAlignment="Center" VerticalAlignment="Center">
@@ -179,33 +181,30 @@
                                                 </StackPanel>
                                             </Grid>
 
-                                            <!-- Styled Non-Folder File Placeholder (until thumb loads or for docs/archives) -->
+                                            <!-- Styled Non-Folder File Placeholder (until video frame/thumb loads or for docs/archives) -->
                                             <StackPanel Visibility="{Binding FilePlaceholderVisibility}" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="6">
-                                                <Border Width="64" Height="64" CornerRadius="16" Background="{Binding BadgeBrush}">
-                                                    <FontIcon Glyph="{Binding IconGlyph}" FontSize="30" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                <Border Width="58" Height="58" CornerRadius="14" Background="{Binding BadgeBrush}">
+                                                    <FontIcon Glyph="{Binding IconGlyph}" FontSize="28" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                                 </Border>
                                                 <Border Background="{ThemeResource ControlFillColorSecondaryBrush}" CornerRadius="4" Padding="6,2" HorizontalAlignment="Center">
-                                                    <TextBlock Text="{Binding TypePill}" FontSize="11" FontWeight="SemiBold" Opacity="0.85" />
+                                                    <TextBlock Text="{Binding TypePill}" FontSize="10" FontWeight="SemiBold" Opacity="0.88" />
                                                 </Border>
                                             </StackPanel>
 
-                                            <!-- Loaded Poster / Thumbnail Image (crisp edge-to-edge rounded cover!) -->
+                                            <!-- Loaded Poster / Real 16:9 Video Frame / Image Thumbnail -->
                                             <Image Source="{Binding ThumbnailSource}"
                                                    Visibility="{Binding ThumbnailVisibility}"
                                                    Stretch="UniformToFill" />
 
-                                            <!-- Subtle Play Pill Overlay for Videos -->
+                                            <!-- Bottom-right Duration / Format Pill for Videos (e.g. 33:53) -->
                                             <Border Visibility="{Binding VideoBadgeVisibility}"
-                                                    Background="#B8000000"
-                                                    CornerRadius="14"
-                                                    Padding="8,4"
+                                                    Background="#CC000000"
+                                                    CornerRadius="6"
+                                                    Padding="7,2"
                                                     HorizontalAlignment="Right"
                                                     VerticalAlignment="Bottom"
                                                     Margin="0,0,8,8">
-                                                <StackPanel Orientation="Horizontal" Spacing="4">
-                                                    <FontIcon Glyph="&#xE768;" FontSize="11" Foreground="White" />
-                                                    <TextBlock Text="{Binding TypePill}" FontSize="11" Foreground="White" FontWeight="SemiBold" />
-                                                </StackPanel>
+                                                <TextBlock Text="{Binding VideoBadgeText}" FontSize="11" Foreground="White" FontWeight="SemiBold" />
                                             </Border>
 
                                             <!-- Folder Cover Corner Badge (when folder displays a media cover!) -->
@@ -224,18 +223,18 @@
                                         </Grid>
                                     </Border>
 
-                                    <!-- Bottom File Name & Metadata -->
-                                    <StackPanel Grid.Row="1" Spacing="2" VerticalAlignment="Center">
+                                    <!-- Bottom File Name & Metadata (Date · Resolution · Size) -->
+                                    <StackPanel Grid.Row="1" Spacing="2" VerticalAlignment="Top" Padding="2,0">
                                         <TextBlock Text="{Binding Name}"
                                                    Style="{ThemeResource BodyStrongTextBlockStyle}"
                                                    FontSize="13"
-                                                   MaxLines="2"
-                                                   TextWrapping="Wrap"
+                                                   MaxLines="1"
                                                    TextTrimming="CharacterEllipsis"
                                                    ToolTipService.ToolTip="{Binding Name}" />
                                         <TextBlock Text="{Binding CompactMeta}"
                                                    FontSize="11"
                                                    Opacity="0.68"
+                                                   MaxLines="1"
                                                    TextTrimming="CharacterEllipsis" />
                                     </StackPanel>
                                 </Grid>
@@ -257,10 +256,12 @@
                             <MenuFlyoutItem Text="打开 / 在线流式预览" Click="OpenSelectedContext_Click">
                                 <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE768;" /></MenuFlyoutItem.Icon>
                             </MenuFlyoutItem>
-                            <MenuFlyoutItem Text="使用内置 mpv 影院播放" Click="PlayWithMpvContext_Click">
+                            <MenuFlyoutItem Text="使用内置 mpv 全格式播放" Click="PlayWithMpvContext_Click">
                                 <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8B2;" /></MenuFlyoutItem.Icon>
                             </MenuFlyoutItem>
-                            <MenuFlyoutItem Text="添加到媒体库…" Click="Cinema_Click" />
+                            <MenuFlyoutItem Text="添加到时光相册并扫描" Click="AddToPhotos_Click">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xEB9F;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
                             <MenuFlyoutItem Text="下载到本地" Click="DownloadSelected_Click">
                                 <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE896;" /></MenuFlyoutItem.Icon>
                             </MenuFlyoutItem>

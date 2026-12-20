@@ -36,6 +36,7 @@ public sealed class AppCoordinator
     public ShareService ShareService { get; }
     public LocalMediaStreamProxy MediaStreamProxy { get; }
     public ShellIpcBridge ShellIpcBridge { get; }
+    public Views.PhotoLibraryService PhotoLibrary { get; }
 
     // Observable state
     public AppSettings Settings { get; set; } = new();
@@ -50,7 +51,6 @@ public sealed class AppCoordinator
 
     // File browser + Local Index + Progressive loading
     public string CurrentPath { get; private set; } = "/";
-    public string? CinemaPath { get; set; }
     public Stack<string> BackStack { get; } = new();
     public Stack<string> ForwardStack { get; } = new();
     public IReadOnlyList<RemoteFileItem> DirectoryItems { get; private set; } = [];
@@ -127,6 +127,7 @@ public sealed class AppCoordinator
         ShareService = new ShareService(Database, GetClient);
         MediaStreamProxy = new LocalMediaStreamProxy();
         ShellIpcBridge = new ShellIpcBridge();
+        PhotoLibrary = new Views.PhotoLibraryService(Container.RootDirectory);
 
         // Wire mutual-exclusion providers so FolderSync NEVER overlaps CFAPI Sync Roots or WinFsp Virtual Drives!
         SyncEngine.CloudSyncRootPathsProvider = () => CloudSyncRoots.Where(r => r.Enabled).Select(r => r.LocalRootPath);

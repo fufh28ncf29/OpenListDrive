@@ -1,24 +1,34 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using OpenListDrive.Core.Models;
 using OpenListDrive.SDK;
 
 namespace OpenListDrive.App.Views;
 
+internal sealed record VideoSnapshotResult(byte[] ImageBytes, string? DurationText, string? ResolutionText);
+
+internal sealed record VideoMetaSidecar(string? DurationText, string? ResolutionText);
+
 /// <summary>
-/// Concurrency-limited, disk-cached async thumbnail & poster fetcher for Windows Grid/List views.
+/// Concurrency-limited, disk-cached async thumbnail, poster & FFmpeg video frame fetcher for Windows Grid/List/Photos views.
 /// Supports:
 /// 1. Matched video `.jpg` / `-poster` / `-cover` / `-thumb` high-res cover loading (zero video frame decode!)
 /// 2. Image thumbnails via OpenList `thumb` URL or authenticated direct fallback
-/// 3. Folder cover image discovery from local SQLite directory index cache.
+/// 3. Real 16:9 widescreen video frame + duration + resolution extraction via bundled `Cinema\ffmpeg` (ffprobe + ffmpeg)
 /// </summary>
 internal sealed class ThumbnailLoaderService
 {
     public static ThumbnailLoaderService Shared { get; } = new();
 
     private readonly SemaphoreSlim _concurrency = new(6, 6);
+    private readonly SemaphoreSlim _videoProbeConcurrency = new(2, 2);
     private readonly ConcurrentDictionary<string, byte[]> _ramCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, VideoSnapshotResult> _videoRamCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _videoFailCooldown = new(StringComparer.Ordinal);
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(25) };
 
     public async Task<byte[]?> LoadImageBytesAsync(
@@ -32,7 +42,7 @@ internal sealed class ThumbnailLoaderService
         if (_ramCache.TryGetValue(cacheKey, out var cachedRam))
             return cachedRam;
 
-        var diskPath = GetDiskCachePath(siteId, cacheKey);
+        var diskPath = GetDiskCachePath(siteId, cacheKey, ".img");
         if (File.Exists(diskPath))
         {
             try
@@ -64,19 +74,20 @@ internal sealed class ThumbnailLoaderService
             // 2. Fetch full image / poster cover (e.g. matched `Movie.jpg` / `Movie-poster.jpg` / `Movie-thumb.jpg`)
             if (bytes is null || bytes.Length < 64)
             {
-                // Cap direct image download to 12 MB for thumbnails so huge RAW photos don't stall grid scrolling
-                if (item.Size <= 12 * 1024 * 1024)
+                // Cap direct image download to 18 MB for thumbnails/lightboxes so huge RAW photos don't stall
+                var maxDirect = preferFullImageOverSmallThumb ? 28 * 1024 * 1024 : 12 * 1024 * 1024;
+                if (item.Size <= maxDirect)
                 {
                     var full = string.IsNullOrWhiteSpace(item.RawUrl)
                         ? await client.GetItemAsync(item.Path, ct: ct)
                         : item;
                     var dlUri = client.ResolveDownloadUri(full);
-                    bytes = await TryDownloadBytesAsync(client, dlUri, maxBytes: 12 * 1024 * 1024, ct);
+                    bytes = await TryDownloadBytesAsync(client, dlUri, maxBytes: maxDirect, ct);
                     if (bytes is null || bytes.Length < 64)
                     {
                         var proxyUri = client.BuildProxyStreamUri(full.Path, full.Sign);
                         if (proxyUri != dlUri)
-                            bytes = await TryDownloadBytesAsync(client, proxyUri, maxBytes: 12 * 1024 * 1024, ct);
+                            bytes = await TryDownloadBytesAsync(client, proxyUri, maxBytes: maxDirect, ct);
                     }
                 }
                 else if (!string.IsNullOrWhiteSpace(item.Thumb) && Uri.TryCreate(item.Thumb, UriKind.Absolute, out var fallbackThumb))
@@ -104,6 +115,261 @@ internal sealed class ThumbnailLoaderService
         finally
         {
             _concurrency.Release();
+        }
+    }
+
+    /// <summary>
+    /// Extracts a real 16:9 widescreen video frame + duration + resolution using bundled `Cinema\ffmpeg`,
+    /// backed by RAM + persistent disk cache and 90-second failure cooldown.
+    /// </summary>
+    public async Task<VideoSnapshotResult?> LoadVideoSnapshotAsync(
+        Guid siteId,
+        OpenListClient client,
+        RemoteFileItem item,
+        CancellationToken ct)
+    {
+        var cacheKey = $"vid|{siteId:N}|{item.Path}|{item.Size}|{item.Modified?.ToUnixTimeSeconds() ?? 0}";
+        if (_videoRamCache.TryGetValue(cacheKey, out var cached))
+            return cached;
+
+        if (_videoFailCooldown.TryGetValue(cacheKey, out var failedAt) && (DateTimeOffset.UtcNow - failedAt).TotalSeconds < 90)
+            return null;
+
+        var jpgPath = GetDiskCachePath(siteId, cacheKey, ".jpg");
+        var metaPath = GetDiskCachePath(siteId, cacheKey, ".meta.json");
+        if (File.Exists(jpgPath))
+        {
+            try
+            {
+                var jpgBytes = await File.ReadAllBytesAsync(jpgPath, ct);
+                if (jpgBytes.Length > 64)
+                {
+                    VideoMetaSidecar? meta = null;
+                    if (File.Exists(metaPath))
+                    {
+                        try { meta = JsonSerializer.Deserialize<VideoMetaSidecar>(await File.ReadAllTextAsync(metaPath, ct)); }
+                        catch { }
+                    }
+                    var hit = new VideoSnapshotResult(jpgBytes, meta?.DurationText, meta?.ResolutionText);
+                    PutVideoRamCache(cacheKey, hit);
+                    return hit;
+                }
+            }
+            catch { }
+        }
+
+        await _videoProbeConcurrency.WaitAsync(ct);
+        try
+        {
+            if (_videoRamCache.TryGetValue(cacheKey, out cached))
+                return cached;
+
+            byte[]? frameBytes = null;
+            string? durationText = null;
+            string? resolutionText = null;
+
+            // Fast path: if upstream cloud drive already provided a thumbnail URL, try it first
+            if (!string.IsNullOrWhiteSpace(item.Thumb) && Uri.TryCreate(item.Thumb, UriKind.Absolute, out var thumbUri))
+            {
+                frameBytes = await TryDownloadBytesAsync(client, thumbUri, maxBytes: 4 * 1024 * 1024, ct);
+            }
+
+            var ffmpegExe = ResolveBundledTool("ffmpeg.exe");
+            var ffprobeExe = ResolveBundledTool("ffprobe.exe");
+
+            if (ffmpegExe is not null || ffprobeExe is not null)
+            {
+                var full = string.IsNullOrWhiteSpace(item.RawUrl)
+                    ? await client.GetItemAsync(item.Path, ct: ct)
+                    : item;
+                var streamUri = App.Coordinator.MediaStreamProxy.RegisterPlaybackUri(client, full);
+
+                double? durationSec = null;
+                if (ffprobeExe is not null)
+                {
+                    var probe = await ProbeVideoMetaAsync(ffprobeExe, streamUri, ct);
+                    durationSec = probe.DurationSeconds;
+                    durationText = probe.DurationText;
+                    resolutionText = probe.ResolutionText;
+                }
+
+                if ((frameBytes is null || frameBytes.Length < 128) && ffmpegExe is not null)
+                {
+                    var seekSec = durationSec is > 18 ? Math.Min(Math.Max(durationSec.Value * 0.14, 4.0), 45.0)
+                        : durationSec is > 3 ? durationSec.Value * 0.25
+                        : 1.0;
+
+                    frameBytes = await ExtractFrameWithFfmpegAsync(ffmpegExe, streamUri, seekSec, ct);
+                    if ((frameBytes is null || frameBytes.Length < 128) && seekSec > 1.2)
+                    {
+                        frameBytes = await ExtractFrameWithFfmpegAsync(ffmpegExe, streamUri, 0.5, ct);
+                    }
+                }
+            }
+
+            if (frameBytes is { Length: > 128 })
+            {
+                var res = new VideoSnapshotResult(frameBytes, durationText, resolutionText);
+                PutVideoRamCache(cacheKey, res);
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(jpgPath)!);
+                    await File.WriteAllBytesAsync(jpgPath, frameBytes, ct);
+                    await File.WriteAllTextAsync(metaPath, JsonSerializer.Serialize(new VideoMetaSidecar(durationText, resolutionText)), ct);
+                }
+                catch { }
+                return res;
+            }
+
+            _videoFailCooldown[cacheKey] = DateTimeOffset.UtcNow;
+            return null;
+        }
+        catch
+        {
+            _videoFailCooldown[cacheKey] = DateTimeOffset.UtcNow;
+            return null;
+        }
+        finally
+        {
+            _videoProbeConcurrency.Release();
+        }
+    }
+
+    private static string? ResolveBundledTool(string exeName)
+    {
+        try
+        {
+            var candidate = Path.Combine(AppContext.BaseDirectory, "Cinema", "ffmpeg", exeName);
+            return File.Exists(candidate) ? candidate : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static async Task<(double? DurationSeconds, string? DurationText, string? ResolutionText)> ProbeVideoMetaAsync(
+        string ffprobeExe,
+        Uri streamUri,
+        CancellationToken ct)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo(ffprobeExe)
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            psi.ArgumentList.Add("-v");
+            psi.ArgumentList.Add("error");
+            psi.ArgumentList.Add("-select_streams");
+            psi.ArgumentList.Add("v:0");
+            psi.ArgumentList.Add("-show_entries");
+            psi.ArgumentList.Add("stream=width,height:format=duration");
+            psi.ArgumentList.Add("-of");
+            psi.ArgumentList.Add("json");
+            psi.ArgumentList.Add("-rw_timeout");
+            psi.ArgumentList.Add("10000000");
+            psi.ArgumentList.Add(streamUri.AbsoluteUri);
+
+            using var proc = Process.Start(psi);
+            if (proc is null) return (null, null, null);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(14));
+
+            var stdout = await proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            await proc.WaitForExitAsync(timeoutCts.Token);
+            if (proc.ExitCode != 0 || string.IsNullOrWhiteSpace(stdout))
+                return (null, null, null);
+
+            using var doc = JsonDocument.Parse(stdout);
+            string? resText = null;
+            if (doc.RootElement.TryGetProperty("streams", out var streams) && streams.ValueKind == JsonValueKind.Array && streams.GetArrayLength() > 0)
+            {
+                var s0 = streams[0];
+                if (s0.TryGetProperty("width", out var w) && s0.TryGetProperty("height", out var h) && w.TryGetInt32(out int wi) && h.TryGetInt32(out int hi) && wi > 0 && hi > 0)
+                    resText = $"{wi} × {hi}";
+            }
+
+            double? durSec = null;
+            string? durText = null;
+            if (doc.RootElement.TryGetProperty("format", out var fmt) && fmt.TryGetProperty("duration", out var dProp))
+            {
+                var raw = dProp.ValueKind == JsonValueKind.String ? dProp.GetString() : dProp.GetRawText();
+                if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double d) && d > 0)
+                {
+                    durSec = d;
+                    var ts = TimeSpan.FromSeconds(d);
+                    durText = ts.TotalHours >= 1
+                        ? $"{(int)ts.TotalHours}:{ts.Minutes:D2}:{ts.Seconds:D2}"
+                        : $"{ts.Minutes:D2}:{ts.Seconds:D2}";
+                }
+            }
+            return (durSec, durText, resText);
+        }
+        catch
+        {
+            return (null, null, null);
+        }
+    }
+
+    private static async Task<byte[]?> ExtractFrameWithFfmpegAsync(
+        string ffmpegExe,
+        Uri streamUri,
+        double seekSeconds,
+        CancellationToken ct)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo(ffmpegExe)
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            psi.ArgumentList.Add("-hide_banner");
+            psi.ArgumentList.Add("-loglevel");
+            psi.ArgumentList.Add("error");
+            psi.ArgumentList.Add("-rw_timeout");
+            psi.ArgumentList.Add("12000000");
+            psi.ArgumentList.Add("-ss");
+            psi.ArgumentList.Add(seekSeconds.ToString("0.0", CultureInfo.InvariantCulture));
+            psi.ArgumentList.Add("-i");
+            psi.ArgumentList.Add(streamUri.AbsoluteUri);
+            psi.ArgumentList.Add("-frames:v");
+            psi.ArgumentList.Add("1");
+            psi.ArgumentList.Add("-vf");
+            psi.ArgumentList.Add("scale=520:-2");
+            psi.ArgumentList.Add("-q:v");
+            psi.ArgumentList.Add("4");
+            psi.ArgumentList.Add("-f");
+            psi.ArgumentList.Add("image2pipe");
+            psi.ArgumentList.Add("-vcodec");
+            psi.ArgumentList.Add("mjpeg");
+            psi.ArgumentList.Add("pipe:1");
+
+            using var proc = Process.Start(psi);
+            if (proc is null) return null;
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(18));
+
+            using var ms = new MemoryStream();
+            var stderrDrain = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
+            await proc.StandardOutput.BaseStream.CopyToAsync(ms, timeoutCts.Token);
+            await proc.WaitForExitAsync(timeoutCts.Token);
+            try { await stderrDrain; } catch { }
+
+            if (proc.ExitCode == 0 && ms.Length > 128)
+                return ms.ToArray();
+            return null;
+        }
+        catch
+        {
+            return null;
         }
     }
 
@@ -136,10 +402,20 @@ internal sealed class ThumbnailLoaderService
         _ramCache[key] = bytes;
     }
 
-    private static string GetDiskCachePath(Guid siteId, string cacheKey)
+    private void PutVideoRamCache(string key, VideoSnapshotResult result)
+    {
+        if (_videoRamCache.Count > 200)
+        {
+            foreach (var k in _videoRamCache.Keys.Take(60))
+                _videoRamCache.TryRemove(k, out _);
+        }
+        _videoRamCache[key] = result;
+    }
+
+    private static string GetDiskCachePath(Guid siteId, string cacheKey, string ext)
     {
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(cacheKey))).ToLowerInvariant();
         var dir = Path.Combine(App.Coordinator.Container.SiteCacheDirectory(siteId), "ThumbCache");
-        return Path.Combine(dir, $"{hash}.img");
+        return Path.Combine(dir, $"{hash}{ext}");
     }
 }

@@ -617,6 +617,7 @@ private struct PhotoLightboxSheet: View {
     @ViewState private var isLoadingMedia: Bool = false
     @ViewState private var player: AVPlayer?
     @ViewState private var zoomScale: CGFloat = 1.0
+    @ViewState private var panOffset: CGSize = .zero
     @Environment(\.dismiss) private var dismiss
 
     init(coordinator: AppCoordinator, assets: [PhotoAsset], initialIndex: Int) {
@@ -629,6 +630,18 @@ private struct PhotoLightboxSheet: View {
         assets[min(max(0, currentIndex), assets.count - 1)]
     }
 
+    private func darkOverlayButton(_ symbol: String, tint: Color = .white, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 30, height: 28)
+                .background(Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+
     var body: some View {
         HStack(spacing: 0) {
             // Left: Dark Theater Canvas
@@ -637,16 +650,13 @@ private struct PhotoLightboxSheet: View {
 
                 if current.mediaType == .video {
                     if let player {
-                        VideoPlayer(player: player)
+                        NativeFullscreenAVPlayerView(player: player)
                     } else {
                         ProgressView("正在缓冲加密云端视频流…").tint(.white).foregroundStyle(.white)
                     }
                 } else {
                     if let img = fullImage ?? coordinator.photoLibrary.cachedThumbnail(for: current) {
-                        Image(nsImage: img)
-                            .resizable()
-                            .scaledToFit()
-                            .scaleEffect(zoomScale)
+                        ZoomableMacImageView(image: img, zoomScale: $zoomScale, panOffset: $panOffset)
                             .padding(16)
                     } else {
                         ProgressView("正在从云端解密加载原图…").tint(.white).foregroundStyle(.white)
@@ -666,57 +676,103 @@ private struct PhotoLightboxSheet: View {
                     }
                 }
 
-                // Top Overlay Controls
+                // Top Overlay Controls (Fixed white-on-white blank buttons: crisp dark translucent controls!)
                 VStack {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
                         Text("\(currentIndex + 1) / \(assets.count)")
                             .font(.caption.monospacedDigit().weight(.semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(.black.opacity(0.6), in: Capsule())
+                            .padding(.vertical, 5)
+                            .background(Color.white.opacity(0.15), in: Capsule())
                         Text(current.name)
                             .font(.callout.weight(.medium))
                             .foregroundStyle(.white)
                             .lineLimit(1)
                         Spacer()
+
                         if current.mediaType != .video {
-                            Button { zoomScale = zoomScale > 1.0 ? 1.0 : 2.0 } label: {
-                                Image(systemName: zoomScale > 1.0 ? "minus.magnifyingglass" : "plus.magnifyingglass")
-                                    .foregroundStyle(.white)
+                            darkOverlayButton("minus.magnifyingglass", help: "缩小图片") {
+                                withAnimation(.easeOut(duration: 0.15)) {
+                                    zoomScale = max(1.0, zoomScale - 0.5)
+                                    if zoomScale <= 1.01 { panOffset = .zero }
+                                }
                             }
-                            .buttonStyle(.bordered)
+                            .disabled(zoomScale <= 1.01)
+                            .opacity(zoomScale <= 1.01 ? 0.4 : 1.0)
+
+                            Button {
+                                withAnimation(.easeOut(duration: 0.15)) {
+                                    zoomScale = 1.0
+                                    panOffset = .zero
+                                }
+                            } label: {
+                                Text("\(Int((zoomScale * 100).rounded()))%")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(minWidth: 44, minHeight: 28)
+                                    .background(Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .help("重置缩放为 100%")
+
+                            darkOverlayButton("plus.magnifyingglass", help: "放大图片") {
+                                withAnimation(.easeOut(duration: 0.15)) {
+                                    zoomScale = min(6.0, zoomScale + 0.5)
+                                }
+                            }
+                        } else if BundledMediaTools.mpvURL != nil {
+                            Button {
+                                guard let client = coordinator.activeOpenListClient(for: current.siteID) else { return }
+                                let itemPath = current.remotePath
+                                let itemName = current.name
+                                player?.pause()
+                                Task {
+                                    let sign = (try? await client.getItem(path: itemPath))?.sign ?? ""
+                                    if let url = client.proxyStreamURL(for: itemPath, sign: sign) {
+                                        BundledMediaTools.launchMpv(streamURL: url, title: itemName)
+                                    }
+                                }
+                            } label: {
+                                Label("mpv 全屏播放", systemImage: "film.stack")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 28)
+                                    .background(Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
                         }
-                        Button {
+
+                        let isFav = coordinator.photoLibrary.assets.first(where: { $0.id == current.id })?.isFavorite ?? current.isFavorite
+                        darkOverlayButton(isFav ? "heart.fill" : "heart", tint: isFav ? .red : .white, help: isFav ? "取消收藏" : "收藏") {
                             Task { await coordinator.photoLibrary.toggleFavorite(current) }
-                        } label: {
-                            let isFav = coordinator.photoLibrary.assets.first(where: { $0.id == current.id })?.isFavorite ?? current.isFavorite
-                            Image(systemName: isFav ? "heart.fill" : "heart")
-                                .foregroundStyle(isFav ? .red : .white)
                         }
-                        .buttonStyle(.bordered)
 
                         Button {
                             Task { await coordinator.downloadItemsBatch([current.toRemoteFileItem()]) }
                         } label: {
                             Label("下载原文件", systemImage: "arrow.down.circle")
-                        }
-                        .buttonStyle(.bordered)
-
-                        Button { showInspector.toggle() } label: {
-                            Image(systemName: "info.circle")
+                                .font(.caption.weight(.medium))
                                 .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .frame(height: 28)
+                                .background(Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.plain)
+                        .help("下载原文件到默认下载目录")
 
-                        Button { dismiss() } label: {
-                            Image(systemName: "xmark")
-                                .foregroundStyle(.white)
+                        darkOverlayButton(showInspector ? "info.circle.fill" : "info.circle", help: "显示/隐藏 EXIF 信息面板") {
+                            showInspector.toggle()
                         }
-                        .buttonStyle(.bordered)
+
+                        darkOverlayButton("xmark", help: "关闭预览 (Esc)") {
+                            dismiss()
+                        }
+                        .keyboardShortcut(.cancelAction)
                     }
                     .padding(14)
-                    .background(.linearGradient(colors: [.black.opacity(0.75), .clear], startPoint: .top, endPoint: .bottom))
+                    .background(.linearGradient(colors: [.black.opacity(0.82), .clear], startPoint: .top, endPoint: .bottom))
                     Spacer()
                 }
 
@@ -829,6 +885,10 @@ private struct PhotoLightboxSheet: View {
         .frame(minWidth: 980, minHeight: 640)
         .onKeyPress(.leftArrow) { step(-1); return .handled }
         .onKeyPress(.rightArrow) { step(1); return .handled }
+        .onKeyPress("+") { if current.mediaType != .video { zoomScale = min(6.0, zoomScale + 0.5) }; return .handled }
+        .onKeyPress("=") { if current.mediaType != .video { zoomScale = min(6.0, zoomScale + 0.5) }; return .handled }
+        .onKeyPress("-") { if current.mediaType != .video { zoomScale = max(1.0, zoomScale - 0.5); if zoomScale <= 1.01 { panOffset = .zero } }; return .handled }
+        .onKeyPress("0") { if current.mediaType != .video { zoomScale = 1.0; panOffset = .zero }; return .handled }
         .onKeyPress(.escape) { dismiss(); return .handled }
         .task(id: currentIndex) {
             await loadCurrentMedia()
@@ -853,6 +913,7 @@ private struct PhotoLightboxSheet: View {
         player = nil
         fullImage = nil
         zoomScale = 1.0
+        panOffset = .zero
         currentIndex = next
     }
 
