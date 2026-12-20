@@ -62,7 +62,7 @@ cat > "$engine/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>io.openlistdrive.mobile.engine</string>
 <key>CFBundlePackageType</key><string>FMWK</string>
 <key>CFBundleVersion</key><string>1</string>
-<key>CFBundleShortVersionString</key><string>0.3.1</string>
+<key>CFBundleShortVersionString</key><string>0.3.2</string>
 <key>MinimumOSVersion</key><string>17.0</string>
 <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
 </dict></plist>
@@ -84,6 +84,10 @@ for binary in "$lc/OpenListDrive" "$engine/DriveEngine"; do
 done
 otool -L "$lc/OpenListDrive" > "$lcRoot/linked"
 if grep -E 'DriveEngine|Openlistlib' "$lcRoot/linked"; then exit 1; fi
+otool -L "$engine/DriveEngine" > "$lcRoot/engine-linked"
+grep -F 'libsqlite3' "$lcRoot/engine-linked"
+nm -u "$engine/DriveEngine" > "$lcRoot/engine-imports"
+grep -F '_sqlite3_open_v2' "$lcRoot/engine-imports"
 nm -gU "$engine/DriveEngine" > "$lcRoot/symbols"
 grep -F ' _OLDCoreCommandV1' "$lcRoot/symbols"
 # Explicitly verify that the small host executable did not absorb the archive.

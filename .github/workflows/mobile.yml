@@ -63,7 +63,7 @@ jobs:
       - name: Exercise iOS binding bootstrap on the macOS host
         if: matrix.platform == 'ios' && steps.lib.outputs.cache-hit != 'true'
         working-directory: bindings/openlist-lib
-        run: go test -mod=mod -count=1 -run '^TestDrive(Guard|Move|Bootstrap)$' ./openlistlib
+        run: go test -mod=mod -tags=sqlite_cgo_compat,libsqlite3,sqlite_omit_load_extension -count=1 -run '^TestDrive(Guard|Move|Bootstrap)$' ./openlistlib
       - uses: actions/cache/save@v4
         if: steps.lib.outputs.cache-hit != 'true'
         with:
@@ -79,14 +79,14 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: hashFiles(format('mobile/{0}/build.sh', matrix.platform)) != ''
         with:
-          name: OpenListDrive-${{ matrix.platform }}
+          name: OpenListDrive-${{ matrix.platform }}-b${{ github.run_number }}
           path: out/
           if-no-files-found: error
           compression-level: ${{ runner.os == 'Linux' && '6' || '0' }}
       - uses: actions/upload-artifact@v4
         if: matrix.platform == 'ios'
         with:
-          name: OpenListDrive-ios-livecontainer
+          name: OpenListDrive-ios-livecontainer-b${{ github.run_number }}
           path: out-lc/
           if-no-files-found: error
           compression-level: 0

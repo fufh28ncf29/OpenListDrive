@@ -43,7 +43,12 @@ if [[ $1 == ios ]]; then
   ./scripts/fix_ios_dependencies.sh
   go get golang.org/x/mobile/bind@$mobile golang.org/x/mobile/bind/objc@$mobile
   GOOS=ios GOARCH=arm64 go list -m -json all > /dev/null
-  gomobile bind -target=ios/arm64 -iosversion=17.0 -tags=ios,mobile -ldflags="-s -w -X github.com/OpenListTeam/OpenList/v4/internal/conf.Version=$OPENLIST_VERSION -X github.com/OpenListTeam/OpenList/v4/internal/conf.WebVersion=$OPENLIST_WEB_VERSION" ./openlistlib
+  # The default portable SQLite driver fails during initialization in some
+  # guest environments. Use the upstream CGO compatibility driver with Apple SQLite.
+  ios_tags=ios,mobile,sqlite_cgo_compat,libsqlite3,sqlite_omit_load_extension
+  GOOS=ios GOARCH=arm64 CGO_ENABLED=1 go list -tags="$ios_tags" -f '{{.GoFiles}}' ./internal/bootstrap | grep -F sqlite_driver_gorm.go
+  python3 "$root/mobile/ios/Core/instrument.py"
+  gomobile bind -target=ios/arm64 -iosversion=17.0 -tags="$ios_tags" -ldflags="-s -w -X github.com/OpenListTeam/OpenList/v4/internal/conf.Version=$OPENLIST_VERSION -X github.com/OpenListTeam/OpenList/v4/internal/conf.WebVersion=$OPENLIST_WEB_VERSION" ./openlistlib
   cp -R ./*.xcframework "$root/core/"
 else
   (cd .. && go test -count=1 ./openlistlib/...)

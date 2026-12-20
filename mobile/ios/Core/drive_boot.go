@@ -54,7 +54,17 @@ func (h *driveProgress) Fire(e *log.Entry) error {
 	case strings.HasPrefix(m, "auto memory limit:"):
 		h.mark("准备临时目录与网络")
 	case strings.HasPrefix(m, "init logrus"):
-		h.mark("打开数据库与初始化用户")
+		h.mark("准备系统 SQLite")
+	case m == "drive:sqlite-open":
+		h.mark("系统 SQLite · 连接 data.db")
+	case m == "drive:sqlite-migrate":
+		h.mark("系统 SQLite · 迁移数据表")
+	case m == "drive:users":
+		h.mark("创建用户与设置")
+	case m == "drive:online":
+		h.mark("初始化限流与搜索")
+	case m == "drive:admin":
+		h.mark("建立本机管理员")
 	case e.Level == log.FatalLevel || e.Level == log.PanicLevel:
 		switch {
 		case strings.Contains(m, "database"), strings.Contains(m, "db name"):
