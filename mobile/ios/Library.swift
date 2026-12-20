@@ -126,7 +126,7 @@ struct Entry: Codable, Identifiable, Hashable, Sendable {
 
     var id: String { folder == "/" ? "/" + name : folder + "/" + name }
     var ext: String { (name as NSString).pathExtension.lowercased() }
-    var video: Bool { ["mov","mp4","m4v","webm","mkv","3gp","avi","ts","mts","m2ts","flv","wmv"].contains(ext) }
+    var video: Bool { ["mov","mp4","m4v","webm","mkv","3gp","avi","ts","mts","m2ts","flv","wmv","asf","mpg","mpeg","vob","m2v","mxf","f4v","rmvb","rm","ogv","divx","3g2","mpe"].contains(ext) }
     var photo: Bool { ["jpg","jpeg","heif","heic","png","webp","gif","avif","tif","tiff","dng","bmp","cr2","cr3","nef","arw"].contains(ext) }
     var audio: Bool { ["mp3","m4a","aac","flac","wav","ogg","opus","aiff","alac"].contains(ext) }
     var document: Bool { ["pdf","txt","md","json","xml","doc","docx","xls","xlsx","ppt","pptx","pages","numbers","key","rtf","csv","html","nfo","log"].contains(ext) }

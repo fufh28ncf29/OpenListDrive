@@ -1,13 +1,7 @@
 package io.openlistdrive.mobile
 
 import android.content.pm.ActivityInfo
-import android.content.res.Configuration
-import android.view.WindowManager
 import androidx.activity.compose.LocalActivity
-import androidx.compose.ui.platform.LocalConfiguration
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
@@ -42,48 +36,22 @@ internal fun videoTime(ms: Long): String {
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
-internal fun VideoPlayerStage(drive: Drive, entry: Entry, onClose: () -> Unit) = key(drive, entry.path) {
+internal fun NativePlayerStage(drive: Drive, entry: Entry, onClose: () -> Unit, compatibility: () -> Unit) = key(drive, entry.path) {
     val context = LocalContext.current
     val owner = LocalLifecycleOwner.current
     val activity = LocalActivity.current
-    val wide = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-    DisposableEffect(activity) {
-        val original = activity?.requestedOrientation
-        onDispose {
-            if (activity != null && original != null && activity.requestedOrientation != original) {
-                activity.requestedOrientation = original
-            }
-        }
-    }
-    DisposableEffect(activity, wide) {
-        val win = activity?.window
-        val controls = win?.let { WindowCompat.getInsetsController(it, it.decorView) }
-        val previous = controls?.systemBarsBehavior
-        val cutout = win?.attributes?.layoutInDisplayCutoutMode
-        val bars = WindowInsetsCompat.Type.systemBars()
-        if (wide && win != null && controls != null) {
-            win.attributes = win.attributes.apply {
-                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-            }
-            controls.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controls.hide(bars)
-        }
-        onDispose {
-            if (wide && win != null && controls != null) {
-                controls.show(bars)
-                if (previous != null) controls.systemBarsBehavior = previous
-                if (cutout != null) win.attributes = win.attributes.apply { layoutInDisplayCutoutMode = cutout }
-            }
-        }
-    }
+    val wide = LocalPlayerWide.current
     val engine = remember(owner) {
+        val source = androidx.media3.datasource.okhttp.OkHttpDataSource.Factory(drive.videoClient)
         ExoPlayer.Builder(context)
+            .setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(source))
+            .setRenderersFactory(androidx.media3.exoplayer.DefaultRenderersFactory(context).setEnableDecoderFallback(true))
             .setSeekBackIncrementMs(10_000)
             .setSeekForwardIncrementMs(10_000)
             .setLoadControl(DefaultLoadControl.Builder()
-                .setBufferDurationsMs(5000, 20000, 1000, 2000)
-                .setTargetBufferBytes(24 * 1024 * 1024)
-                .setPrioritizeTimeOverSizeThresholds(true).build())
+                .setBufferDurationsMs(2500, 12000, 700, 1300)
+                .setTargetBufferBytes(10 * 1024 * 1024)
+                .setPrioritizeTimeOverSizeThresholds(false).build())
             .build().apply {
                 setAudioAttributes(AudioAttributes.DEFAULT, true)
                 setHandleAudioBecomingNoisy(true)
@@ -111,6 +79,9 @@ internal fun VideoPlayerStage(drive: Drive, entry: Entry, onClose: () -> Unit) =
 
     DisposableEffect(engine) {
         val listener = object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                Diagnostics.warn("Player", "Media3 ${error.errorCodeName} freeMiB=${Runtime.getRuntime().freeMemory()/1048576}")
+            }
             override fun onEvents(player: Player, events: Player.Events) {
                 playing = player.playWhenReady && player.playbackState != Player.STATE_ENDED && player.playerError == null
                 buffering = player.playbackState == Player.STATE_BUFFERING
@@ -120,13 +91,17 @@ internal fun VideoPlayerStage(drive: Drive, entry: Entry, onClose: () -> Unit) =
                 if (!playing) visible = true
             }
         }
+        var firstResume = true
         val lifecycle = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) engine.pause()
+            if (event == Lifecycle.Event.ON_RESUME && firstResume) {
+                firstResume = false
+                engine.play()
+            }
         }
-        owner.lifecycle.addObserver(lifecycle)
         engine.addListener(listener)
         engine.prepare()
-        if (owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) engine.play()
+        owner.lifecycle.addObserver(lifecycle)
         onDispose {
             owner.lifecycle.removeObserver(lifecycle)
             engine.removeListener(listener)
@@ -149,7 +124,10 @@ internal fun VideoPlayerStage(drive: Drive, entry: Entry, onClose: () -> Unit) =
 
     Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
         AndroidView(
-            factory = { PlayerView(it).apply { useController = false } },
+            factory = { PlayerView(it).apply {
+                useController = false
+                contentDescription = "全屏视频画面"
+            } },
             update = {
                 it.player = engine
                 it.resizeMode = if (zoom) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
@@ -163,11 +141,12 @@ internal fun VideoPlayerStage(drive: Drive, entry: Entry, onClose: () -> Unit) =
         })
         if (buffering) CircularProgressIndicator(color = Color.White)
         failure?.let { code ->
-            Button(onClick = { engine.prepare(); engine.play() }) { Text("播放失败 · 点击重试\n$code") }
+            Button(onClick = compatibility) { Text("切换 VLC 兼容播放\n$code") }
         }
         CompositionLocalProvider(LocalContentColor provides Color.White) {
+            if (visible && failure == null) TextButton(onClick = compatibility, modifier = Modifier.align(Alignment.TopEnd).displayCutoutPadding()) { Text("VLC") }
             if (wide && visible) {
-                Row(Modifier.align(Alignment.TopStart).fillMaxWidth()
+                Row(Modifier.align(Alignment.TopStart).fillMaxWidth().padding(end = 70.dp)
                     .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = .7f), Color.Transparent)))
                     .displayCutoutPadding(), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = onClose) { Icon(Icons.Default.Close, "关闭") }

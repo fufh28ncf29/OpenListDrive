@@ -1,0 +1,79 @@
+package io.openlistdrive.mobile
+
+import kotlinx.coroutines.*
+import java.io.IOException
+
+internal fun nextAlbumPage(page: Int, received: Int, number: Int, reported: Int): Int {
+    if (number == 0) {
+        check(reported <= received) { "目录页缺失" }
+        return 0
+    }
+    // Servers may cap a page at fewer than the requested 100 items.
+    if (reported > 0 && received + number >= reported) return 0
+    // A missing count cannot establish that a short page was the last.
+    return page + 1
+}
+
+internal class AlbumScanner(
+    private val index: LocalIndex,
+    private val request: suspend (ScanJob) -> Batch
+) {
+    suspend fun scan(scrolling: () -> Boolean, update: () -> Unit) {
+        var last = System.nanoTime()
+        var steps = 0
+        var faults = 0
+        var networkFailures = 0
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val job = withContext(Dispatchers.IO) { index.next() } ?: break
+            val batch = try {
+                var attempt = 0
+                var result: Batch? = null
+                while (result == null) {
+                    try { result = request(job) }
+                    catch (e: IOException) {
+                        currentCoroutineContext().ensureActive()
+                        if (attempt++ >= 2) throw e
+                        delay(750L * attempt)
+                    }
+                }
+                val page = result
+                networkFailures = 0
+                page
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                faults++
+                if (e is IOException) networkFailures++ else networkFailures = 0
+                Diagnostics.warn("Album", "dir=${job.id.take(8)} page=${job.page} error=${e.javaClass.simpleName}")
+                null
+            }
+            // A transient network failure must leave the same page pending.
+            if (networkFailures > 0) {
+                update()
+                throw IOException("网络请求超时")
+            }
+            withContext(Dispatchers.IO) { index.accept(job, batch) }
+            steps++
+            if (steps == 1 || steps % 24 == 0 || System.nanoTime() - last > 2_000_000_000L) {
+                Diagnostics.info("Album", "read=$steps failed=$faults lastPage=${job.page}")
+                update()
+                last = System.nanoTime()
+            }
+            delay(if (scrolling()) 280L else 30L)
+        }
+        withContext(Dispatchers.IO) { index.finish() }
+        Diagnostics.info("Album", "queue drained read=$steps failed=$faults")
+    }
+}
+
+internal fun dateGroups(days: List<DayGroup>, period: Int): List<DayGroup> {
+    if (period == 0) return days
+    val groups = ArrayList<DayGroup>()
+    for (day in days) {
+        val label = day.date.take(if (period == 1) 7 else 4)
+        val last = groups.lastOrNull()
+        if (last != null && last.date == label) groups[groups.lastIndex] = last.copy(count=last.count + day.count)
+        else groups.add(day.copy(date=label))
+    }
+    return groups
+}

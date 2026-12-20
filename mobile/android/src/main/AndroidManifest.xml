@@ -8,6 +8,12 @@
         android:networkSecurityConfig="@xml/network">
 
         <activity
+            android:name=".PlaybackActivity"
+            android:exported="false"
+            android:theme="@style/DrivePlayback"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" />
+        <activity
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTask"

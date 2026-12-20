@@ -1,0 +1,160 @@
+package io.openlistdrive.mobile
+
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowManager
+import androidx.media3.ui.PlayerView
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.Until
+import java.io.ByteArrayOutputStream
+import java.net.InetAddress
+import java.util.concurrent.atomic.AtomicInteger
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okio.Buffer
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+class DeviceTest {
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val device = UiDevice.getInstance(instrumentation)
+    private val context = instrumentation.targetContext
+    private val requests = AtomicInteger()
+    private val movie by lazy { instrumentation.context.assets.open("fixture.mp4").use { it.readBytes() } }
+    private val image by lazy {
+        ByteArrayOutputStream().also { output ->
+            Bitmap.createBitmap(120, 120, Bitmap.Config.ARGB_8888).apply {
+                eraseColor(Color.BLUE)
+                compress(Bitmap.CompressFormat.JPEG, 80, output)
+            }
+        }.toByteArray()
+    }
+
+    private fun file(name: String, folder: Boolean = false) = JSONObject()
+        .put("name", name).put("is_dir", folder).put("size", if (folder) 0 else image.size)
+        .put("modified", "2026-12-01T12:00:00Z")
+
+    private fun fixture() = object : Dispatcher() {
+        override fun dispatch(request: RecordedRequest): MockResponse {
+            val url = request.path.orEmpty()
+            if (url.startsWith("/p/")) {
+                val video = ".mp4" in url
+                return MockResponse().setHeader("Content-Type", if (video) "video/mp4" else "image/jpeg")
+                    .setBody(Buffer().write(if (video) movie else image))
+            }
+            if (url != "/api/fs/list") return MockResponse().setResponseCode(404)
+            val input = JSONObject(request.body.readUtf8())
+            val path = input.getString("path")
+            val page = input.getInt("page")
+            val entries = JSONArray()
+            var total = 0
+            if (path != "/") requests.incrementAndGet()
+            when (path) {
+                "/" -> entries.put(file("demo.mp4"))
+                "/album" -> {
+                    repeat(35) { entries.put(file("folder-$it", true)) }
+                    entries.put(file("large", true))
+                    repeat(47) { entries.put(file("photo-$it.jpg")) }
+                }
+                "/album/large" -> {
+                    // Deliberately return a smaller page than requested.
+                    total = 105
+                    val start = (page - 1) * 25
+                    for (i in start until minOf(105, start + 25)) entries.put(file("large-$i.jpg"))
+                }
+                else -> entries.put(file("item.jpg"))
+            }
+            val data = JSONObject().put("content", entries).put("total", maxOf(total, entries.length()))
+            return MockResponse().setHeader("Content-Type", "application/json")
+                .setBody(JSONObject().put("code", 200).put("data", data).toString())
+        }
+    }
+
+    private fun player(view: View): PlayerView? {
+        if (view is PlayerView) return view
+        if (view is ViewGroup) for (i in 0 until view.childCount) player(view.getChildAt(i))?.let { return it }
+        return null
+    }
+
+    private fun checkFullscreen() {
+        var last = "activity never resumed"
+        repeat(100) {
+            var passed = false
+            instrumentation.runOnMainSync {
+                val activity = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+                    .filterIsInstance<PlaybackActivity>().firstOrNull() ?: return@runOnMainSync
+                val window = activity.window
+                val bounds = activity.windowManager.currentWindowMetrics.bounds
+                val view = player(window.decorView) ?: return@runOnMainSync
+                val loc = IntArray(2)
+                view.getLocationOnScreen(loc)
+                val insets = window.decorView.rootWindowInsets ?: return@runOnMainSync
+                val bars = insets.isVisible(WindowInsets.Type.statusBars()) || insets.isVisible(WindowInsets.Type.navigationBars())
+                val cutout = window.attributes.layoutInDisplayCutoutMode
+                val playing = view.player?.isPlaying == true
+                last = "window=$bounds surface=${view.width}x${view.height} x=${loc[0]} y=${loc[1]} bars=$bars cutout=$cutout playing=$playing"
+                passed = bounds.width() > bounds.height() && !bars && playing && loc.all { it == 0 } &&
+                    cutout == WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS &&
+                    view.width == bounds.width() && view.height == bounds.height()
+            }
+            if (passed) {
+                android.util.Log.i("DriveCheck", last)
+                return
+            }
+            Thread.sleep(200)
+        }
+        fail(last)
+    }
+
+    @Test fun playAndScan() {
+        // Only run in a disposable emulator with a new app installation.
+        check(android.os.Build.FINGERPRINT.contains("generic") || android.os.Build.MODEL.contains("sdk") || android.os.Build.HARDWARE == "ranchu")
+        check(context.getSharedPreferences("openlist_sites", 0).all.isEmpty())
+        val server = MockWebServer()
+        server.dispatcher = fixture()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val site = SiteConfig("fixture", "Fixture", false, "http://127.0.0.1:${server.port}")
+            SiteStore.saveSites(context, listOf(site))
+            SiteStore.setActiveId(context, site.id)
+            context.getSharedPreferences("drive", 0).edit().putString("source", "/album").commit()
+            device.setOrientationNatural()
+            ActivityScenario.launch(MainActivity::class.java).use {
+                device.wait(Until.findObject(By.textContains("demo.mp4")), 20000)?.click() ?: fail("root listing absent")
+                device.wait(Until.findObject(By.desc("横屏全屏")), 20000)?.click() ?: fail("fullscreen control absent")
+                checkFullscreen()
+                device.pressBack()
+                device.wait(Until.findObject(By.text("时光")), 15000)?.click() ?: fail("album tab absent")
+                assertTrue("requests=${requests.get()}", device.wait(Until.hasObject(By.textContains("索引完成 · 187 项")), 60000))
+                assertEquals(41, requests.get())
+                android.util.Log.i("DriveCheck", "Read 41 pages, 187 images in actual album UI")
+                device.wait(Until.findObject(By.desc("photo-0.jpg")), 10000)?.click() ?: fail("no album preview")
+                assertTrue(device.wait(Until.hasObject(By.textContains(" / 187")), 8000))
+                val w = device.displayWidth
+                val y = device.displayHeight / 2
+                device.swipe(w * 9 / 10, y, w / 10, y, 20)
+                assertTrue("swipe failed", device.wait(Until.hasObject(By.text("2 / 187")), 5000))
+                device.pressBack()
+            }
+        } finally {
+            device.unfreezeRotation()
+            server.shutdown()
+        }
+    }
+}

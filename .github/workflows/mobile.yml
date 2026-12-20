@@ -73,13 +73,27 @@ jobs:
         if: runner.os == 'Linux'
         with:
           gradle-version: '8.11.1'
+      - uses: actions/cache/restore@v4
+        if: matrix.platform == 'ios'
+        id: vlc
+        with:
+          key: vlc-arm64-${{ hashFiles('mobile/ios/vlc.sh') }}
+          path: vlc
+      - name: Verify MobileVLCKit
+        if: matrix.platform == 'ios' && steps.vlc.outputs.cache-hit != 'true'
+        run: bash mobile/ios/vlc.sh
+      - uses: actions/cache/save@v4
+        if: matrix.platform == 'ios' && steps.vlc.outputs.cache-hit != 'true'
+        with:
+          key: ${{ steps.vlc.outputs.cache-primary-key }}
+          path: vlc
       - name: Package and verify
         if: hashFiles(format('mobile/{0}/build.sh', matrix.platform)) != ''
         run: bash mobile/${{ matrix.platform }}/build.sh
       - uses: actions/upload-artifact@v4
         if: hashFiles(format('mobile/{0}/build.sh', matrix.platform)) != ''
         with:
-          name: OpenListDrive-${{ matrix.platform }}-b${{ github.run_number }}
+          name: OpenListDrive-${{ matrix.platform }}-0.3.3-b${{ github.run_number }}
           path: out/
           if-no-files-found: error
           compression-level: ${{ runner.os == 'Linux' && '6' || '0' }}
@@ -90,3 +104,20 @@ jobs:
           path: out-lc/
           if-no-files-found: error
           compression-level: 0
+
+      - name: Allow runner access to the Android emulator
+        if: matrix.platform == 'android'
+        run: |
+          sudo chgrp "$(id -g)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+      - name: Verify the delivered APK on Android with a simulated camera cutout
+        if: matrix.platform == 'android'
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          ram-size: 3072M
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
+          script: bash mobile/android/device-check.sh

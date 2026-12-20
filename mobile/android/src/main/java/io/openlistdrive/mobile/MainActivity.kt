@@ -47,7 +47,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -300,8 +299,6 @@ private fun HomeScaffold(
     var currentPath by rememberSaveable { mutableStateOf("/") }
     var showAdmin by remember { mutableStateOf(false) }
 
-    var playingVideo by remember { mutableStateOf<Entry?>(null) }
-    var viewerLaunch by remember { mutableStateOf<Pair<Gallery, Int>?>(null) }
     val galleryState = rememberSaveableStateHolder()
     DisposableEffect(drive) {
         onDispose { drive.index.close() }
@@ -350,18 +347,6 @@ private fun HomeScaffold(
         return
     }
 
-    // Use the activity's full window instead of an OEM-sized floating dialog.
-    playingVideo?.let { vid ->
-        BackHandler { playingVideo = null }
-        VideoPlayerOverlay(drive, vid) { playingVideo = null }
-        return
-    }
-    viewerLaunch?.let { (list, startIdx) ->
-        BackHandler { viewerLaunch = null }
-        PhotoPagerOverlay(drive, list, startIdx, allowFullThumb, thumbBudgetMB) { viewerLaunch = null }
-        return
-    }
-
     BackHandler(enabled = tab == 0 && currentPath != "/") {
         currentPath = currentPath.substringBeforeLast('/').ifEmpty { "/" }
     }
@@ -403,8 +388,8 @@ private fun HomeScaffold(
                         albumRoot = dir
                         prefs.edit().putString("source", dir).apply()
                     },
-                    onPlayVideo = { playingVideo = it },
-                    onOpenPhotos = { list, idx -> viewerLaunch = Gallery(list) to idx }
+                    onPlayVideo = { PlaybackActivity.video(ctx, drive, it) },
+                    onOpenPhotos = { list, idx -> PlaybackActivity.gallery(ctx, drive, Gallery(list), idx, allowFullThumb, thumbBudgetMB) }
                 ) }
                 1 -> galleryState.SaveableStateProvider("album") { PhotosScreen(
                     drive = drive,
@@ -412,7 +397,7 @@ private fun HomeScaffold(
                     allowFull = allowFullThumb,
                     budgetMB = thumbBudgetMB,
                     onGoFiles = { tab = 0 },
-                    onOpenViewer = { list, idx -> viewerLaunch = list to idx }
+                    onOpenViewer = { list, idx -> PlaybackActivity.gallery(ctx, drive, list, idx, allowFullThumb, thumbBudgetMB) }
                 ) }
                 2 -> SettingsScreen(
                     drive = drive,
@@ -1097,34 +1082,16 @@ private fun PhotosScreen(
                 revision++
                 if (paused) return@repeatOnLifecycle
                 busy = true
-                var last = android.os.SystemClock.elapsedRealtime()
-                var sinceUpdate = 0
-                var consecutiveErrors = 0
-                while (isActive) {
-                    val job = withContext(Dispatchers.IO) { db.next() } ?: break
-                    val batch = try {
-                        drive.list(job.path, job.page, forceRefresh && job.page == 1, indexing = true)
-                    } catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { null }
-                    withContext(Dispatchers.IO) { db.accept(job, batch) }
-                    consecutiveErrors = if (batch == null) consecutiveErrors + 1 else 0
-                    if (consecutiveErrors >= 3) {
-                        problem = "连续读取失败，已暂停。检查网络和挂载后重试"
-                        break
-                    }
-                    val now = android.os.SystemClock.elapsedRealtime()
-                    if (++sinceUpdate >= 24 || now - last > 2200) {
-                        revision++
-                        last = now
-                        sinceUpdate = 0
-                    }
-                    // One network request at a time. Yield to scrolling and thumbnail requests.
-                    delay(if (grid.isScrollInProgress) 350L else 40L)
-                }
-                withContext(Dispatchers.IO) { db.finish() }
+                AlbumScanner(db) { job ->
+                    drive.list(job.path, job.page, forceRefresh && job.page == 1, indexing = true, received = job.received)
+                }.scan({ grid.isScrollInProgress }) { revision++ }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                problem = "索引写入失败，请检查剩余空间或清理索引"
+                problem = when (e) {
+                    is java.io.IOException -> "网络读取中断，已保留进度，请重试"
+                    is android.database.sqlite.SQLiteFullException -> "本机索引空间不足，请检查存储空间"
+                    else -> "索引读取失败（${e.javaClass.simpleName}），请重试"
+                }
                 Diagnostics.warn("Index", e.javaClass.simpleName)
             } finally {
                 busy = false
@@ -1134,10 +1101,16 @@ private fun PhotosScreen(
     }
 
     val data = timeline
+    var period by rememberSaveable { mutableIntStateOf(0) }
+    val groups = remember(data, period) { dateGroups(data?.days.orEmpty(), period) }
+    val scrollScope = rememberCoroutineScope()
     val gallery = remember(data) { Gallery(slots = data?.slots ?: LongArray(0)) }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("时光相册", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            Column(Modifier.weight(1f)) {
+                    Text("时光相册", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text(albumRoot, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             TextButton(onClick = { columns = if (columns >= 5) 2 else columns + 1 }) { Text("${columns}列") }
             if (busy || paused) {
                 TextButton(onClick = { paused = !paused }) { Text(if (paused) "继续" else "暂停") }
@@ -1147,6 +1120,15 @@ private fun PhotosScreen(
             }
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            var choosing by remember { mutableStateOf(false) }
+            Box {
+                TextButton(onClick = { choosing = true }) { Text("按${listOf("日","月","年")[period]} ▾") }
+                DropdownMenu(expanded = choosing, onDismissRequest = { choosing = false }) {
+                    listOf("按日","按月","按年").forEachIndexed { i, label ->
+                        DropdownMenuItem(text = { Text(label) }, onClick = { choosing = false; period = i; scrollScope.launch { grid.scrollToItem(0) } })
+                    }
+                }
+            }
             listOf("全部", "照片", "视频").forEachIndexed { idx, label ->
                 FilterChip(selected = filterMode == idx, onClick = { filterMode = idx }, label = { Text(label) })
             }
@@ -1156,7 +1138,7 @@ private fun PhotosScreen(
             paused -> "已暂停"
             busy -> "正在索引"
             data == null -> "读取本地索引"
-            data.failed > 0 || data.more -> "尚未读完"
+            problem != null || data.failed > 0 || data.more -> "尚未读完"
             else -> "索引完成"
         }
         Row(Modifier.padding(horizontal = 12.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1165,17 +1147,21 @@ private fun PhotosScreen(
                 paused = false; retryRequested = true; restart++
             }) { Text("重试 ${data?.failed ?: 0} 个目录") }
         }
+        if (data != null && (data.more || data.failed > 0)) {
+            Text("待扫 ${data.waiting} 个目录 · 失败 ${data.failed} 个目录", Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.labelSmall)
+        }
         problem?.let { Text(it, Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.labelMedium) }
+        Box(Modifier.fillMaxSize()) {
         LazyVerticalGrid(
             state = grid,
             columns = GridCells.Fixed(columns),
-            contentPadding = PaddingValues(4.dp),
+            contentPadding = PaddingValues(start=4.dp, top=4.dp, bottom=4.dp, end=if (groups.size > 1) 36.dp else 4.dp),
             verticalArrangement = Arrangement.spacedBy(3.dp),
             horizontalArrangement = Arrangement.spacedBy(3.dp)
         ) {
-            data?.days?.forEach { group ->
+            if (data != null) groups.forEach { group ->
                 item(key = "hdr_${group.date}", span = { GridItemSpan(maxLineSpan) }) {
-                    Text(group.date, Modifier.padding(horizontal = 10.dp, vertical = 8.dp), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text("${group.date} · ${group.count} 项", Modifier.padding(horizontal = 10.dp, vertical = 8.dp), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 }
                 items(count = group.count, key = { data.slots[group.start + it] }) { offset ->
                     val idx = group.start + offset
@@ -1190,10 +1176,68 @@ private fun PhotosScreen(
                 }
             }
         }
+            if (groups.size > 1) {
+                var target by remember(groups) { mutableIntStateOf(-1) }
+                val current by remember(groups) { derivedStateOf {
+                    val found = run {
+                        var low = 0
+                        var high = groups.lastIndex
+                        while (low <= high) {
+                            val m = (low + high) ushr 1
+                            if (groups[m].start + m <= grid.firstVisibleItemIndex) low = m+1 else high = m-1
+                        }
+                        high.coerceAtLeast(0)
+                    }
+                    found
+                } }
+                Box(Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(36.dp)
+                    .padding(vertical=10.dp).background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(14.dp))
+                    .pointerInput(groups) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            fun jump(y: Float) {
+                                val i = ((y / size.height.coerceAtLeast(1)) * (groups.size-1) + .5f).toInt().coerceIn(groups.indices)
+                                if (i != target) {
+                                    target = i
+                                    grid.requestScrollToItem(groups[i].start + i)
+                                }
+                            }
+                            try {
+                                jump(down.position.y)
+                                down.consume()
+                                do {
+                                    val change = awaitPointerEvent().changes.first()
+                                    jump(change.position.y)
+                                    change.consume()
+                                } while (change.pressed)
+                            } finally { target = -1 }
+                        }
+                    }) {
+                    Column(Modifier.fillMaxSize().padding(vertical=6.dp), verticalArrangement=Arrangement.SpaceBetween, horizontalAlignment=Alignment.CenterHorizontally) {
+                        val ticks = minOf(8, groups.size)
+                        repeat(ticks) { tick ->
+                            val i = tick * (groups.size-1)/(ticks-1)
+                            val date = groups[i].date
+                            val label = if (date.length >= 7) date.take(4)+"\n"+date.substring(5,7) else date.take(4)
+                            Text(label, fontSize=10.sp, lineHeight=11.sp, maxLines=2, color=MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    Canvas(Modifier.fillMaxSize()) {
+                        val ratio = current.coerceIn(groups.indices).toFloat() / (groups.size-1)
+                        drawRoundRect(Color(0xFF3879ED), Offset(0f,ratio*(size.height-16.dp.toPx()).coerceAtLeast(0f)),androidx.compose.ui.geometry.Size(4.dp.toPx(),16.dp.toPx()))
+                    }
+                }
+                groups.getOrNull(target)?.let {
+                    Surface(Modifier.align(Alignment.CenterEnd).padding(end=45.dp), shape=RoundedCornerShape(16.dp), color=MaterialTheme.colorScheme.inverseSurface) {
+                        Text("${it.date} · ${it.count} 项", Modifier.padding(12.dp))
+                    }
+                }
+            }
+        }
     }
 }
 
-private class Gallery(val local: List<Entry>? = null, val slots: LongArray = LongArray(0)) {
+internal class Gallery(val local: List<Entry>? = null, val slots: LongArray = LongArray(0)) {
     val size get() = local?.size ?: slots.size
     @Composable fun at(drive: Drive, idx: Int): Entry? {
         if (local != null) return local.getOrNull(idx)
@@ -1212,7 +1256,7 @@ private class Gallery(val local: List<Entry>? = null, val slots: LongArray = Lon
 // MARK: - OneDrive-Style Photo Viewer (HorizontalPager + Pinch Zoom + Bottom Filmstrip + Top Actions)
 
 @Composable
-private fun PhotoPagerOverlay(
+internal fun PhotoPagerOverlay(
     drive: Drive,
     items: Gallery,
     initialIndex: Int,
@@ -1228,7 +1272,7 @@ private fun PhotoPagerOverlay(
     var statusMsg by remember { mutableStateOf<String?>(null) }
 
     val current = items.at(drive, pagerState.currentPage)
-    val wide = LocalConfiguration.current.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE && current?.video == true
+    val wide = LocalPlayerWide.current && current?.video == true
 
     LaunchedEffect(pagerState.currentPage) {
         stripState.animateScrollToItem(pagerState.currentPage)
@@ -1373,11 +1417,11 @@ private fun PhotoPagerOverlay(
 // MARK: - Non-Overlapping Video Player
 
 @Composable
-private fun VideoPlayerOverlay(drive: Drive, entry: Entry, onClose: () -> Unit) {
+internal fun VideoPlayerOverlay(drive: Drive, entry: Entry, onClose: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var msg by remember { mutableStateOf<String?>(null) }
-    val wide = LocalConfiguration.current.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+    val wide = LocalPlayerWide.current
     Column(Modifier.fillMaxSize().background(Color.Black).then(if (wide) Modifier else Modifier.safeDrawingPadding())) {
         if (!wide) Row(
             Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 8.dp),
@@ -1442,6 +1486,8 @@ private fun SettingsScreen(
         Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp) {
             Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("设置", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.weight(1f))
+                Text("v${BuildConfig.VERSION_NAME} · b${BuildConfig.VERSION_CODE}", style = MaterialTheme.typography.labelMedium)
             }
         }
         Column(
@@ -1534,7 +1580,7 @@ private fun SettingsScreen(
             }
 
             toast?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary) }
-            Text("OpenList Drive v0.2.2 · github.com/fufh28ncf29/OpenListDrive", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("OpenList Drive ${BuildConfig.VERSION_NAME} (b${BuildConfig.VERSION_CODE})", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

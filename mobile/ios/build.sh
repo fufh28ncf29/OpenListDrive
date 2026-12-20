@@ -10,7 +10,9 @@ swiftc -enable-bare-slash-regex mobile/ios/Library.swift mobile/tests/LibraryTes
 mkdir -p out Payload/OpenListDrive.app
 app=Payload/OpenListDrive.app
 cp mobile/ios/Info.plist "$app/"
-cp mobile/LICENSE core/versions.txt "$app/"
+test -f vlc/MobileVLCKit.framework/MobileVLCKit || bash mobile/ios/vlc.sh
+cp mobile/LICENSE core/versions.txt mobile/PLAYBACK.txt vlc/COPYING-VLC.txt "$app/"
+vlcFlags=(-F "$PWD/vlc" -framework MobileVLCKit -framework QuartzCore -framework CoreText -framework CFNetwork -framework AudioToolbox -framework OpenGLES -framework CoreGraphics -framework VideoToolbox -framework CoreMedia -lxml2 -lbz2 -liconv -Xlinker -ObjC)
 plutil -replace CFBundleVersion -string "${GITHUB_RUN_NUMBER:-1}" "$app/Info.plist"
 plutil -lint "$app/Info.plist"
 if [[ ! -f Resources/AppIcon.icns ]]; then
@@ -27,7 +29,7 @@ xcrun --sdk iphoneos swiftc -target arm64-apple-ios17.0 -sdk "$(xcrun --sdk ipho
   -framework CoreFoundation -framework UIKit -framework MobileCoreServices -framework QuickLook \
   -framework AVFoundation -framework AVKit -framework ImageIO -framework WebKit -framework CryptoKit \
   -lsqlite3 -lresolv -lz -lc++ \
-  -Xlinker -no_adhoc_codesign mobile/ios/*.swift mobile/ios/Core/Engine.swift -o "$app/OpenListDrive"
+  -Xlinker -no_adhoc_codesign "${vlcFlags[@]}" mobile/ios/*.swift mobile/ios/Core/Engine.swift -o "$app/OpenListDrive"
 xcrun lipo "$app/OpenListDrive" -verify_arch arm64
 otool -L "$app/OpenListDrive"
 if otool -L "$app/OpenListDrive" | grep -E 'Openlistlib.framework|@rpath/[^ ]+\.framework'; then exit 1; fi
@@ -52,7 +54,7 @@ lcRoot=$(mktemp -d)
 lc="$lcRoot/Payload/OpenListDrive.app"
 engine="$lc/Frameworks/DriveEngine.framework"
 mkdir -p "$engine"
-cp "$app"/{Info.plist,LICENSE,versions.txt,AppIcon*.png} "$lc/"
+cp "$app"/{Info.plist,LICENSE,versions.txt,PLAYBACK.txt,COPYING-VLC.txt,AppIcon*.png} "$lc/"
 plutil -replace CFBundleDisplayName -string "OpenList Drive LC" "$lc/Info.plist"
 cat > "$engine/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -62,7 +64,7 @@ cat > "$engine/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>io.openlistdrive.mobile.engine</string>
 <key>CFBundlePackageType</key><string>FMWK</string>
 <key>CFBundleVersion</key><string>1</string>
-<key>CFBundleShortVersionString</key><string>0.3.2</string>
+<key>CFBundleShortVersionString</key><string>0.3.3</string>
 <key>MinimumOSVersion</key><string>17.0</string>
 <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
 </dict></plist>
@@ -77,7 +79,7 @@ xcrun --sdk iphoneos swiftc "${flags[@]}" -enable-bare-slash-regex -D LIVE_CONTA
   -framework Security -framework SystemConfiguration -framework CoreFoundation -framework UIKit \
   -framework MobileCoreServices -framework QuickLook -framework AVFoundation -framework AVKit \
   -framework ImageIO -framework WebKit -framework CryptoKit -lsqlite3 -lz -lc++ \
-  mobile/ios/*.swift -o "$lc/OpenListDrive"
+  "${vlcFlags[@]}" mobile/ios/*.swift -o "$lc/OpenListDrive"
 for binary in "$lc/OpenListDrive" "$engine/DriveEngine"; do
   xcrun lipo "$binary" -verify_arch arm64
   if codesign -dv "$binary" 2>/dev/null; then codesign --remove-signature "$binary"; fi
@@ -91,7 +93,9 @@ grep -F '_sqlite3_open_v2' "$lcRoot/engine-imports"
 nm -gU "$engine/DriveEngine" > "$lcRoot/symbols"
 grep -F ' _OLDCoreCommandV1' "$lcRoot/symbols"
 # Explicitly verify that the small host executable did not absorb the archive.
-test "$(stat -f %z "$lc/OpenListDrive")" -lt 25000000
+nm "$lc/OpenListDrive" > "$lcRoot/main-symbols"
+grep -F 'OBJC_CLASS_$_VLCMediaPlayer' "$lcRoot/main-symbols" | head -1
+if grep -F 'OpenlistlibDriveInit' "$lcRoot/main-symbols"; then exit 1; fi
 test "$(stat -f %z "$engine/DriveEngine")" -gt 25000000
 out="$PWD/out-lc/OpenListDrive-LC-full.ipa"
 (cd "$lcRoot" && zip -qry "$out" Payload)

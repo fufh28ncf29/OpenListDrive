@@ -119,6 +119,7 @@ object Diagnostics {
             appendLine("OpenList Drive Android 诊断日志包（敏感凭据已自动脱敏）")
             appendLine("========================================================")
             appendLine("导出时间: ${timestamp()}")
+            appendLine("Build=${BuildConfig.VERSION_NAME} (b${BuildConfig.VERSION_CODE})")
             appendLine("设备: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} | Android ${android.os.Build.VERSION.RELEASE}")
             if (extraContext.isNotBlank()) {
                 appendLine("\n--- 当前状态 ---")
@@ -319,7 +320,7 @@ data class Entry(
     val suffix = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
     val stem = Normalizer.normalize(path.substringBeforeLast('.'), Normalizer.Form.NFC).lowercase(Locale.ROOT)
     val nameStem = Normalizer.normalize(name.substringBeforeLast('.'), Normalizer.Form.NFC).lowercase(Locale.ROOT)
-    val video = suffix in setOf("mp4", "mov", "m4v", "webm", "mkv", "3gp", "avi", "ts", "mts", "m2ts", "flv", "wmv")
+    val video = suffix in setOf("mp4", "mov", "m4v", "webm", "mkv", "3gp", "avi", "ts", "mts", "m2ts", "flv", "wmv", "asf", "mpg", "mpeg", "vob", "m2v", "mxf", "f4v", "rmvb", "rm", "ogv", "divx", "3g2", "mpe")
     val photo = suffix in setOf("jpg", "jpeg", "heif", "heic", "png", "webp", "gif", "avif", "dng", "bmp", "tif", "tiff")
     val audio = suffix in setOf("mp3", "m4a", "aac", "flac", "wav", "ogg", "opus")
     val document = suffix in setOf("pdf", "txt", "md", "json", "xml", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "html", "nfo", "log")
@@ -462,9 +463,29 @@ class Drive(
         .readTimeout(0, TimeUnit.SECONDS)
         .build()
 
-    private val permits = Semaphore(3)
+    // Keep auth on our own origin. Limit error bodies before Media3 materializes them.
+    internal val videoClient by lazy {
+        OkHttpClient.Builder().readTimeout(45, TimeUnit.SECONDS).addNetworkInterceptor { chain ->
+            val req = chain.request()
+            val root = base.toHttpUrl()
+            val u = req.url
+            val same = u.scheme == root.scheme && u.host == root.host && u.port == root.port
+            val request = req.newBuilder().removeHeader("Authorization").apply {
+                if (same && token.isNotBlank()) header("Authorization", token)
+            }.build()
+            val res = chain.proceed(request)
+            if (!res.isSuccessful && !res.isRedirect) {
+                val body = res.peekBody(4096)
+                res.close()
+                res.newBuilder().body(body).build()
+            } else res
+        }.build()
+    }
+
+    private val permits = Semaphore(2)
+    private val largeReads = Semaphore(1)
     private val failedUntil = ConcurrentHashMap<String, Long>()
-    private val memCache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
+    private val memCache = object : LruCache<String, Bitmap>(10 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
     }
 
@@ -526,7 +547,7 @@ class Drive(
         }
     }
 
-    suspend fun list(path: String, page: Int, refresh: Boolean, indexing: Boolean = false): Batch = withContext(Dispatchers.IO) {
+    suspend fun list(path: String, page: Int, refresh: Boolean, indexing: Boolean = false, received: Int = 0): Batch = withContext(Dispatchers.IO) {
         val version = index.generation
         val json = postJson("/api/fs/list", JSONObject()
             .put("path", path).put("page", page).put("per_page", 100)
@@ -550,8 +571,12 @@ class Drive(
                 ))
             }
         }
-        val total = data.optInt("total", entries.size)
-        val batch = Batch(entries, if (entries.isEmpty() || page * 100 >= total) 0 else page + 1, total)
+        val reported = data.optInt("total", -1)
+        val count = list?.length() ?: 0
+        val total = if (reported > 0) reported else received + count
+        val next = if (indexing) nextAlbumPage(page, received, count, reported)
+            else if (count == 0 || (reported > 0 && page * 100 >= reported) || (reported <= 0 && count < 100)) 0 else page + 1
+        val batch = Batch(entries, next, total)
         ensureActive()
         if (!indexing) runCatching { index.record(path, page, batch, version) }
             .onFailure { Diagnostics.warn("Index", "Page cache unavailable") }
@@ -749,8 +774,8 @@ class Drive(
                 }
             }
         }
-        permits.withPermit {
-            val limit = if (large) 48 * 1024 * 1024 else 96 * 1024
+        (if (large) largeReads else permits).withPermit {
+            val limit = if (large) 32 * 1024 * 1024 else 96 * 1024
             val thumb = if (large) null else thumbnail(e)?.let { url ->
                 runCatching { fetchBytes(e, 256 * 1024, false, url) }.getOrNull()
             }
@@ -773,7 +798,7 @@ class Drive(
             BitmapFactory.decodeByteArray(payload, 0, payload.size, opts)
             opts.inJustDecodeBounds = false
             opts.inSampleSize = 1
-            val edge = if (large) 2800 else 380
+            val edge = if (large) 2200 else 380
             while (maxOf(opts.outWidth, opts.outHeight) / opts.inSampleSize > edge) opts.inSampleSize *= 2
             val bmp = BitmapFactory.decodeByteArray(payload, 0, payload.size, opts) ?: return@withPermit null
             val exif = runCatching { ExifInterface(ByteArrayInputStream(data ?: payload)) }.getOrNull()

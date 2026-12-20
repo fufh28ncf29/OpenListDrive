@@ -1,0 +1,21 @@
+#!/bin/bash
+set -euo pipefail
+adb shell getprop ro.product.cpu.abilist
+adb shell input keyevent KEYCODE_WAKEUP
+adb shell wm dismiss-keyguard
+adb shell cmd overlay list | grep 'cutout.emulation' || true
+if adb shell cmd overlay list | grep -q 'com.android.internal.display.cutout.emulation.hole'; then
+  adb shell cmd overlay enable --user 0 com.android.internal.display.cutout.emulation.hole
+  sleep 3
+fi
+adb install -r out/*.apk
+adb install -r "$(find mobile/android/build/outputs/apk/androidTest -name '*.apk' -print -quit)"
+adb shell dumpsys package io.openlistdrive.mobile | grep -E 'versionName|versionCode|primaryCpuAbi'
+adb logcat -c
+adb shell am instrument -w -r io.openlistdrive.mobile.test/androidx.test.runner.AndroidJUnitRunner | tee result.log
+adb logcat -d -s DriveCheck:I AndroidRuntime:E TestRunner:E | tail -120
+if ! grep -q 'OK (1 test)' result.log; then
+    adb shell uiautomator dump /sdcard/drive.xml || true
+    adb shell cat /sdcard/drive.xml | head -c 3800 || true
+    exit 1
+fi

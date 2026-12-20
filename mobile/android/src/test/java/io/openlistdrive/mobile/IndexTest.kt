@@ -67,4 +67,58 @@ class IndexTest {
         assertEquals(0, db.timeline(0).slots.size)
         db.close()
     }
+
+    @Test fun cappedPagesAndInterruptedScan() {
+        var db = open()
+        db.begin("/album", false, false)
+        repeat(35) { n ->
+            val job = db.next()!!
+            assertEquals(n*47, job.received)
+            val rows = List(47) { file("/album/${n}_$it.jpg") }
+            val next = nextAlbumPage(job.page, job.received, rows.size, 35*47)
+            db.accept(job, Batch(rows, next, 35*47))
+            if (n == 29) {
+                db.close()
+                db = open()
+                db.begin("/album", false, false)
+            }
+        }
+        assertNull(db.next())
+        db.finish()
+        assertEquals(35*47, db.timeline(0).slots.size)
+        assertEquals(2, nextAlbumPage(1, 0, 47, -1))
+        assertEquals(0, nextAlbumPage(2, 47, 0, -1))
+        assertTrue(runCatching { nextAlbumPage(2, 47, 0, 100) }.isFailure)
+        db.close()
+    }
+
+    @Test fun failingSiblingsAndRepeatedPagesDoNotBlockOtherFolders() {
+        val db = open()
+        db.begin("/album", false, false)
+        runBlocking {
+            AlbumScanner(db) { job ->
+                when (job.path) {
+                    "/album" -> Batch(listOf("ok","repeat","bad1","bad2","bad3").map { file("/album/$it", true) }, 0, 5)
+                    "/album/ok" -> Batch(listOf(file("/album/ok/test.jpg")), 0, 1)
+                    "/album/repeat" -> {
+                        check(job.page <= 2)
+                        Batch(listOf(file("/album/repeat/1.jpg")), job.page+1, 3)
+                    }
+                    else -> error("inaccessible")
+                }
+            }.scan({ false }) {}
+        }
+        assertEquals(4, db.timeline(0).failed)
+        assertEquals(2, db.timeline(0).slots.size)
+        db.begin("/album", false, true)
+        repeat(4) {
+            val job = db.next()!!
+            if (job.path.endsWith("repeat")) assertEquals(2, job.page)
+            db.accept(job, Batch(listOf(file(job.path + "/2.jpg")), 0, 1))
+        }
+        db.finish()
+        assertEquals(0, db.timeline(0).failed)
+        assertEquals(6, db.timeline(0).slots.size)
+        db.close()
+    }
 }

@@ -12,6 +12,7 @@ func makeAuthenticatedAVPlayer(entry: Entry, drive: Drive) -> AVPlayer {
     }
     let asset = AVURLAsset(url: url, options: options)
     let item = AVPlayerItem(asset: asset)
+    item.preferredForwardBufferDuration = 6
     return AVPlayer(playerItem: item)
 }
 
@@ -23,13 +24,10 @@ struct DirectVideoPlayerSheet: View {
     let entry: Entry
     let drive: Drive
     @Environment(\.dismiss) private var dismiss
-    @State private var player: AVPlayer?
-    @State private var playbackError: String?
     @State private var shareItem: ShareItem?
     @State private var downloadProgress: Double?
     @State private var downloadTask: Task<Void, Never>?
     @State private var errorToast: String?
-    @State private var statusObservation: NSKeyValueObservation?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -72,32 +70,7 @@ struct DirectVideoPlayerSheet: View {
             ZStack {
                 Color.black
 
-                if let player {
-                    VideoPlayer(player: player)
-                } else {
-                    ProgressView("正在缓冲视频...")
-                        .tint(.white)
-                        .foregroundStyle(.white)
-                }
-
-                if let playbackError {
-                    VStack(spacing: 12) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.largeTitle)
-                            .foregroundStyle(.orange)
-                        Text("视频无法播放")
-                            .font(.headline)
-                            .foregroundStyle(.white)
-                        Text(playbackError)
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.8))
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 24)
-                    }
-                    .padding(20)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
-                    .padding(24)
-                }
+                VideoStage(entry: entry, drive: drive)
 
                 VStack(spacing: 8) {
                     Spacer()
@@ -122,31 +95,7 @@ struct DirectVideoPlayerSheet: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(Color.black.ignoresSafeArea())
-        .onAppear {
-            guard player == nil else { return }
-            let p = makeAuthenticatedAVPlayer(entry: entry, drive: drive)
-            if let item = p.currentItem {
-                statusObservation = item.observe(\.status, options: [.new]) { it, _ in
-                    if it.status == .failed {
-                        let raw = it.error?.localizedDescription ?? "播放失败"
-                        DispatchQueue.main.async {
-                            if raw.localizedCaseInsensitiveContains("plf_invalid") || entry.id.hasPrefix("/夸克") {
-                                playbackError = "若夸克网盘报错 plf_invalid，通常是因为夸克 Cookie 过期或该存储开启了已失效的转码直链参数。请在「设置 → 管理本机存储」更新夸克 Cookie 并关闭转码直链后重试。\n\n原始错误：\(raw)"
-                            } else {
-                                playbackError = raw
-                            }
-                        }
-                    }
-                }
-            }
-            player = p
-            p.play()
-        }
         .onDisappear {
-            statusObservation?.invalidate()
-            statusObservation = nil
-            player?.pause()
-            player = nil
             downloadTask?.cancel()
         }
         .sheet(item: $shareItem) { item in
@@ -638,7 +587,6 @@ private final class PhotoSlideViewController: UIViewController, UIScrollViewDele
     private let spinner = UIActivityIndicatorView(style: .large)
     private let errorLabel = UILabel()
     private var loadTask: Task<Void, Never>?
-    private var playerController: AVPlayerViewController?
     private var livePlayerLayer: AVPlayerLayer?
     private var livePlayer: AVPlayer?
 
@@ -662,27 +610,21 @@ private final class PhotoSlideViewController: UIViewController, UIScrollViewDele
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        playerController?.player?.pause()
         stopLivePhoto()
     }
 
     deinit {
         loadTask?.cancel()
-        playerController?.player?.pause()
         livePlayer?.pause()
     }
 
     private func setupVideoSlide() {
-        let avVC = AVPlayerViewController()
-        avVC.player = makeAuthenticatedAVPlayer(entry: record.entry, drive: drive)
-        avVC.view.backgroundColor = .black
-        addChild(avVC)
-        avVC.view.frame = view.bounds
-        avVC.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        view.addSubview(avVC.view)
-        avVC.didMove(toParent: self)
-        playerController = avVC
-        avVC.player?.play()
+        let vc = UIHostingController(rootView: VideoStage(entry: record.entry, drive: drive))
+        addChild(vc)
+        vc.view.frame = view.bounds
+        vc.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(vc.view)
+        vc.didMove(toParent: self)
     }
 
     private func setupPhotoSlide() {

@@ -14,11 +14,11 @@ import kotlinx.coroutines.*
 private fun hash(text: String): String = Base64.getUrlEncoder().withoutPadding()
     .encodeToString(MessageDigest.getInstance("SHA-256").digest(text.toByteArray()))
 
-internal data class ScanJob(val id: String, val path: String, val page: Int, val epoch: Long)
+internal data class ScanJob(val id: String, val path: String, val page: Int, val epoch: Long, val received: Int = 0)
 internal data class DayGroup(val date: String, val start: Int, val count: Int)
-internal data class Timeline(val slots: LongArray, val days: List<DayGroup>, val pages: Int, val failed: Int, val more: Boolean)
+internal data class Timeline(val slots: LongArray, val days: List<DayGroup>, val pages: Int, val failed: Int, val more: Boolean, val waiting: Int = 0)
 internal fun Entry.inAlbum() = !dir && (photo || video)
-internal fun Entry.scanFolder() = dir && !name.startsWith(".") && !name.startsWith("@")
+internal fun Entry.scanFolder() = dir && !name.startsWith(".") && !name.equals("@eaDir", true) && !name.equals("#recycle", true)
 internal fun slot(block: Long, offset: Int): Long {
     require(offset in 0..65535)
     return (block shl 16) or offset.toLong()
@@ -27,7 +27,7 @@ internal fun slot(block: Long, offset: Int): Long {
 // Store one encrypted listing per page. Album rows reference positions inside
 // those pages, avoiding thousands of keystore calls and duplicate signed URLs.
 internal class LocalIndex private constructor(context: Context, private val scope: String, keyProvider: () -> javax.crypto.SecretKey) :
-    SQLiteOpenHelper(context, "index-$scope.db", null, 1) {
+    SQLiteOpenHelper(context, "index-$scope.db", null, 2) {
     companion object {
         fun open(context: Context, identity: String, keyProvider: () -> javax.crypto.SecretKey = ::directoryKey) =
             LocalIndex(context.applicationContext, hash(identity), keyProvider)
@@ -45,12 +45,19 @@ internal class LocalIndex private constructor(context: Context, private val scop
         db.execSQL("CREATE TABLE album(k TEXT PRIMARY KEY, stamp TEXT, kind INTEGER, pos INTEGER, epoch INTEGER)")
         db.execSQL("CREATE INDEX byDay ON album(stamp DESC,pos)")
         db.execSQL("CREATE INDEX byPosition ON album(pos)")
-        db.execSQL("CREATE TABLE jobs(k TEXT PRIMARY KEY, path BLOB, page INTEGER)")
+        db.execSQL("CREATE TABLE jobs(k TEXT PRIMARY KEY, path BLOB, page INTEGER, received INTEGER DEFAULT 0)")
         db.execSQL("CREATE INDEX pending ON jobs(page) WHERE page>0")
         db.execSQL("CREATE TABLE scan(root TEXT, epoch INTEGER, pages INTEGER, finished INTEGER)")
     }
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE jobs ADD COLUMN received INTEGER DEFAULT 0")
+            // Recheck possibly incomplete v1 scans, retaining visible photos until success.
+            db.execSQL("UPDATE scan SET finished=1")
+        }
+    }
     override fun onOpen(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS visited(k TEXT, signature TEXT, PRIMARY KEY(k,signature))")
         db.setMaximumSize(256L * 1024 * 1024)
     }
 
@@ -108,7 +115,7 @@ internal class LocalIndex private constructor(context: Context, private val scop
         // A superseded page stays available for the last complete album until
         // all its rows have been replaced. Stale directory pages are retired.
         db.execSQL("UPDATE listing SET saved=0 WHERE folder=? AND (page=? OR ?=1 AND page>1) AND b<>? AND saved>0",
-            arrayOf(folder, page, page, block))
+            arrayOf<Any>(folder, page, page, block))
         return block
     }
 
@@ -148,8 +155,9 @@ internal class LocalIndex private constructor(context: Context, private val scop
         if (refresh || !same || (finished > 0 && now - finished > 86400000L)) {
             if (!same) { db.delete("album", null, null); blocks.evictAll() }
             db.delete("jobs", null, null)
+            db.delete("visited", null, null)
             db.delete("scan", null, null)
-            db.execSQL("INSERT INTO scan VALUES(?,?,0,0)", arrayOf(rootId, now))
+            db.execSQL("INSERT INTO scan VALUES(?,?,0,0)", arrayOf<Any>(rootId, now))
             enqueue(db, root)
             prune(db)
         } else if (retry) {
@@ -159,22 +167,29 @@ internal class LocalIndex private constructor(context: Context, private val scop
 
     private fun enqueue(db: SQLiteDatabase, path: String) {
         val k = id(path)
-        db.execSQL("INSERT OR IGNORE INTO jobs VALUES(?,?,1)", arrayOf(k, seal(k, path.toByteArray())))
+        db.execSQL("INSERT OR IGNORE INTO jobs(k,path,page) VALUES(?,?,1)", arrayOf(k, seal(k, path.toByteArray())))
     }
 
     fun next(): ScanJob? = readableDatabase.rawQuery(
-        "SELECT k,path,page,epoch FROM jobs CROSS JOIN scan WHERE page>0 ORDER BY jobs.rowid DESC LIMIT 1", null
+        "SELECT k,path,page,epoch,received FROM jobs CROSS JOIN scan WHERE page>0 ORDER BY jobs.rowid DESC LIMIT 1", null
     ).use { c ->
-        if (!c.moveToFirst()) null else ScanJob(c.getString(0), String(unseal(c.getString(0), c.getBlob(1)), Charsets.UTF_8), c.getInt(2), c.getLong(3))
+        if (!c.moveToFirst()) null else ScanJob(c.getString(0), String(unseal(c.getString(0), c.getBlob(1)), Charsets.UTF_8), c.getInt(2), c.getLong(3), c.getInt(4))
     }
 
     fun accept(job: ScanJob, batch: Batch?) = transaction { db ->
-        val ok = db.compileStatement("UPDATE jobs SET page=? WHERE k=? AND page=? AND EXISTS(SELECT 1 FROM scan WHERE epoch=?)").use {
-            it.bindLong(1, (batch?.next ?: -job.page).toLong()); it.bindString(2, job.id)
-            it.bindLong(3, job.page.toLong()); it.bindLong(4, job.epoch)
+        val signature = if (batch == null || batch.entries.isEmpty()) null
+            else hash(batch.entries.joinToString("\u0000") { it.path })
+        val repeated = signature != null && db.rawQuery(
+            "SELECT 1 FROM visited WHERE k=? AND signature=?", arrayOf(job.id, signature)).use { it.moveToFirst() }
+        val ok = db.compileStatement("UPDATE jobs SET page=?,received=? WHERE k=? AND page=? AND EXISTS(SELECT 1 FROM scan WHERE epoch=?)").use {
+            it.bindLong(1, if (repeated || batch == null) -job.page.toLong() else batch.next.toLong())
+            it.bindLong(2, job.received.toLong() + if (repeated || batch == null) 0L else batch.entries.size.toLong())
+            it.bindString(3, job.id)
+            it.bindLong(4, job.page.toLong()); it.bindLong(5, job.epoch)
             it.executeUpdateDelete() == 1
         }
-        if (!ok || batch == null) return@transaction
+        if (!ok || batch == null || repeated) return@transaction
+        if (signature != null) db.execSQL("INSERT INTO visited VALUES(?,?)", arrayOf(job.id, signature))
         val block = insertPage(db, job.id, job.page, encode(job.id, job.page, batch))
         db.compileStatement("INSERT OR REPLACE INTO album(k,stamp,kind,pos,epoch) VALUES(?,?,?,?,?)").use { st ->
             batch.entries.forEachIndexed { i, e ->
@@ -195,6 +210,7 @@ internal class LocalIndex private constructor(context: Context, private val scop
             db.execSQL("DELETE FROM album WHERE epoch<>(SELECT epoch FROM scan)")
             db.execSQL("UPDATE scan SET finished=? WHERE finished=0", arrayOf(System.currentTimeMillis()))
             db.delete("jobs", null, null)
+            db.delete("visited", null, null)
             prune(db)
         }
     }
@@ -219,8 +235,8 @@ internal class LocalIndex private constructor(context: Context, private val scop
             if (slots.isNotEmpty()) groups.add(DayGroup(date, start, slots.size - start))
             slots
         }
-        return db.rawQuery("SELECT pages,(SELECT COUNT(*) FROM jobs WHERE page<0),EXISTS(SELECT 1 FROM jobs WHERE page>0) FROM scan", null).use {
-            if (it.moveToFirst()) Timeline(ids, groups, it.getInt(0), it.getInt(1), it.getInt(2) != 0)
+        return db.rawQuery("SELECT pages,(SELECT COUNT(*) FROM jobs WHERE page<0),(SELECT COUNT(*) FROM jobs WHERE page>0) FROM scan", null).use {
+            if (it.moveToFirst()) Timeline(ids, groups, it.getInt(0), it.getInt(1), it.getInt(2) != 0, it.getInt(2))
             else Timeline(ids, groups, 0, 0, false)
         }
     }
@@ -251,7 +267,7 @@ internal class LocalIndex private constructor(context: Context, private val scop
     fun clear() {
         generation++
         transaction { db ->
-            for (table in listOf("scan", "jobs", "album", "listing")) db.delete(table, null, null)
+            for (table in listOf("scan", "jobs", "album", "listing", "visited")) db.delete(table, null, null)
         }
         blocks.evictAll()
         writableDatabase.execSQL("VACUUM")
