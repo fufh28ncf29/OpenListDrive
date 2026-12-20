@@ -86,17 +86,6 @@ struct PhotosView: View {
         }
     }
 
-    private var yearJumpAnchors: [(year: String, firstBucketID: String)] {
-        var seen = Set<String>()
-        var out: [(String, String)] = []
-        for b in timelineBuckets {
-            if seen.insert(b.yearKey).inserted {
-                out.append((b.yearKey, b.id))
-            }
-        }
-        return out
-    }
-
     private struct FolderGroup: Identifiable {
         let id: String
         let title: String
@@ -291,11 +280,12 @@ struct PhotosView: View {
     // MARK: - ① Timeline View with Right-Side Year Scrubber
 
     private var timelineContent: some View {
-        ScrollViewReader { proxy in
+        let buckets = timelineBuckets
+        return ScrollViewReader { proxy in
             ZStack(alignment: .trailing) {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 18, pinnedViews: [.sectionHeaders]) {
-                        ForEach(timelineBuckets) { bucket in
+                        ForEach(buckets) { bucket in
                             Section {
                                 LazyVGrid(
                                     columns: [GridItem(.adaptive(minimum: 150, maximum: 200), spacing: 10)],
@@ -314,7 +304,7 @@ struct PhotosView: View {
                                     }
                                 }
                                 .padding(.horizontal, 18)
-                                .padding(.trailing, 54)
+
                             } header: {
                                 HStack(spacing: 8) {
                                     Text(bucket.title)
@@ -327,6 +317,7 @@ struct PhotosView: View {
                                 .padding(.horizontal, 18)
                                 .padding(.vertical, 7)
                                 .background(.regularMaterial)
+                                .anchorPreference(key: PhotoSectionBounds.self, value: .bounds) { [bucket.id: $0] }
                             }
                             .id(bucket.id)
                         }
@@ -334,25 +325,11 @@ struct PhotosView: View {
                     .padding(.vertical, 12)
                 }
 
-                // Floating Right-Side Year Quick Scrubber (Synology Photos style)
-                if yearJumpAnchors.count > 1 {
-                    VStack(spacing: 4) {
-                        ForEach(yearJumpAnchors, id: \.year) { anchor in
-                            Button {
-                                withAnimation(.easeOut(duration: 0.22)) {
-                                    proxy.scrollTo(anchor.firstBucketID, anchor: .top)
-                                }
-                            } label: {
-                                Text(anchor.year)
-                                    .font(.caption2.monospacedDigit().weight(.semibold))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(.ultraThinMaterial, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
+                .overlayPreferenceValue(PhotoSectionBounds.self) { anchors in
+                    if buckets.count > 1 {
+                        PhotoDateRail(dates: buckets.map(\.id), bounds: anchors, proxy: proxy)
+                            .padding(.vertical, 12).padding(.trailing, 8)
                     }
-                    .padding(.trailing, 10)
                 }
             }
         }
@@ -1069,6 +1046,86 @@ private struct PhotoSourcesSheet: View {
         .frame(width: 580)
         .onAppear {
             if let first = availableMounts.first { selectedDriveMount = first }
+        }
+    }
+}
+
+private struct PhotoSectionBounds: PreferenceKey {
+    static var defaultValue: [String: Anchor<CGRect>] { [:] }
+    static func reduce(value: inout [String: Anchor<CGRect>], nextValue: () -> [String: Anchor<CGRect>]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+private struct PhotoDateRail: View {
+    let dates: [String]
+    let bounds: [String: Anchor<CGRect>]
+    let proxy: ScrollViewProxy
+    @SwiftUI.State private var start: Int?
+    @SwiftUI.State private var focus: Int?
+
+    private func label(_ date: String) -> String {
+        let parts = date.split(separator: "-")
+        if date.hasPrefix("0000") { return "未知日期" }
+        guard parts.count > 1 else { return date + "年" }
+        return "\(parts[0])年\(Int(parts[1]) ?? 1)月"
+    }
+
+    private func ticks(_ travel: CGFloat) -> [Int] {
+        var result: [Int] = []
+        for i in dates.indices {
+            if let last = result.last, dates[i].prefix(4) == dates[last].prefix(4) ||
+                CGFloat(i - last) * travel < 34 * CGFloat(dates.count - 1) { continue }
+            result.append(i)
+        }
+        return result
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let travel = max(1, geo.size.height - 44)
+            let first = bounds.filter { geo[$0.value].maxY > 0 }.max { $0.key < $1.key }?.key
+            let current = first.flatMap { dates.firstIndex(of: $0) } ?? 0
+            let index = min(focus ?? current, dates.count - 1)
+            let unit = travel / CGFloat(max(1, dates.count - 1))
+            let y = CGFloat(index) * unit + 22
+            ZStack {
+                if focus != nil {
+                    ForEach(ticks(travel), id: \.self) { i in
+                        if abs(i - index) > 0 && CGFloat(abs(i-index))*unit > 36 {
+                            Text(String(dates[i].prefix(4))).font(.caption.monospacedDigit())
+                                .padding(.horizontal, 9).padding(.vertical, 4)
+                                .background(.regularMaterial, in: Capsule())
+                                .position(x: geo.size.width - 76, y: CGFloat(i)*unit+22)
+                        }
+                    }
+                    Text(label(dates[index])).font(.subheadline.weight(.semibold)).fixedSize()
+                        .padding(.horizontal, 14).padding(.vertical, 9)
+                        .background(.thickMaterial, in: Capsule()).shadow(color: .black.opacity(0.12), radius: 3)
+                        .position(x: geo.size.width - 104, y: y)
+                }
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 13, weight: .semibold))
+                    .frame(width: 32, height: 42).background(.regularMaterial, in: Capsule())
+                    .shadow(color: .black.opacity(0.16), radius: 3, y: 1)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+                    .accessibilityLabel("时间轴").accessibilityValue(label(dates[index]))
+                    .accessibilityAdjustableAction { direction in
+                        let i = min(dates.count - 1, max(0, index + (direction == .increment ? 1 : -1)))
+                        proxy.scrollTo(dates[i], anchor: .top)
+                    }
+                    .highPriorityGesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                        .onChanged { value in
+                            if start == nil { start = current }
+                            let offset = Int((value.translation.height / unit).rounded())
+                            let i = min(dates.count - 1, max(0, (start ?? current) + offset))
+                            if focus != i {
+                                focus = i
+                                proxy.scrollTo(dates[i], anchor: .top)
+                            }
+                        }.onEnded { _ in start = nil; focus = nil })
+                    .position(x: geo.size.width - 22, y: y)
+            }
         }
     }
 }

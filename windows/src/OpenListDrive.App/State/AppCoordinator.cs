@@ -127,7 +127,7 @@ public sealed class AppCoordinator
         ShareService = new ShareService(Database, GetClient);
         MediaStreamProxy = new LocalMediaStreamProxy();
         ShellIpcBridge = new ShellIpcBridge();
-        PhotoLibrary = new Views.PhotoLibraryService(Container.RootDirectory);
+        PhotoLibrary = new Views.PhotoLibraryService(Container.RootDirectory, Database);
 
         // Wire mutual-exclusion providers so FolderSync NEVER overlaps CFAPI Sync Roots or WinFsp Virtual Drives!
         SyncEngine.CloudSyncRootPathsProvider = () => CloudSyncRoots.Where(r => r.Enabled).Select(r => r.LocalRootPath);
@@ -671,7 +671,8 @@ public sealed class AppCoordinator
         }
         else if (!refresh && Settings.EnableLocalDirectoryIndex)
         {
-            var disk = await Database.FetchCachedDirectoryListingAsync(site.Id, normPath, ct);
+            var disk = await Task.Run(() => Database.FetchCachedDirectoryListingAsync(site.Id, normPath));
+            if (ct.IsCancellationRequested || SelectedSiteId != site.Id || CurrentPath != normPath) return;
             if (disk is not null)
             {
                 _memDirCache[cacheKey] = (disk.Value.Listing, disk.Value.IndexedAt);
@@ -714,18 +715,9 @@ public sealed class AppCoordinator
                 }
                 else if (_clients.TryGetValue(targetSiteId, out var client))
                 {
-                    listing = await client.ListAllEntriesProgressiveAsync(normPath, perPage: 250, refresh: refresh, onBatch: (partial, _) =>
-                    {
-                        if (ct.IsCancellationRequested || SelectedSiteId != targetSiteId || CurrentPath != normPath) return;
-                        DirectoryItems = partial.Items;
-                        CurrentProvider = partial.Provider;
-                        CurrentDirectoryCanWrite = partial.CanWrite;
-                        IsLoadingDirectory = false;
-                        DirectoryLoadProgressText = partial.Items.Count < partial.Total
-                            ? $"已加载 {partial.Items.Count} / {partial.Total} 项…"
-                            : null;
-                        RaiseDirectoryChanged();
-                    }, ct: ct);
+                    // Publish a single snapshot. Never replace a complete cached directory
+                    // with page one, then re-create every tile again for each following page.
+                    listing = await client.ListAllEntriesAsync(normPath, perPage: 250, refresh: refresh, ct: ct);
                 }
                 else return;
 
@@ -734,7 +726,7 @@ public sealed class AppCoordinator
                     await Database.SaveDirectoryListingAsync(targetSiteId, normPath, listing, ct);
 
                 _memDirCache[cacheKey] = (listing, DateTimeOffset.UtcNow);
-                if (SelectedSiteId == targetSiteId && CurrentPath == normPath)
+                if (!ct.IsCancellationRequested && SelectedSiteId == targetSiteId && CurrentPath == normPath)
                 {
                     DirectoryItems = listing.Items;
                     CurrentProvider = listing.Provider;
@@ -759,7 +751,7 @@ public sealed class AppCoordinator
             }
             finally
             {
-                if (SelectedSiteId == targetSiteId && CurrentPath == normPath)
+                if (!ct.IsCancellationRequested && SelectedSiteId == targetSiteId && CurrentPath == normPath)
                 {
                     IsLoadingDirectory = false;
                     DirectoryLoadProgressText = null;

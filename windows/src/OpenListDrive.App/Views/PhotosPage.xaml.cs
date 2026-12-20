@@ -92,13 +92,90 @@ public sealed partial class PhotosPage : Page
         };
         Unloaded += (_, _) =>
         {
+            if (_dateScroll != null) _dateScroll.ViewChanged -= DateScrolled;
             _coordinator.PhotoLibrary.Changed -= OnLibraryChanged;
             _thumbCts?.Cancel();
             _lightboxCts?.Cancel();
         };
     }
 
-    private void OnLibraryChanged() => DispatcherQueue.TryEnqueue(RefreshUi);
+    private void OnLibraryChanged() => DispatcherQueue.TryEnqueue(() =>
+    {
+        var lib = _coordinator.PhotoLibrary;
+        if (!lib.IsScanning) { RefreshUi(); return; }
+        ScanRing.IsActive = true;
+        ScanStatusText.Text = lib.ScanStatus;
+        RescanBtnText.Text = "停止扫描";
+    });
+
+    private double _dateRatio, _dragOrigin;
+    private bool _draggingDate;
+    private ScrollViewer? _dateScroll;
+
+    private static ScrollViewer? FindScroll(DependencyObject root)
+    {
+        if (root is ScrollViewer scroll) return scroll;
+        for (int i = 0; i < Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(root); ++i)
+            if (FindScroll(Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(root, i)) is { } child) return child;
+        return null;
+    }
+
+    private void BindDateScroll()
+    {
+        if (_dateScroll != null) _dateScroll.ViewChanged -= DateScrolled;
+        _dateScroll = FindScroll(PhotosGridView);
+        if (_dateScroll != null) _dateScroll.ViewChanged += DateScrolled;
+        UpdateDate(0);
+    }
+
+    private void DateScrolled(object? sender, ScrollViewerViewChangedEventArgs args)
+    {
+        if (!_draggingDate && _dateScroll is { ScrollableHeight: > 0 } sv)
+            UpdateDate(sv.VerticalOffset / sv.ScrollableHeight);
+    }
+
+    private void DateRailResized(object sender, SizeChangedEventArgs args) => UpdateDate(_dateRatio);
+
+    private void UpdateDate(double ratio)
+    {
+        if (_tiles.Count == 0 || DatePill is null) return;
+        _dateRatio = Math.Clamp(ratio, 0, 1);
+        var top = _dateRatio * Math.Max(0, DateRail.ActualHeight - 44);
+        DateHandle.Margin = new Thickness(0, top, 0, 0);
+        DatePill.Margin = new Thickness(0, top + 16, 62, 0);
+        var index = (int)Math.Round(_dateRatio * (_tiles.Count - 1));
+        DateLabel.Text = _tiles[index].Asset.TakenAt.ToLocalTime().ToString("yyyy年M月");
+        if (_draggingDate) PhotosGridView.ScrollIntoView(_tiles[index], ScrollIntoViewAlignment.Leading);
+    }
+
+    private void DateDragStart(object sender, ManipulationStartedRoutedEventArgs e)
+    {
+        _dragOrigin = _dateRatio;
+        _draggingDate = true;
+        DatePill.Visibility = Visibility.Visible;
+        e.Handled = true;
+    }
+
+    private void DateDrag(object sender, ManipulationDeltaRoutedEventArgs e)
+    {
+        UpdateDate(_dragOrigin + e.Cumulative.Translation.Y / Math.Max(1, DateRail.ActualHeight - 44));
+        e.Handled = true;
+    }
+
+    private void DateDragEnd(object sender, ManipulationCompletedRoutedEventArgs e)
+    {
+        _draggingDate = false;
+        DatePill.Visibility = Visibility.Collapsed;
+        e.Handled = true;
+    }
+
+    private void FitPhoto(object sender, SizeChangedEventArgs e)
+    {
+        if (LightboxImage == null || e.NewSize.Width <= 0 || e.NewSize.Height <= 0) return;
+        LightboxImage.Width = e.NewSize.Width;
+        LightboxImage.Height = e.NewSize.Height;
+        LightboxZoomViewer.ChangeView(0, 0, 1f, true);
+    }
 
     private void RefreshUi()
     {
@@ -112,6 +189,7 @@ public sealed partial class PhotosPage : Page
         {
             CountBadgeText.Text = "0 项";
             EmptyStatePanel.Visibility = Visibility.Visible;
+            DateRail.Visibility = Visibility.Collapsed;
             PhotosGridView.Visibility = Visibility.Collapsed;
             FoldersGridView.Visibility = Visibility.Collapsed;
             return;
@@ -149,6 +227,7 @@ public sealed partial class PhotosPage : Page
         {
             BackFolderBtn.Visibility = Visibility.Collapsed;
             ActiveFolderText.Visibility = Visibility.Collapsed;
+            DateRail.Visibility = Visibility.Collapsed;
             PhotosGridView.Visibility = Visibility.Collapsed;
             FoldersGridView.Visibility = Visibility.Visible;
 
@@ -195,6 +274,8 @@ public sealed partial class PhotosPage : Page
         }).ToList();
 
         PhotosGridView.ItemsSource = _tiles;
+        DateRail.Visibility = mode == 0 && _tiles.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+        DispatcherQueue.TryEnqueue(BindDateScroll);
     }
 
     private async Task LoadFolderCoverAsync(PhotoFolderViewModel vm)
@@ -397,7 +478,7 @@ public sealed partial class PhotosPage : Page
         LightboxNextBtn.IsEnabled = _lightboxIndex < _lightboxItems.Count - 1;
 
         LightboxZoomViewer.ChangeView(0, 0, 1.0f, true);
-        ZoomResetBtn.Content = "100%";
+        ZoomResetBtn.Content = "适应";
         UpdateExifPanel(asset);
 
         LightboxImage.Source = null;
@@ -417,7 +498,7 @@ public sealed partial class PhotosPage : Page
             {
                 var enriched = await _coordinator.PhotoLibrary.EnsureExifLoadedAsync(asset, client, ct);
                 if (!ct.IsCancellationRequested)
-                    DispatcherQueue.TryEnqueue(() => UpdateExifPanel(enriched));
+                    DispatcherQueue.TryEnqueue(() => { if (!ct.IsCancellationRequested) UpdateExifPanel(enriched); });
             }, ct);
 
             byte[]? bytes = asset.IsVideo
@@ -425,13 +506,14 @@ public sealed partial class PhotosPage : Page
                 : await ThumbnailLoaderService.Shared.LoadImageBytesAsync(asset.SiteId, client, asset.ToRemoteFileItem(), preferFullImageOverSmallThumb: true, ct);
             if (bytes is not null && !ct.IsCancellationRequested)
             {
-                LightboxImage.Source = await UiHelpers.CreateBitmapFromBytesAsync(bytes);
+                var bitmap = await UiHelpers.CreateBitmapFromBytesAsync(bytes);
+                if (!ct.IsCancellationRequested) LightboxImage.Source = bitmap;
             }
         }
         catch { }
         finally
         {
-            LightboxLoadingRing.IsActive = false;
+            if (!ct.IsCancellationRequested) LightboxLoadingRing.IsActive = false;
         }
     }
 
@@ -464,7 +546,7 @@ public sealed partial class PhotosPage : Page
         => LightboxZoomViewer.ChangeView(0, 0, 1.0f);
 
     private void LightboxZoomViewer_ViewChanged(object sender, ScrollViewerViewChangedEventArgs e)
-        => ZoomResetBtn.Content = $"{Math.Round(LightboxZoomViewer.ZoomFactor * 100)}%";
+        => ZoomResetBtn.Content = LightboxZoomViewer.ZoomFactor <= 1.001f ? "适应" : $"{Math.Round(LightboxZoomViewer.ZoomFactor * 100)}%";
 
     private void LightboxZoomViewer_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
     {

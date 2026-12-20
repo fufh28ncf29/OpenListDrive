@@ -1,11 +1,12 @@
 <Page
+    xmlns:views="using:OpenListDrive.App.Views"
     x:Class="OpenListDrive.App.Views.CloudDrivesPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
     <ScrollViewer Padding="24,18">
         <StackPanel Spacing="18">
-            <TextBlock Text="云盘与虚拟磁盘" Style="{ThemeResource TitleTextBlockStyle}" />
+            <TextBlock TextWrapping="Wrap" Text="云盘与虚拟磁盘" Style="{ThemeResource TitleTextBlockStyle}" />
             <InfoBar IsOpen="True"
                      IsClosable="False"
                      Severity="Informational"
@@ -19,17 +20,17 @@
                     CornerRadius="8"
                     Padding="18">
                 <StackPanel Spacing="12">
-                    <Grid>
+                    <StackPanel Spacing="8">
                         <StackPanel>
-                            <TextBlock Text="Windows 资源管理器云盘集成 (Cloud Files API)" Style="{ThemeResource SubtitleTextBlockStyle}" />
-                            <TextBlock Text="在资源管理器左侧导航栏挂载原生云盘目录，免付费代码签名证书即可使用" Opacity="0.72" FontSize="12" />
+                            <TextBlock TextWrapping="Wrap" Text="Windows 资源管理器云盘集成 (Cloud Files API)" Style="{ThemeResource SubtitleTextBlockStyle}" />
+                            <TextBlock TextWrapping="Wrap" Text="在资源管理器左侧导航栏挂载原生云盘目录，免付费代码签名证书即可使用" Opacity="0.72" FontSize="12" />
                         </StackPanel>
                         <Button Content="添加云盘同步根目录"
                                 Style="{ThemeResource AccentButtonStyle}"
-                                HorizontalAlignment="Right"
+                                HorizontalAlignment="Left"
                                 VerticalAlignment="Center"
                                 Click="AddCloudSyncRoot_Click" />
-                    </Grid>
+                    </StackPanel>
 
                     <ListView x:Name="CloudRootsList" SelectionMode="Single" MaxHeight="260">
                         <ListView.ItemTemplate>
@@ -40,19 +41,19 @@
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <StackPanel>
-                                        <TextBlock Text="{Binding Title}" Style="{ThemeResource BodyStrongTextBlockStyle}" />
-                                        <TextBlock Text="{Binding Detail}" FontSize="12" Opacity="0.72" />
+                                        <TextBlock TextWrapping="Wrap" Text="{Binding Title}" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                                        <TextBlock TextWrapping="Wrap" Text="{Binding Detail}" FontSize="12" Opacity="0.72" />
                                     </StackPanel>
-                                    <TextBlock Grid.Column="1" Text="{Binding Status}" VerticalAlignment="Center" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                                    <TextBlock TextWrapping="Wrap" Grid.Column="1" Text="{Binding Status}" VerticalAlignment="Center" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
                                 </Grid>
                             </DataTemplate>
                         </ListView.ItemTemplate>
                     </ListView>
 
-                    <StackPanel Orientation="Horizontal" Spacing="8">
+                    <views:CommandWrapPanel>
                         <Button Content="在资源管理器中打开所选" Click="OpenSelectedCloudRoot_Click" />
                         <Button Content="注销所选同步根目录（保留本地文件）" Click="RemoveSelectedCloudRoot_Click" />
-                    </StackPanel>
+                    </views:CommandWrapPanel>
                 </StackPanel>
             </Border>
 
@@ -63,18 +64,18 @@
                     CornerRadius="8"
                     Padding="18">
                 <StackPanel Spacing="12">
-                    <Grid>
+                    <StackPanel Spacing="8">
                         <StackPanel>
-                            <TextBlock Text="独立虚拟磁盘盘符挂载 (rclone 自动调优 + WinFsp)" Style="{ThemeResource SubtitleTextBlockStyle}" />
+                            <TextBlock TextWrapping="Wrap" Text="独立虚拟磁盘盘符挂载 (rclone 自动调优 + WinFsp)" Style="{ThemeResource SubtitleTextBlockStyle}" />
                             <TextBlock x:Name="WinFspStatusText" FontSize="12" Opacity="0.78" TextWrapping="Wrap" />
-                            <TextBlock x:Name="RcloneLiveStatsText" FontSize="12" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" Visibility="Collapsed" />
+                            <TextBlock TextWrapping="Wrap" x:Name="RcloneLiveStatsText" FontSize="12" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" Visibility="Collapsed" />
                         </StackPanel>
-                        <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" VerticalAlignment="Center">
+                        <views:CommandWrapPanel>
                             <Button x:Name="InstallWinFspBtn" Content="一键安装官方 WinFsp (winget)" Click="InstallWinFsp_Click" />
                             <Button Content="刷新驱动状态" Click="RefreshWinFsp_Click" />
                             <Button Content="新建虚拟盘符挂载" Style="{ThemeResource AccentButtonStyle}" Click="AddVirtualDrive_Click" />
-                        </StackPanel>
-                    </Grid>
+                        </views:CommandWrapPanel>
+                    </StackPanel>
 
                     <ListView x:Name="VirtualDrivesList" SelectionMode="Single" MaxHeight="260">
                         <ListView.ItemTemplate>
@@ -85,23 +86,23 @@
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <StackPanel>
-                                        <TextBlock Text="{Binding Title}" Style="{ThemeResource BodyStrongTextBlockStyle}" />
-                                        <TextBlock Text="{Binding Detail}" FontSize="12" Opacity="0.72" />
+                                        <TextBlock TextWrapping="Wrap" Text="{Binding Title}" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                                        <TextBlock TextWrapping="Wrap" Text="{Binding Detail}" FontSize="12" Opacity="0.72" />
                                     </StackPanel>
-                                    <TextBlock Grid.Column="1" Text="{Binding Status}" VerticalAlignment="Center" />
+                                    <TextBlock TextWrapping="Wrap" Grid.Column="1" Text="{Binding Status}" VerticalAlignment="Center" />
                                 </Grid>
                             </DataTemplate>
                         </ListView.ItemTemplate>
                     </ListView>
 
-                    <StackPanel Orientation="Horizontal" Spacing="8">
+                    <views:CommandWrapPanel>
                         <Button Content="打开虚拟磁盘" Click="OpenSelectedVirtualDrive_Click" />
                         <Button Content="挂载所选" Click="MountSelectedVirtualDrive_Click" />
                         <Button Content="安全卸载所选" Click="UnmountSelectedVirtualDrive_Click" />
                         <Button Content="删除所选配置" Click="DeleteSelectedVirtualDrive_Click" />
                         <Button x:Name="WarmIndexBtn" Content="建立本地完整索引（极速提速虚拟盘）" Style="{ThemeResource AccentButtonStyle}" Click="BuildFullIndexForVirtualDrive_Click" />
-                    </StackPanel>
-                    <TextBlock x:Name="IndexWarmStatusText" FontSize="12" Opacity="0.75" />
+                    </views:CommandWrapPanel>
+                    <TextBlock TextWrapping="Wrap" x:Name="IndexWarmStatusText" FontSize="12" Opacity="0.75" />
                 </StackPanel>
             </Border>
         </StackPanel>

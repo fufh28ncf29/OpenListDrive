@@ -1,4 +1,5 @@
 <Page
+    xmlns:views="using:OpenListDrive.App.Views"
     x:Class="OpenListDrive.App.Views.FileBrowserPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -20,8 +21,7 @@
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="250" />
-                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="2*" MaxWidth="340" />
             </Grid.ColumnDefinitions>
 
             <StackPanel Orientation="Horizontal" Spacing="4">
@@ -55,29 +55,17 @@
                             QueryIcon="Find"
                             QuerySubmitted="SearchBox_QuerySubmitted" />
 
-            <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="6">
+
+        </Grid>
+
+        <!-- Sub-toolbar: View Switcher (Grid default / List), smart sidecar toggle, actions -->
+        <StackPanel Grid.Row="1" Spacing="6">
+            <views:CommandWrapPanel>
                 <Button Content="上传文件" Style="{ThemeResource AccentButtonStyle}" Click="UploadFiles_Click" />
                 <Button Content="上传文件夹" Click="UploadFolder_Click" />
                 <Button Content="新建文件夹" Click="NewFolder_Click" />
                 <Button x:Name="BuildIndexBtn" Content="本地索引" Click="BuildLocalIndex_Click" ToolTipService.ToolTip="建立 SQLite 本地目录索引，大幅提升深层目录打开、文件夹封面与搜索速度" />
                 <Button x:Name="BackfillSidecarsBtn" Content="补全 NFO/海报" Click="BackfillSidecars_Click" ToolTipService.ToolTip="复用本地索引数据库全盘扫描缺失 NFO/海报的视频，调用 FFmpeg 自动抽帧并回传网盘" />
-            </StackPanel>
-        </Grid>
-
-        <!-- Sub-toolbar: View Switcher (Grid default / List), smart sidecar toggle, actions -->
-        <Grid Grid.Row="1">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-            </Grid.ColumnDefinitions>
-
-            <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
-                <TextBlock x:Name="StatusMetaText" Opacity="0.72" VerticalAlignment="Center" />
-                <ProgressRing x:Name="LoadingRing" IsActive="False" Width="18" Height="18" />
-                <TextBlock x:Name="ProgressStatusText" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" VerticalAlignment="Center" />
-            </StackPanel>
-
-            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
                 <CheckBox x:Name="ShowSidecarsCheck"
                           Content="显示 .nfo / 海报附属文件"
                           Checked="ShowSidecarsCheck_Changed"
@@ -98,8 +86,19 @@
                 <Button Content="分享" Click="ShareSelected_Click" />
                 <Button Content="重命名" Click="RenameSelected_Click" />
                 <Button Content="删除" Click="DeleteSelected_Click" />
-            </StackPanel>
-        </Grid>
+            </views:CommandWrapPanel>
+            <Grid ColumnSpacing="6">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <ProgressRing x:Name="LoadingRing" IsActive="False" Width="18" Height="18" />
+                <StackPanel Grid.Column="1">
+                    <TextBlock x:Name="StatusMetaText" Opacity="0.72" TextTrimming="CharacterEllipsis" />
+                    <TextBlock x:Name="ProgressStatusText" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+            </Grid>
+        </StackPanel>
 
         <!-- Live FFmpeg / Video Sidecar Generation & Cloud Upload Activity Bar -->
         <Border x:Name="SidecarStatusBar"
@@ -138,12 +137,16 @@
                 Padding="10">
             <Grid>
                 <!-- 1. Gorgeous Large-Card Grid View (Default! Virtualized on-demand thumbnails) -->
-                <GridView x:Name="FilesGridView"
+                <GridView x:Name="FilesGridView" SizeChanged="ResizeTiles" Loaded="TilesLoaded"
                           SelectionMode="Extended"
                           IsDoubleTapEnabled="True"
                           ContainerContentChanging="FilesContainer_ContainerContentChanging"
                           DoubleTapped="FilesContainer_DoubleTapped"
                           RightTapped="FilesContainer_RightTapped">
+                    <GridView.ItemsPanel>
+                        <ItemsPanelTemplate><ItemsWrapGrid Orientation="Horizontal" ItemWidth="252" ItemHeight="210" /></ItemsPanelTemplate>
+                    </GridView.ItemsPanel>
+                    <GridView.ItemContainerTransitions><TransitionCollection /></GridView.ItemContainerTransitions>
                     <GridView.ContextFlyout>
                         <MenuFlyout>
                             <MenuFlyoutItem Text="打开 / 在线流式预览" Click="OpenSelectedContext_Click">
@@ -178,12 +181,13 @@
                     </GridView.ContextFlyout>
                     <GridView.ItemContainerStyle>
                         <Style TargetType="GridViewItem">
-                            <Setter Property="Margin" Value="8" />
+                            <Setter Property="Margin" Value="6" />
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
                         </Style>
                     </GridView.ItemContainerStyle>
                     <GridView.ItemTemplate>
                         <DataTemplate>
-                            <Border Width="248"
+                            <Border HorizontalAlignment="Stretch"
                                     Height="198"
                                     Background="Transparent"
                                     CornerRadius="10"
@@ -196,13 +200,13 @@
 
                                     <!-- Top 16:9 Widescreen Visual Cover / Folder Tile / File Badge (strictly uniform 240x135) -->
                                     <Border Grid.Row="0"
-                                            Width="240"
+                                            HorizontalAlignment="Stretch"
                                             Height="135"
                                             CornerRadius="10"
                                             Background="{Binding CardBackgroundBrush}"
                                             BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                             BorderThickness="1">
-                                        <Grid Width="240" Height="135">
+                                        <Grid HorizontalAlignment="Stretch" Height="135">
                                             <!-- Styled Folder Tile (when folder has no media cover yet) -->
                                             <Grid Visibility="{Binding FolderPlaceholderVisibility}" HorizontalAlignment="Center" VerticalAlignment="Center">
                                                 <StackPanel HorizontalAlignment="Center" Spacing="0">
@@ -229,7 +233,7 @@
                                             <!-- Loaded Poster / Real 16:9 Video Frame / Image Thumbnail -->
                                             <Image Source="{Binding ThumbnailSource}"
                                                    Visibility="{Binding ThumbnailVisibility}"
-                                                   Width="240"
+                                                   HorizontalAlignment="Stretch"
                                                    Height="135"
                                                    Stretch="UniformToFill" />
 
@@ -288,6 +292,7 @@
                           ContainerContentChanging="FilesContainer_ContainerContentChanging"
                           DoubleTapped="FilesContainer_DoubleTapped"
                           RightTapped="FilesContainer_RightTapped">
+                    <ListView.ItemContainerTransitions><TransitionCollection /></ListView.ItemContainerTransitions>
                     <ListView.ContextFlyout>
                         <MenuFlyout>
                             <MenuFlyoutItem Text="打开 / 在线流式预览" Click="OpenSelectedContext_Click">

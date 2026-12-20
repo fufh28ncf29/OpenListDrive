@@ -1,3 +1,5 @@
+using OpenListDrive.Core.Storage;
+using OpenListDrive.Core.Logging;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using OpenListDrive.Core.Media;
@@ -64,7 +66,7 @@ internal sealed class PhotoLibrarySnapshot
 
 /// <summary>
 /// Native Windows Cloud Photos Library Engine (feature parity with macOS PhotoLibraryService):
-/// manages multiple album roots, incremental scanning, Live Photo pairing, 64 KiB Range EXIF extraction, and JSON persistence.
+/// manages multiple album roots, incremental scanning, Live Photo pairing, 64 KiB Range EXIF extraction, and the shared directory index.
 /// </summary>
 public sealed class PhotoLibraryService
 {
@@ -72,7 +74,7 @@ public sealed class PhotoLibraryService
         @"(?:^|[^0-9])((?:19|20)[0-9]{2})[-_.]?([01][0-9])[-_.]?([0-3][0-9])(?:[ T_.-]+([0-2][0-9])[-_.]?([0-5][0-9])[-_.]?([0-5][0-9]))?(?:[^0-9]|$)",
         RegexOptions.Compiled);
 
-    private readonly string _storePath;
+    private readonly MetadataDatabase _db;
     private readonly SemaphoreSlim _ioLock = new(1, 1);
     private CancellationTokenSource? _scanCts;
 
@@ -83,41 +85,76 @@ public sealed class PhotoLibraryService
 
     public event Action? Changed;
 
-    public PhotoLibraryService(string rootDir)
+    private static readonly JsonSerializerOptions Compact = new()
     {
-        Directory.CreateDirectory(rootDir);
-        _storePath = Path.Combine(rootDir, "photos-library.json");
-        LoadFromDisk();
-    }
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault
+    };
 
-    private void LoadFromDisk()
+    // Size and modification time identify the exact revision EXIF was extracted from.
+    private static MetadataDatabase.GalleryRow ToRow(PhotoAssetItem a) => new(a.SiteId, a.RemotePath,
+        JsonSerializer.Serialize(new {
+            a.SourceId, a.Size, a.Modified, a.IsVideo, a.IsLivePhoto, a.PairedVideoPath, a.TakenAt,
+            a.IsFavorite, a.PixelWidth, a.PixelHeight, a.CameraSummary, a.LensModel,
+            a.ExposureSummary, a.GpsLatitude, a.GpsLongitude, a.ExifChecked
+        }, Compact));
+
+    public PhotoLibraryService(string rootDir, MetadataDatabase db)
     {
+        _db = db;
+        var legacy = Path.Combine(rootDir, "photos-library.json");
         try
         {
-            if (!File.Exists(_storePath)) return;
-            var json = File.ReadAllText(_storePath);
-            var snap = JsonSerializer.Deserialize<PhotoLibrarySnapshot>(json);
-            if (snap is not null)
+            var catalog = db.ReadGallery();
+            if (catalog.Sources != null)
             {
-                Sources = snap.Sources ?? [];
-                Assets = (snap.Assets ?? []).OrderByDescending(a => a.TakenAt).ToList();
+                Sources = JsonSerializer.Deserialize<List<PhotoAlbumSource>>(catalog.Sources) ?? [];
+                foreach (var row in catalog.Rows)
+                {
+                    var a = JsonSerializer.Deserialize<PhotoAssetItem>(row.Details)!;
+                    a.SiteId = row.Site;
+                    a.RemotePath = row.Path;
+                    a.Name = OpenListPath.Basename(row.Path);
+                    a.ParentDir = OpenListPath.Parent(row.Path);
+                    a.Id = $"{row.Site:N}::{row.Path}";
+                    a.Sign = row.Sign;
+                    a.Thumb = row.Thumb;
+                    a.Provider = row.Provider;
+                    Assets.Add(a);
+                }
             }
+            else if (File.Exists(legacy))
+            {
+                var snapshot = JsonSerializer.Deserialize<PhotoLibrarySnapshot>(File.ReadAllText(legacy));
+                if (snapshot == null) return;
+                Sources = snapshot.Sources;
+                Assets = snapshot.Assets;
+                db.WriteGallery(JsonSerializer.Serialize(Sources), Assets.Select(ToRow));
+                // Remove only after a successful commit and a complete round-trip.
+                var check = db.ReadGallery();
+                if (check.Sources == JsonSerializer.Serialize(Sources) && check.Rows.Count == Assets.Count &&
+                    check.Rows.All(r => JsonSerializer.Deserialize<PhotoAssetItem>(r.Details) != null))
+                    File.Delete(legacy);
+            }
+            Assets = Assets.OrderByDescending(a => a.TakenAt).ToList();
         }
-        catch { }
+        catch (Exception ex) { DiagnosticLogger.Shared.Error("Photos", $"加载相册索引失败：{ex.Message}"); }
     }
 
-    private async Task SaveToDiskAsync()
+    private async Task SaveToDiskAsync(PhotoAssetItem? changed = null)
     {
         await _ioLock.WaitAsync();
         try
         {
-            var snap = new PhotoLibrarySnapshot { Sources = Sources.ToList(), Assets = Assets.ToList() };
-            var tmp = _storePath + ".tmp";
-            var json = JsonSerializer.Serialize(snap);
-            await File.WriteAllTextAsync(tmp, json);
-            File.Move(tmp, _storePath, overwrite: true);
+            if (changed != null)
+            {
+                if (Assets.Contains(changed))
+                    await Task.Run(() => _db.WriteGallery(null, new[] { ToRow(changed) }));
+                return;
+            }
+            var sources = JsonSerializer.Serialize(Sources);
+            var assets = Assets.ToArray();
+            await Task.Run(() => _db.WriteGallery(sources, assets.Select(ToRow)));
         }
-        catch { }
         finally { _ioLock.Release(); }
     }
 
@@ -142,6 +179,7 @@ public sealed class PhotoLibraryService
 
     public async Task RemoveSourceAsync(string sourceId)
     {
+        CancelScan();
         Sources.RemoveAll(s => s.Id == sourceId);
         Assets.RemoveAll(a => a.SourceId == sourceId);
         await SaveToDiskAsync();
@@ -153,7 +191,7 @@ public sealed class PhotoLibraryService
         var item = Assets.FirstOrDefault(a => a.Id == assetId);
         if (item is null) return;
         item.IsFavorite = !item.IsFavorite;
-        await SaveToDiskAsync();
+        await SaveToDiskAsync(item);
         Changed?.Invoke();
     }
 
@@ -169,7 +207,7 @@ public sealed class PhotoLibraryService
         ScanStatus = $"正在扫描 {source.Title}…";
         Changed?.Invoke();
 
-        var existingById = Assets.ToDictionary(a => a.Id, StringComparer.Ordinal);
+        var existingById = Assets.DistinctBy(a => a.Id).ToDictionary(a => a.Id, StringComparer.Ordinal);
         var discovered = new Dictionary<string, PhotoAssetItem>(StringComparer.Ordinal);
         var movByStem = new Dictionary<string, RemoteFileItem>(StringComparer.OrdinalIgnoreCase);
         var queue = new Queue<string>();
@@ -183,10 +221,17 @@ public sealed class PhotoLibraryService
             {
                 var dir = queue.Dequeue();
                 scannedDirs++;
-                int page = 1;
-                while (!ct.IsCancellationRequested)
+                var cached = await Task.Run(() => _db.FetchCachedDirectoryListingAsync(source.SiteId, dir, ct), ct);
+                DirectoryListing listing;
+                if (cached is { } hit && DateTimeOffset.UtcNow - hit.IndexedAt < TimeSpan.FromMinutes(5))
+                    listing = hit.Listing;
+                else
                 {
-                    var listing = await client.ListDirectoryAsync(dir, page: page, perPage: 100, refresh: false, ct: ct);
+                    listing = await client.ListAllEntriesAsync(dir, perPage: 250, ct: ct);
+                    if (listing.Items.Count < listing.Total) throw new IOException("目录分页不完整，保留上次相册");
+                    await Task.Run(() => _db.SaveDirectoryListingAsync(source.SiteId, dir, listing, ct), ct);
+                }
+                {
                     foreach (var item in listing.Items)
                     {
                         if (item.IsDir)
@@ -208,6 +253,8 @@ public sealed class PhotoLibraryService
 
                         var id = $"{source.SiteId:N}::{item.Path}";
                         existingById.TryGetValue(id, out var prev);
+                        var favorite = prev?.IsFavorite ?? false;
+                        if (prev?.Modified != item.Modified || prev?.Size != item.Size) prev = null;
                         var taken = (prev?.ExifChecked == true ? prev.TakenAt : (DateTimeOffset?)null)
                             ?? ParseDateFromFilename(item.Name)
                             ?? item.Modified
@@ -228,7 +275,7 @@ public sealed class PhotoLibraryService
                             Sign = item.Sign,
                             Thumb = item.Thumb,
                             Provider = item.Provider ?? listing.Provider,
-                            IsFavorite = prev?.IsFavorite ?? false,
+                            IsFavorite = favorite,
                             PixelWidth = prev?.PixelWidth ?? 0,
                             PixelHeight = prev?.PixelHeight ?? 0,
                             CameraSummary = prev?.CameraSummary,
@@ -240,8 +287,6 @@ public sealed class PhotoLibraryService
                         };
                     }
 
-                    if (listing.Items.Count < 100 || page * 100 >= listing.Total) break;
-                    page++;
                 }
 
                 if (scannedDirs % 3 == 0 || queue.Count == 0)
@@ -251,6 +296,7 @@ public sealed class PhotoLibraryService
                 }
             }
 
+            ct.ThrowIfCancellationRequested();
             // Pair Live Photos (same folder & stem .mov <= 18MB)
             var pairedMovIds = new HashSet<string>(StringComparer.Ordinal);
             foreach (var asset in discovered.Values.Where(a => !a.IsVideo))
@@ -266,7 +312,7 @@ public sealed class PhotoLibraryService
 
             var keepOthers = Assets.Where(a => a.SourceId != source.Id).ToList();
             var freshList = discovered.Values.Where(a => !pairedMovIds.Contains(a.Id)).ToList();
-            Assets = keepOthers.Concat(freshList).OrderByDescending(a => a.TakenAt).ToList();
+            Assets = freshList.Concat(keepOthers).DistinctBy(a => a.Id).OrderByDescending(a => a.TakenAt).ToList();
             source.LastScannedAt = DateTimeOffset.UtcNow;
             await SaveToDiskAsync();
             ScanStatus = $"扫描完成：共 {Assets.Count} 项";
@@ -281,8 +327,7 @@ public sealed class PhotoLibraryService
         }
         finally
         {
-            IsScanning = false;
-            Changed?.Invoke();
+            if (_scanCts?.Token == ct) { IsScanning = false; Changed?.Invoke(); }
         }
     }
 
@@ -322,7 +367,7 @@ public sealed class PhotoLibraryService
                 asset.ExposureSummary = exif.ExposureSummary;
                 asset.GpsLatitude = exif.GpsLatitude;
                 asset.GpsLongitude = exif.GpsLongitude;
-                await SaveToDiskAsync();
+                await SaveToDiskAsync(asset);
             }
         }
         catch { }

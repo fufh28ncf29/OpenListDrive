@@ -255,8 +255,7 @@ public sealed class OpenListClient : IDisposable
             total = Math.Max(batch.Total, allItems.Count + batch.Items.Count);
             allItems.AddRange(batch.Items);
 
-            var snapshot = new DirectoryListing(path, allItems.ToList(), total, provider, canWrite, readme);
-            onBatch?.Invoke(snapshot, page);
+            onBatch?.Invoke(new DirectoryListing(path, allItems.ToList(), total, provider, canWrite, readme), page);
 
             if (batch.Items.Count == 0 || allItems.Count >= batch.Total || batch.Items.Count < perPage)
                 break;

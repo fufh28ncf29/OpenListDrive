@@ -51,6 +51,76 @@ public sealed class MetadataDatabase : IDisposable
         using var cmd = _conn.CreateCommand();
         cmd.CommandText = sql;
         cmd.ExecuteNonQuery();
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS gallery_settings(id INTEGER PRIMARY KEY CHECK(id=1), sources TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS gallery_metadata(
+                site_id TEXT NOT NULL, remote_path TEXT NOT NULL, details TEXT NOT NULL,
+                PRIMARY KEY(site_id, remote_path)
+            ) WITHOUT ROWID;
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    // Only album-specific state is persistent here. Links and provider fields
+    // come from the existing site/path index. Evicting a listing keeps favorites.
+    public sealed record GalleryRow(Guid Site, string Path, string Details,
+        string Sign = "", string Thumb = "", string? Provider = null);
+
+    public (string? Sources, List<GalleryRow> Rows) ReadGallery()
+    {
+        _gate.Wait();
+        try
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "SELECT sources FROM gallery_settings WHERE id=1";
+            var sources = cmd.ExecuteScalar() as string;
+            cmd.CommandText = """
+                SELECT g.site_id,g.remote_path,g.details,COALESCE(d.sign,''),COALESCE(d.thumb,''),d.provider
+                FROM gallery_metadata g LEFT JOIN dir_index_entries d
+                ON g.site_id=d.site_id AND g.remote_path=d.remote_path
+                """;
+            using var reader = cmd.ExecuteReader();
+            var rows = new List<GalleryRow>();
+            while (reader.Read())
+                rows.Add(new GalleryRow(Guid.Parse(reader.GetString(0)), reader.GetString(1), reader.GetString(2),
+                    reader.GetString(3), reader.GetString(4), reader.IsDBNull(5) ? null : reader.GetString(5)));
+            return (sources, rows);
+        }
+        finally { _gate.Release(); }
+    }
+
+    // A null sources value updates a single existing photo (favorite or EXIF).
+    public void WriteGallery(string? sources, IEnumerable<GalleryRow> rows)
+    {
+        _gate.Wait();
+        try
+        {
+            using var tx = _conn.BeginTransaction();
+            using var cmd = _conn.CreateCommand();
+            cmd.Transaction = tx;
+            if (sources != null)
+            {
+                cmd.CommandText = "INSERT OR REPLACE INTO gallery_settings VALUES(1,$sources); DELETE FROM gallery_metadata;";
+                cmd.Parameters.AddWithValue("$sources", sources);
+                cmd.ExecuteNonQuery();
+                cmd.Parameters.Clear();
+            }
+            cmd.CommandText = sources == null
+                ? "UPDATE gallery_metadata SET details=$data WHERE site_id=$sid AND remote_path=$path"
+                : "INSERT OR REPLACE INTO gallery_metadata(site_id,remote_path,details) VALUES($sid,$path,$data)";
+            var site = cmd.Parameters.Add("$sid", SqliteType.Text);
+            var path = cmd.Parameters.Add("$path", SqliteType.Text);
+            var details = cmd.Parameters.Add("$data", SqliteType.Text);
+            foreach (var row in rows)
+            {
+                site.Value = row.Site.ToString("D");
+                path.Value = row.Path;
+                details.Value = row.Details;
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+        finally { _gate.Release(); }
     }
 
     // MARK: - Anchor / Generation

@@ -1053,8 +1053,13 @@ final class MediaTheaterWindowController: NSObject, NSWindowDelegate {
             window = nil
         }
 
+        let display = NSApp.keyWindow?.screen ?? NSApp.mainWindow?.screen ?? NSScreen.main
+        let visible = (display?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1144, height: 744)).insetBy(dx: 12, dy: 12)
+        let size = NSSize(width: min(1120, visible.width), height: min(720, visible.height))
+        let frame = NSRect(x: (visible.midX - size.width / 2).rounded(),
+                           y: (visible.midY - size.height / 2).rounded(), width: size.width, height: size.height)
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1120, height: 720),
+            contentRect: frame,
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -1075,10 +1080,19 @@ final class MediaTheaterWindowController: NSObject, NSWindowDelegate {
             allDirectoryItems: allDirectoryItems,
             hostWindow: win
         )
-        win.contentViewController = NSHostingController(rootView: rootView)
-        win.center()
-        win.makeKeyAndOrderFront(nil)
+        let host = NSHostingController(rootView: rootView)
+        host.sizingOptions = []
+        win.contentViewController = host
+        win.minSize = NSSize(width: min(680, size.width), height: min(400, size.height))
+        win.setFrame(frame, display: false)
         self.window = win
+        win.makeKeyAndOrderFront(nil)
+        // Hosting views can change the frame during the first layout pass.
+        DispatchQueue.main.async { [weak win] in
+            guard let win, win.isVisible, !win.styleMask.contains(.fullScreen),
+                  !visible.contains(win.frame) else { return }
+            win.setFrame(frame, display: true)
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -1295,7 +1309,7 @@ struct OnlineMediaPreviewSheet: View {
                     }
                 }
             }
-            .frame(minWidth: 860, minHeight: 520)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .focusable()
             .onKeyPress(.leftArrow) { stepPrevious(); return .handled }
             .onKeyPress(.rightArrow) { stepNext(); return .handled }
@@ -1441,7 +1455,11 @@ struct OnlineMediaPreviewSheet: View {
         } catch is CancellationError {
             return
         } catch {
-            errorMessage = "加载失败：\(error.localizedDescription)"
+            if error.localizedDescription.localizedCaseInsensitiveContains("plf_invalid") {
+                errorMessage = "网盘拒绝了取链接请求（plf_invalid）。请在 OpenList 后台检查该挂载的登录状态和驱动配置，再重试。"
+            } else {
+                errorMessage = "加载失败：\(error.localizedDescription)"
+            }
         }
     }
 

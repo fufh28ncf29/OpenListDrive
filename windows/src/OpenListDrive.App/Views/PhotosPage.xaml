@@ -1,4 +1,5 @@
 <Page
+    xmlns:views="using:OpenListDrive.App.Views"
     x:Class="OpenListDrive.App.Views.PhotosPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -14,13 +15,8 @@
             </Grid.RowDefinitions>
 
             <!-- Top Header Bar -->
-            <Grid Grid.Row="0" ColumnSpacing="10">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
+            <views:CommandWrapPanel Grid.Row="0">
 
-                <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                     <FontIcon Glyph="&#xEB9F;" FontSize="22" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
                     <TextBlock Text="时光相册" Style="{StaticResource TitleTextBlockStyle}" VerticalAlignment="Center" />
                     <Border Background="{ThemeResource SubtleFillColorSecondaryBrush}" CornerRadius="10" Padding="8,2" VerticalAlignment="Center">
@@ -28,9 +24,7 @@
                     </Border>
                     <ProgressRing x:Name="ScanRing" IsActive="False" Width="18" Height="18" />
                     <TextBlock x:Name="ScanStatusText" Opacity="0.72" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="360" />
-                </StackPanel>
 
-                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                     <Button x:Name="AddSourceBtn" Style="{ThemeResource AccentButtonStyle}" Click="AddSource_Click">
                         <StackPanel Orientation="Horizontal" Spacing="6">
                             <FontIcon Glyph="&#xE8F4;" FontSize="14" />
@@ -44,19 +38,11 @@
                             <TextBlock x:Name="RescanBtnText" Text="增量扫描" />
                         </StackPanel>
                     </Button>
-                </StackPanel>
-            </Grid>
+            </views:CommandWrapPanel>
 
             <!-- Filter, Mode, Search & Density Bar -->
-            <Grid Grid.Row="1" ColumnSpacing="10">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="220" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
+            <views:CommandWrapPanel Grid.Row="1">
 
-                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                     <ComboBox x:Name="BrowseModeCombo" SelectedIndex="0" Width="104" SelectionChanged="Filter_Changed">
                         <ComboBoxItem Content="时间轴" />
                         <ComboBoxItem Content="文件夹" />
@@ -72,29 +58,24 @@
                         <ComboBoxItem Content="视频" />
                         <ComboBoxItem Content="收藏" />
                     </ComboBox>
-                </StackPanel>
 
-                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                     <Button x:Name="BackFolderBtn" Visibility="Collapsed" Click="BackFolder_Click">
                         <StackPanel Orientation="Horizontal" Spacing="4">
                             <FontIcon Glyph="&#xE72B;" FontSize="12" />
                             <TextBlock Text="返回目录列表" />
                         </StackPanel>
                     </Button>
-                    <TextBlock x:Name="ActiveFolderText" Visibility="Collapsed" VerticalAlignment="Center" Opacity="0.78" />
-                </StackPanel>
+                    <TextBlock x:Name="ActiveFolderText" MaxWidth="240" TextTrimming="CharacterEllipsis" Visibility="Collapsed" VerticalAlignment="Center" Opacity="0.78" />
 
-                <AutoSuggestBox Grid.Column="2"
+                <AutoSuggestBox Width="220"
                                 x:Name="SearchBox"
                                 PlaceholderText="搜索照片、相机或目录"
                                 QueryIcon="Find"
                                 TextChanged="SearchBox_TextChanged" />
 
-                <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                     <FontIcon Glyph="&#xE8A9;" FontSize="13" Opacity="0.68" />
                     <Slider x:Name="TileSizeSlider" Minimum="120" Maximum="260" Value="176" Width="96" ValueChanged="TileSizeSlider_ValueChanged" />
-                </StackPanel>
-            </Grid>
+            </views:CommandWrapPanel>
 
             <!-- Main Photo Canvas -->
             <Border Grid.Row="2"
@@ -194,6 +175,24 @@
                             </DataTemplate>
                         </GridView.ItemTemplate>
                     </GridView>
+                    <Grid x:Name="DateRail" Width="42" HorizontalAlignment="Right" Margin="0,12,10,12"
+                          Visibility="Collapsed" SizeChanged="DateRailResized">
+                        <Border x:Name="DateHandle" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1"
+                                CornerRadius="20" Width="36" Height="44" VerticalAlignment="Top" ManipulationMode="TranslateY"
+                                ManipulationStarted="DateDragStart" ManipulationDelta="DateDrag" ManipulationCompleted="DateDragEnd"
+                                ToolTipService.ToolTip="上下拖动浏览时间轴">
+                            <StackPanel VerticalAlignment="Center" Spacing="4">
+                                <FontIcon Glyph="&#xE70E;" FontSize="12" />
+                                <FontIcon Glyph="&#xE70D;" FontSize="12" />
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+                    <Border x:Name="DatePill" HorizontalAlignment="Right" VerticalAlignment="Top" Visibility="Collapsed"
+                            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" Padding="14,8" CornerRadius="18"
+                            IsHitTestVisible="False">
+                        <TextBlock x:Name="DateLabel" FontWeight="SemiBold" />
+                    </Border>
                 </Grid>
             </Border>
         </Grid>
@@ -218,18 +217,19 @@
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
 
-                    <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                         <Border Background="#2EFFFFFF" CornerRadius="10" Padding="9,3">
                             <TextBlock x:Name="LightboxCounterText" Foreground="White" FontSize="12" FontWeight="SemiBold" />
                         </Border>
-                        <TextBlock x:Name="LightboxTitleText" Foreground="White" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="420" />
-                    </StackPanel>
+                        <TextBlock Grid.Column="1" x:Name="LightboxTitleText" Foreground="White" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="420" />
+                    </Grid>
 
                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                         <Button x:Name="ZoomOutBtn" Click="ZoomOut_Click" Background="#2BFFFFFF" Foreground="White" BorderThickness="0" ToolTipService.ToolTip="缩小 (-)">
                             <FontIcon Glyph="&#xE71F;" FontSize="13" />
                         </Button>
-                        <Button x:Name="ZoomResetBtn" Click="ZoomReset_Click" Content="100%" Background="#2BFFFFFF" Foreground="White" BorderThickness="0" MinWidth="54" ToolTipService.ToolTip="重置缩放 (0)" />
+                        <Button x:Name="ZoomResetBtn" Click="ZoomReset_Click" Content="适应" Background="#2BFFFFFF" Foreground="White" BorderThickness="0" MinWidth="54" ToolTipService.ToolTip="重置缩放 (0)" />
                         <Button x:Name="ZoomInBtn" Click="ZoomIn_Click" Background="#2BFFFFFF" Foreground="White" BorderThickness="0" ToolTipService.ToolTip="放大 (+)">
                             <FontIcon Glyph="&#xE8A3;" FontSize="13" />
                         </Button>
@@ -259,7 +259,7 @@
 
                 <!-- Zoomable Image Stage -->
                 <Grid Grid.Row="1">
-                    <ScrollViewer x:Name="LightboxZoomViewer"
+                    <ScrollViewer x:Name="LightboxZoomViewer" SizeChanged="FitPhoto"
                                   ZoomMode="Enabled"
                                   MinZoomFactor="1.0"
                                   MaxZoomFactor="6.0"
@@ -269,7 +269,7 @@
                                   VerticalScrollBarVisibility="Auto"
                                   ViewChanged="LightboxZoomViewer_ViewChanged"
                                   DoubleTapped="LightboxZoomViewer_DoubleTapped">
-                        <Image x:Name="LightboxImage" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="20" />
+                        <Image x:Name="LightboxImage" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center" />
                     </ScrollViewer>
 
                     <ProgressRing x:Name="LightboxLoadingRing" IsActive="False" Width="44" Height="44" HorizontalAlignment="Center" VerticalAlignment="Center" />

@@ -176,6 +176,23 @@ public sealed partial class FileBrowserPage : Page
     private readonly AppCoordinator _coordinator = App.Coordinator;
     private List<RemoteFileItem> _visibleItems = [];
     private List<FileTileViewModel> _tiles = [];
+    private readonly Dictionary<(Guid, string), string> _folderAnchors = new();
+    private Guid? _renderedSite;
+    private string _renderedPath = "";
+    private IReadOnlyList<RemoteFileItem>? _renderedItems;
+
+    private void ResizeTiles(object sender, SizeChangedEventArgs args) => UpdateColumns();
+    private void TilesLoaded(object sender, RoutedEventArgs args) => UpdateColumns();
+
+    private void UpdateColumns()
+    {
+        if (FilesGridView.ItemsPanelRoot is not ItemsWrapGrid panel) return;
+        var width = FilesGridView.ActualWidth - FilesGridView.Padding.Left - FilesGridView.Padding.Right - 16;
+        if (width < 1) return;
+        var columns = Math.Max(1, (int)Math.Round(width / 248));
+        panel.ItemWidth = Math.Floor(width / columns);
+    }
+
     private bool _isGridMode = true; // Default to macOS-inspired large-card GridView!
     private long _lastRenderedDirectoryRevision = -1;
     private bool _lastRenderedShowSidecars;
@@ -240,10 +257,29 @@ public sealed partial class FileBrowserPage : Page
         ProgressStatusText.Text = _coordinator.DirectoryLoadProgressText ?? _coordinator.LocalIndexProgressText;
         BuildIndexBtn.Content = _coordinator.IsBuildingLocalIndex ? "停止索引" : "本地索引";
 
+        var site = _coordinator.SelectedSite?.Id;
+        var sameFolder = site == _renderedSite && _renderedPath == _coordinator.CurrentPath;
+        var incoming = _coordinator.DirectoryItems;
+        // Leave the previous surface painted while awaiting the first complete listing.
+        // Block stale row actions until the new path is bound.
+        var waiting = _coordinator.IsLoadingDirectory && incoming.Count == 0 && site == _renderedSite && _tiles.Count > 0;
+        FilesGridView.IsHitTestVisible = FilesListView.IsHitTestVisible = !waiting;
+        if (waiting)
+        {
+            FilesGridView.SelectedItem = FilesListView.SelectedItem = null;
+            return;
+        }
+        if (!forceRebuild && sameFolder && _renderedItems != null &&
+            (ReferenceEquals(incoming, _renderedItems) || incoming.SequenceEqual(_renderedItems)))
+            return;
+        var selected = sameFolder ? GetPrimarySelectedTile()?.Item.Path : null;
+        _renderedItems = incoming;
+        _renderedSite = site;
+        _renderedPath = _coordinator.CurrentPath;
         var analysis = _coordinator.AnalyzeCurrentDirectoryMedia(revealHiddenSidecars: showSidecars);
         _visibleItems = analysis.VisibleItems.ToList();
 
-        var existingThumbs = _tiles
+        var existingThumbs = (sameFolder ? _tiles : new List<FileTileViewModel>())
             .Where(t => t.ThumbnailSource is not null)
             .GroupBy(t => t.Item.Path)
             .ToDictionary(g => g.Key, g => g.First());
@@ -267,6 +303,19 @@ public sealed partial class FileBrowserPage : Page
         _tiles = newTiles;
 
         ApplyActiveViewBinding();
+        var anchor = selected ?? (!sameFolder && site.HasValue
+            ? _folderAnchors.GetValueOrDefault((site.Value, _renderedPath)) : null);
+        if (anchor != null && _tiles.FirstOrDefault(t => t.Item.Path == anchor) is { } match)
+        {
+            ListViewBase view = _isGridMode ? FilesGridView : FilesListView;
+            view.SelectedItem = match;
+            view.ScrollIntoView(match);
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (ReferenceEquals(view.ItemsSource, newTiles) && view.SelectedItem == match)
+                    view.ScrollIntoView(match);
+            });
+        }
 
         EmptyStatePanel.Visibility = !_coordinator.IsLoadingDirectory && _tiles.Count == 0
             ? Visibility.Visible : Visibility.Collapsed;
@@ -610,6 +659,8 @@ public sealed partial class FileBrowserPage : Page
         // 1. Folder -> open directory
         if (tile.Item.IsDir)
         {
+            if (_renderedSite is Guid parentSite)
+                _folderAnchors[(parentSite, _renderedPath)] = tile.Item.Path;
             await _coordinator.LoadDirectoryAsync(tile.Item.Path, recordHistory: true, refresh: false);
             return;
         }
@@ -953,5 +1004,38 @@ public sealed partial class FileBrowserPage : Page
             }
         }
         if (count > 0) _coordinator.PostInfo($"已通过拖拽加入 {count} 个上传任务");
+    }
+}
+
+// Natural-width command rows wrap as the host window or DPI changes.
+public sealed partial class CommandWrapPanel : Panel
+{
+    protected override Windows.Foundation.Size MeasureOverride(Windows.Foundation.Size available)
+        => LayoutCommands(available.Width, false);
+    protected override Windows.Foundation.Size ArrangeOverride(Windows.Foundation.Size finalSize)
+    {
+        LayoutCommands(finalSize.Width, true);
+        return finalSize;
+    }
+
+    private Windows.Foundation.Size LayoutCommands(double width, bool arrange)
+    {
+        double x = 0, y = 0, height = 0, used = 0;
+        foreach (var element in Children)
+        {
+            if (element.Visibility == Visibility.Collapsed) continue;
+            if (!arrange) element.Measure(new Windows.Foundation.Size(width, double.PositiveInfinity));
+            var size = element.DesiredSize;
+            if (x > 0 && x + size.Width > width)
+            {
+                y += height + 6;
+                x = height = 0;
+            }
+            if (arrange) element.Arrange(new Windows.Foundation.Rect(x, y, size.Width, size.Height));
+            height = Math.Max(height, size.Height);
+            used = Math.Max(used, x + size.Width);
+            x += size.Width + 8;
+        }
+        return new Windows.Foundation.Size(used, y + height);
     }
 }
