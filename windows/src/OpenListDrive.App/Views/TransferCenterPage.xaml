@@ -107,24 +107,26 @@
                                         <RowDefinition Height="Auto" />
                                         <RowDefinition Height="Auto" />
                                         <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
                                     </Grid.RowDefinitions>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
 
-                                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <Grid Grid.ColumnSpan="2" ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                                         <Border Background="{Binding OriginBrush}" CornerRadius="4" Padding="7,2" VerticalAlignment="Center">
                                             <TextBlock Text="{Binding OriginLabel}" FontSize="11" FontWeight="SemiBold" Foreground="White" />
                                         </Border>
-                                        <TextBlock Text="{Binding Title}"
+                                        <TextBlock Grid.Column="1" Text="{Binding Title}"
                                                    Style="{ThemeResource BodyStrongTextBlockStyle}"
                                                    TextTrimming="CharacterEllipsis"
                                                    VerticalAlignment="Center" />
-                                    </StackPanel>
+                                    </Grid>
 
                                     <!-- Status + Direct Inline Buttons (Never requires fighting right-click menus!) -->
-                                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <views:CommandWrapPanel Grid.Row="1" Grid.ColumnSpan="2">
                                         <TextBlock Text="{Binding StatusBadge}"
                                                    Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
                                                    FontWeight="SemiBold"
@@ -154,12 +156,12 @@
                                                 Tag="{Binding TaskId}"
                                                 ToolTipService.ToolTip="在资源管理器中选中本地文件（不进入压缩包）"
                                                 Click="InlineReveal_Click" />
-                                    </StackPanel>
+                                    </views:CommandWrapPanel>
 
-                                    <ProgressBar Grid.Row="1" Grid.ColumnSpan="2" Minimum="0" Maximum="100" Value="{Binding Percent}" IsIndeterminate="{Binding IsCloudCommitting}" />
+                                    <ProgressBar Grid.Row="2" Grid.ColumnSpan="2" Minimum="0" Maximum="100" Value="{Binding Percent}" IsIndeterminate="{Binding IsCloudCommitting}" />
 
-                                    <TextBlock Grid.Row="2" Text="{Binding RouteInfo}" FontSize="11" Opacity="0.68" TextTrimming="CharacterEllipsis" />
-                                    <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding SpeedAndEta}" FontSize="11" Opacity="0.8" />
+                                    <TextBlock Grid.Row="3" Text="{Binding RouteInfo}" FontSize="11" Opacity="0.68" TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding SpeedAndEta}" FontSize="11" Opacity="0.8" />
                                 </Grid>
                             </DataTemplate>
                         </ListView.ItemTemplate>

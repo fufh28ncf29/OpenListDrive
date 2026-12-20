@@ -637,6 +637,26 @@ public sealed class AppCoordinator
 
     // MARK: - Instant Local Directory Index + Progressive Huge-Folder Navigation
 
+    private void RememberDirectory(string key, DirectoryListing listing, DateTimeOffset at)
+    {
+        // SQLite owns the full index. Bound the hot navigation set by both rows and folders.
+        _memDirCache.TryRemove(key, out _);
+        if (listing.Items.Count > 20000) return;
+        _memDirCache[key] = (listing, at);
+        var snapshot = _memDirCache.ToArray();
+        var count = snapshot.Length;
+        long rows = snapshot.Sum(x => (long)x.Value.Listing.Items.Count);
+        foreach (var old in snapshot.OrderBy(x => x.Value.At))
+        {
+            if (count <= 40 && rows <= 20000) break;
+            if (_memDirCache.TryRemove(old.Key, out var evicted))
+            {
+                rows -= evicted.Listing.Items.Count;
+                count--;
+            }
+        }
+    }
+
     public async Task LoadDirectoryAsync(string path, bool recordHistory = true, bool refresh = false)
     {
         var site = SelectedSite;
@@ -675,7 +695,7 @@ public sealed class AppCoordinator
             if (ct.IsCancellationRequested || SelectedSiteId != site.Id || CurrentPath != normPath) return;
             if (disk is not null)
             {
-                _memDirCache[cacheKey] = (disk.Value.Listing, disk.Value.IndexedAt);
+                RememberDirectory(cacheKey, disk.Value.Listing, disk.Value.IndexedAt);
                 DirectoryItems = disk.Value.Listing.Items;
                 CurrentProvider = disk.Value.Listing.Provider;
                 CurrentDirectoryCanWrite = disk.Value.Listing.CanWrite;
@@ -725,7 +745,7 @@ public sealed class AppCoordinator
                 if (Settings.EnableLocalDirectoryIndex)
                     await Database.SaveDirectoryListingAsync(targetSiteId, normPath, listing, ct);
 
-                _memDirCache[cacheKey] = (listing, DateTimeOffset.UtcNow);
+                RememberDirectory(cacheKey, listing, DateTimeOffset.UtcNow);
                 if (!ct.IsCancellationRequested && SelectedSiteId == targetSiteId && CurrentPath == normPath)
                 {
                     DirectoryItems = listing.Items;
@@ -785,9 +805,9 @@ public sealed class AppCoordinator
             var queue = new Queue<string>();
             var visited = new HashSet<string>(StringComparer.Ordinal);
             queue.Enqueue(startRoot);
-            int dirs = 0, items = 0;
+            int dirs = 0, items = 0, failures = 0;
 
-            while (queue.Count > 0 && dirs < 10000 && !ct.IsCancellationRequested)
+            while (queue.Count > 0 && !ct.IsCancellationRequested)
             {
                 var dir = queue.Dequeue();
                 if (!visited.Add(dir)) continue;
@@ -795,7 +815,7 @@ public sealed class AppCoordinator
                 {
                     var listing = await client.ListAllEntriesAsync(dir, refresh: false, ct: ct);
                     await Database.SaveDirectoryListingAsync(targetSiteId, dir, listing, ct);
-                    _memDirCache[$"{targetSiteId:D}::{dir}"] = (listing, DateTimeOffset.UtcNow);
+                    _memDirCache.TryRemove($"{targetSiteId:D}::{dir}", out _);
                     dirs++;
                     items += listing.Items.Count;
                     foreach (var child in listing.Items.Where(i => i.IsDir))
@@ -809,13 +829,19 @@ public sealed class AppCoordinator
                     }
                     await Task.Delay(25, ct);
                 }
-                catch { }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+                catch (Exception ex)
+                {
+                    failures++;
+                    DiagnosticLogger.Shared.Error("Index", $"Directory scan failed: {ex.GetType().Name}");
+                }
             }
+            if (ct.IsCancellationRequested) return;
             await RefreshLocalIndexStatsAsync(targetSiteId);
             IsBuildingLocalIndex = false;
             LocalIndexProgressText = "";
             if (!ct.IsCancellationRequested)
-                PostInfo($"本地索引完成：共缓存 {dirs} 个目录、{items} 个项目");
+                PostInfo($"本地索引已缓存 {dirs} 个目录、{items} 个项目，失败 {failures} 个目录");
             RaiseStateChanged();
         }, ct);
     }

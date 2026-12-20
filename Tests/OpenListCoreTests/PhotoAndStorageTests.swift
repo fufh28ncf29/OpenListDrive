@@ -66,6 +66,18 @@ struct PhotoAndStorageTests {
         #expect(fetched[1].cameraSummary == "Apple iPhone 16 Pro")
         #expect(fetched[1].hasGPS)
 
+        let updated = RemoteFileItem(name: a1.name, path: a1.remotePath, parentPath: a1.parentDir,
+            size: a1.size, isDir: false, modified: nil, created: nil, sign: "", thumb: "current",
+            fileType: 0, hashInfo: [:], provider: "test", rawURL: nil, canWrite: false)
+        let listing = DirectoryListing(path: a1.parentDir, items: [updated], total: 1, provider: "test", canWrite: false)
+        try await db.saveDirectoryListing(siteID: UUID(), dirPath: a1.parentDir, listing: listing)
+        let isolated = try await db.fetchPhotoAssets(siteID: siteID, sourceID: src.id)
+        #expect(isolated[1].remoteThumbURL == nil)
+        try await db.saveDirectoryListing(siteID: siteID, dirPath: a1.parentDir, listing: listing)
+        let joined = try await db.fetchPhotoAssets(siteID: siteID, sourceID: src.id)
+        #expect(joined[1].remoteThumbURL == "current")
+        #expect(joined[1].provider == "test")
+
         let favAfter = try await db.togglePhotoFavorite(id: a1.id)
         #expect(favAfter == true)
         let count = try await db.updatePhotoSourceScanStats(sourceID: src.id, scannedAt: Date())

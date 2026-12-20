@@ -241,6 +241,11 @@ public actor MetadataDatabase {
             ON photo_assets(site_id, parent_dir, taken_at DESC);
         CREATE INDEX IF NOT EXISTS idx_photo_assets_source
             ON photo_assets(source_id);
+        UPDATE photo_assets AS p SET remote_thumb_url=NULL, provider=NULL
+          WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version=20261220)
+            AND EXISTS (SELECT 1 FROM dir_index_entries AS d WHERE d.site_id=p.site_id
+                AND d.remote_path=p.remote_path AND d.thumb=p.remote_thumb_url AND d.provider IS p.provider);
+        INSERT OR IGNORE INTO schema_migrations VALUES(20261220, strftime('%s','now'));
         """)
     }
 
@@ -1157,7 +1162,11 @@ public actor MetadataDatabase {
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11, ?12, ?13,
                 ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-                ?21, ?22, ?23, ?24, ?25, ?26, ?27
+                ?21, ?22, ?23, ?24,
+                CASE WHEN EXISTS (SELECT 1 FROM dir_index_entries WHERE site_id=?2 AND remote_path=?4 AND thumb<>'')
+                     THEN NULL ELSE ?25 END, ?26,
+                CASE WHEN EXISTS (SELECT 1 FROM dir_index_entries WHERE site_id=?2 AND remote_path=?4 AND provider IS NOT NULL)
+                     THEN NULL ELSE ?27 END
             )
             ON CONFLICT(site_id, remote_path) DO UPDATE SET
                 source_id = excluded.source_id,
@@ -1181,8 +1190,8 @@ public actor MetadataDatabase {
                 gps_lon = COALESCE(excluded.gps_lon, photo_assets.gps_lon),
                 paired_video_path = COALESCE(excluded.paired_video_path, photo_assets.paired_video_path),
                 thumb_cache_key = excluded.thumb_cache_key,
-                remote_thumb_url = COALESCE(excluded.remote_thumb_url, photo_assets.remote_thumb_url),
-                provider = COALESCE(excluded.provider, photo_assets.provider);
+                remote_thumb_url = excluded.remote_thumb_url,
+                provider = excluded.provider;
             """
             let stmt = try prepare(sql)
             defer { sqlite3_finalize(stmt) }
@@ -1231,28 +1240,21 @@ public actor MetadataDatabase {
     public func fetchPhotoAssets(
         siteID: UUID,
         sourceID: UUID? = nil,
-        limit: Int = 50000
+        limit: Int = -1
     ) throws -> [PhotoAsset] {
-        let sql = sourceID != nil
-            ? """
-            SELECT id, site_id, source_id, remote_path, parent_dir, name, size, media_type,
-                   taken_at, remote_modified, width, height, duration_seconds,
-                   camera_make, camera_model, lens_model, focal_length, aperture, iso, shutter_speed,
-                   gps_lat, gps_lon, paired_video_path, thumb_cache_key, remote_thumb_url, is_favorite, provider
-            FROM photo_assets
-            WHERE site_id = ?1 AND source_id = ?2
-            ORDER BY taken_at DESC
-            LIMIT ?3;
-            """
-            : """
-            SELECT id, site_id, source_id, remote_path, parent_dir, name, size, media_type,
-                   taken_at, remote_modified, width, height, duration_seconds,
-                   camera_make, camera_model, lens_model, focal_length, aperture, iso, shutter_speed,
-                   gps_lat, gps_lon, paired_video_path, thumb_cache_key, remote_thumb_url, is_favorite, provider
-            FROM photo_assets
-            WHERE site_id = ?1
-            ORDER BY taken_at DESC
-            LIMIT ?2;
+        let scope = sourceID == nil ? "" : "AND p.source_id = ?2"
+        let limitParam = sourceID == nil ? "?2" : "?3"
+        let sql = """
+            SELECT p.id, p.site_id, p.source_id, p.remote_path, p.parent_dir, p.name, p.size, p.media_type,
+                   p.taken_at, p.remote_modified, p.width, p.height, p.duration_seconds,
+                   p.camera_make, p.camera_model, p.lens_model, p.focal_length, p.aperture, p.iso, p.shutter_speed,
+                   p.gps_lat, p.gps_lon, p.paired_video_path, p.thumb_cache_key,
+                   COALESCE(NULLIF(d.thumb,''), p.remote_thumb_url), p.is_favorite, COALESCE(d.provider,p.provider)
+            FROM photo_assets p LEFT JOIN dir_index_entries d
+              ON d.site_id=p.site_id AND d.remote_path=p.remote_path
+            WHERE p.site_id = ?1 \(scope)
+            ORDER BY p.taken_at DESC
+            LIMIT \(limitParam);
             """
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }

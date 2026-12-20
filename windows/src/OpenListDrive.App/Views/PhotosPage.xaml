@@ -154,7 +154,7 @@
                                         <Image Source="{Binding ThumbnailSource}" Stretch="UniformToFill" />
 
                                         <!-- Top-left Date Group Tag -->
-                                        <Border Background="#99000000" CornerRadius="6" Padding="6,2" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="6">
+                                        <Border Visibility="{Binding DateVisibility}" Background="#99000000" CornerRadius="6" Padding="6,2" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="6">
                                             <TextBlock Text="{Binding DateTag}" Foreground="White" FontSize="10" FontWeight="SemiBold" />
                                         </Border>
 
@@ -211,11 +211,8 @@
                 </Grid.RowDefinitions>
 
                 <!-- Crisp Dark Top Controls Bar -->
-                <Grid Grid.Row="0" Padding="14,10" Background="#CC141418">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
+                <Grid Grid.Row="0" Padding="14,10" RowSpacing="4" Background="#CC141418">
+                    <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
 
                     <Grid ColumnSpacing="8">
                         <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
@@ -225,7 +222,7 @@
                         <TextBlock Grid.Column="1" x:Name="LightboxTitleText" Foreground="White" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="420" />
                     </Grid>
 
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <views:CommandWrapPanel Grid.Row="1">
                         <Button x:Name="ZoomOutBtn" Click="ZoomOut_Click" Background="#2BFFFFFF" Foreground="White" BorderThickness="0" ToolTipService.ToolTip="缩小 (-)">
                             <FontIcon Glyph="&#xE71F;" FontSize="13" />
                         </Button>
@@ -254,7 +251,7 @@
                         <Button Click="CloseLightbox_Click" Background="#2BFFFFFF" Foreground="White" BorderThickness="0" ToolTipService.ToolTip="关闭 (Esc)">
                             <FontIcon Glyph="&#xE711;" FontSize="13" />
                         </Button>
-                    </StackPanel>
+                    </views:CommandWrapPanel>
                 </Grid>
 
                 <!-- Zoomable Image Stage -->

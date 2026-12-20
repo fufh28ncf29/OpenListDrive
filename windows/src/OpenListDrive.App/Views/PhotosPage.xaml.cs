@@ -15,6 +15,7 @@ public sealed class PhotoTileViewModel : INotifyPropertyChanged
 {
     public PhotoAssetItem Asset { get; }
     public string DateTag { get; }
+    public Visibility DateVisibility => DateTag.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
     public string PlaceholderGlyph => Asset.IsVideo ? "\uE714" : "\uE91B";
     public string MediaBadgeText => Asset.IsLivePhoto ? "实况" : "视频";
     public Visibility VideoBadgeVisibility => (Asset.IsVideo || Asset.IsLivePhoto) ? Visibility.Visible : Visibility.Collapsed;
@@ -256,7 +257,8 @@ public sealed partial class PhotosPage : Page
         _thumbCts?.Cancel();
         _thumbCts = new CancellationTokenSource();
 
-        _tiles = filtered.Select(a =>
+        string? previousTag = null;
+        _tiles = filtered.OrderByDescending(a => a.TakenAt).Select(a =>
         {
             string tag = granularity switch
             {
@@ -264,7 +266,8 @@ public sealed partial class PhotosPage : Page
                 2 => a.TakenAt.ToLocalTime().ToString("yyyy"),
                 _ => a.TakenAt.ToLocalTime().ToString("yyyy-MM-dd")
             };
-            var vm = new PhotoTileViewModel(a, tag, tileSize);
+            var vm = new PhotoTileViewModel(a, previousTag == tag ? "" : tag, tileSize);
+            previousTag = tag;
             if (prevThumbs.TryGetValue(a.Id, out var bmp))
             {
                 vm.ThumbnailSource = bmp;

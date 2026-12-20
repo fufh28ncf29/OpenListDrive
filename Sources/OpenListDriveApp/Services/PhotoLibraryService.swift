@@ -39,7 +39,8 @@ public final class PhotoLibraryService {
             return
         }
         sources = (try? await db.fetchPhotoSources(siteID: siteID)) ?? []
-        assets = (try? await db.fetchPhotoAssets(siteID: siteID)) ?? []
+        if let snapshot = try? await db.fetchPhotoAssets(siteID: siteID) { assets = snapshot }
+        else { assets.removeAll { $0.siteID != siteID } }
     }
 
     public func addSource(siteID: UUID, remotePath: String, title: String?, client: OpenListClient?) async {
@@ -119,9 +120,11 @@ public final class PhotoLibraryService {
         var visited: Set<String> = []
         var candidates: [(item: RemoteFileItem, mediaType: PhotoMediaType, pairedVideoPath: String?)] = []
 
-        while !queue.isEmpty && visited.count < 4000 {
+        var cursor = 0
+        while cursor < queue.count {
             if Task.isCancelled { return }
-            let dir = queue.removeFirst()
+            let dir = queue[cursor]
+            cursor += 1
             guard visited.insert(dir).inserted else { continue }
 
             let items: [RemoteFileItem]
@@ -194,6 +197,7 @@ public final class PhotoLibraryService {
         // Phase 3: Throttled 64KB HTTP Range EXIF extraction (max 4 concurrent requests, NEVER saturates bandwidth!)
         let thumbsDirURL = self.thumbsDir
         var pendingBatch: [PhotoAsset] = []
+        var lastSnapshot = Date.distantPast
         let chunkSize = 4
         var idx = 0
 
@@ -268,7 +272,11 @@ public final class PhotoLibraryService {
             if pendingBatch.count >= 20 || idx >= toProcess.count {
                 try? await db.upsertPhotoAssets(pendingBatch)
                 pendingBatch.removeAll(keepingCapacity: true)
-                await reload(siteID: source.siteID)
+                // Keep database batches small without refetching the entire library every 20 items.
+                if Date().timeIntervalSince(lastSnapshot) >= 5 || idx == toProcess.count {
+                    await reload(siteID: source.siteID)
+                    lastSnapshot = Date()
+                }
             }
         }
 

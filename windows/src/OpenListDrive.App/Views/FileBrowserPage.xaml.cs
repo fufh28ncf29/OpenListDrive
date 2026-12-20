@@ -107,6 +107,7 @@ public sealed class FileTileViewModel : INotifyPropertyChanged
     private void OnPropertyChanged([CallerMemberName] string? name = null)
         => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 
+    private static readonly SolidColorBrush VideoBackground = new(Color.FromArgb(255, 22, 23, 28));
     private static readonly Dictionary<uint, (SolidColorBrush Badge, SolidColorBrush CardBg)> BrushCache = new();
 
     private static (SolidColorBrush Badge, SolidColorBrush CardBg) GetBrushes(Color c)
@@ -166,7 +167,7 @@ public sealed class FileTileViewModel : INotifyPropertyChanged
         var (badge, cardBg) = GetBrushes(accentColor);
         BadgeBrush = badge;
         CardBackgroundBrush = IsVideo
-            ? new SolidColorBrush(Color.FromArgb(255, 22, 23, 28))
+            ? VideoBackground
             : cardBg;
     }
 }
@@ -288,7 +289,7 @@ public sealed partial class FileBrowserPage : Page
         {
             analysis.PairingsByVideoPath.TryGetValue(item.Path, out var pairing);
             var vm = new FileTileViewModel(item, pairing, _coordinator.CurrentProvider);
-            if (existingThumbs.TryGetValue(item.Path, out var prevTile))
+            if (existingThumbs.TryGetValue(item.Path, out var prevTile) && prevTile.Item.Size == item.Size && prevTile.Item.Modified == item.Modified)
             {
                 vm.ThumbnailSource = prevTile.ThumbnailSource;
                 vm.DurationText = prevTile.DurationText;

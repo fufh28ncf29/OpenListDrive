@@ -230,6 +230,7 @@ public sealed class OpenListClient : IDisposable
     {
         var page = 1;
         var allItems = new List<RemoteFileItem>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         var provider = "";
         var canWrite = false;
         var readme = "";
@@ -252,12 +253,17 @@ public sealed class OpenListClient : IDisposable
             provider = batch.Provider;
             canWrite = batch.CanWrite;
             if (page == 1) readme = batch.Readme;
-            total = Math.Max(batch.Total, allItems.Count + batch.Items.Count);
-            allItems.AddRange(batch.Items);
+            total = Math.Max(total, batch.Total);
+            var previous = allItems.Count;
+            foreach (var entry in batch.Items)
+                if (seen.Add(entry.Path)) allItems.Add(entry);
+            total = Math.Max(total, allItems.Count);
+            if (allItems.Count == previous && previous < total)
+                throw new IOException("目录分页为空或重复，已保留原索引");
 
             onBatch?.Invoke(new DirectoryListing(path, allItems.ToList(), total, provider, canWrite, readme), page);
 
-            if (batch.Items.Count == 0 || allItems.Count >= batch.Total || batch.Items.Count < perPage)
+            if (allItems.Count >= total)
                 break;
             page++;
         }
