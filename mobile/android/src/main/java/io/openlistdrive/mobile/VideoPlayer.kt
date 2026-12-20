@@ -1,5 +1,13 @@
 package io.openlistdrive.mobile
 
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.view.WindowManager
+import androidx.activity.compose.LocalActivity
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
@@ -34,9 +42,40 @@ internal fun videoTime(ms: Long): String {
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
-internal fun VideoPlayerStage(drive: Drive, entry: Entry) = key(drive, entry.path) {
+internal fun VideoPlayerStage(drive: Drive, entry: Entry, onClose: () -> Unit) = key(drive, entry.path) {
     val context = LocalContext.current
     val owner = LocalLifecycleOwner.current
+    val activity = LocalActivity.current
+    val wide = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    DisposableEffect(activity) {
+        val original = activity?.requestedOrientation
+        onDispose {
+            if (activity != null && original != null && activity.requestedOrientation != original) {
+                activity.requestedOrientation = original
+            }
+        }
+    }
+    DisposableEffect(activity, wide) {
+        val win = activity?.window
+        val controls = win?.let { WindowCompat.getInsetsController(it, it.decorView) }
+        val previous = controls?.systemBarsBehavior
+        val cutout = win?.attributes?.layoutInDisplayCutoutMode
+        val bars = WindowInsetsCompat.Type.systemBars()
+        if (wide && win != null && controls != null) {
+            win.attributes = win.attributes.apply {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+            controls.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controls.hide(bars)
+        }
+        onDispose {
+            if (wide && win != null && controls != null) {
+                controls.show(bars)
+                if (previous != null) controls.systemBarsBehavior = previous
+                if (cutout != null) win.attributes = win.attributes.apply { layoutInDisplayCutoutMode = cutout }
+            }
+        }
+    }
     val engine = remember(owner) {
         ExoPlayer.Builder(context)
             .setSeekBackIncrementMs(10_000)
@@ -61,6 +100,14 @@ internal fun VideoPlayerStage(drive: Drive, entry: Entry) = key(drive, entry.pat
     var playing by remember { mutableStateOf(false) }
     var buffering by remember { mutableStateOf(true) }
     var failure by remember { mutableStateOf<String?>(null) }
+
+    var interaction by remember { mutableIntStateOf(0) }
+    LaunchedEffect(wide, playing, buffering, visible, scrub, interaction) {
+        if (wide && playing && !buffering && visible && scrub == null) {
+            delay(3500)
+            visible = false
+        }
+    }
 
     DisposableEffect(engine) {
         val listener = object : Player.Listener {
@@ -119,12 +166,20 @@ internal fun VideoPlayerStage(drive: Drive, entry: Entry) = key(drive, entry.pat
             Button(onClick = { engine.prepare(); engine.play() }) { Text("播放失败 · 点击重试\n$code") }
         }
         CompositionLocalProvider(LocalContentColor provides Color.White) {
-            if (!visible) {
+            if (wide && visible) {
+                Row(Modifier.align(Alignment.TopStart).fillMaxWidth()
+                    .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = .7f), Color.Transparent)))
+                    .displayCutoutPadding(), verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onClose) { Icon(Icons.Default.Close, "关闭") }
+                    Text(entry.name, maxLines = 1, style = MaterialTheme.typography.titleSmall)
+                }
+            }
+            if (!visible && !wide) {
                 IconButton(onClick = { visible = true }, modifier = Modifier.align(Alignment.BottomEnd)) {
                     Icon(Icons.Default.Tune, "显示播放控制栏")
                 }
-            } else {
-                Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+            } else if (visible) {
+                Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().displayCutoutPadding()
                     .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .86f))))
                     .padding(horizontal = 12.dp, vertical = 4.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -147,18 +202,24 @@ internal fun VideoPlayerStage(drive: Drive, entry: Entry) = key(drive, entry.pat
                         Text(videoTime(length), style = MaterialTheme.typography.labelMedium)
                     }
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceEvenly) {
-                        IconButton(enabled = seekable, onClick = { engine.seekBack() }) { Icon(Icons.Default.Replay10, "后退十秒") }
+                        IconButton(enabled = seekable, onClick = { interaction++; engine.seekBack() }) { Icon(Icons.Default.Replay10, "后退十秒") }
                         IconButton(onClick = { toggle() }) {
                             Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow, if (playing) "暂停" else "播放", Modifier.size(34.dp))
                         }
-                        IconButton(enabled = seekable, onClick = { engine.seekForward() }) { Icon(Icons.Default.Forward10, "前进十秒") }
+                        IconButton(enabled = seekable, onClick = { interaction++; engine.seekForward() }) { Icon(Icons.Default.Forward10, "前进十秒") }
                         TextButton(onClick = {
                             val speeds = listOf(1f, 1.25f, 1.5f, 2f, .75f)
                             speed = speeds[(speeds.indexOf(speed) + 1) % speeds.size]
+                            interaction++
                             engine.setPlaybackSpeed(speed)
                         }) { Text("${speed}×", color = Color.White) }
-                        IconButton(onClick = { zoom = !zoom }) {
+                        IconButton(onClick = { interaction++; zoom = !zoom }) {
                             Icon(if (zoom) Icons.Default.FitScreen else Icons.Default.CropFree, "适应画面或填满")
+                        }
+                        IconButton(onClick = {
+                            activity?.requestedOrientation = if (wide) ActivityInfo.SCREEN_ORIENTATION_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        }) {
+                            Icon(if (wide) Icons.Default.FullscreenExit else Icons.Default.Fullscreen, if (wide) "退出横屏" else "横屏全屏")
                         }
                     }
                 }

@@ -126,7 +126,7 @@ internal class DirectoryCache(
     }
 }
 
-private fun directoryKey(): SecretKey {
+@Synchronized internal fun directoryKey(): SecretKey {
     val alias = "io.openlistdrive.directory.v1"
     val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     return ks.getKey(alias, null) as? SecretKey ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").run {

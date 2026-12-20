@@ -218,7 +218,7 @@ object Core : Event, LogCallback {
     override fun onLog(level: Short, time: Long, log: String) {
         if (log.isBlank()) return
         when {
-            level >= 4 -> Diagnostics.error("OpenListCore", log)
+            level <= 2 -> Diagnostics.error("OpenListCore", log)
             level == 3.toShort() -> Diagnostics.warn("OpenListCore", log)
             else -> Diagnostics.info("OpenListCore", log)
         }
@@ -425,11 +425,18 @@ class Drive(
     val siteName: String,
     val isLocal: Boolean
 ) {
-    internal val directories = DirectoryCache(appContext.cacheDir, if (isLocal) siteId else "$siteId|$base|$token")
+    private val identity = if (isLocal) siteId else "$siteId|$base|$token"
+    internal val directories = DirectoryCache(appContext.cacheDir, identity)
+    internal val index = LocalIndex.open(appContext, identity)
+    internal fun invalidateListings(clear: Boolean = false): Boolean {
+        directories.invalidate()
+        return runCatching { if (clear) index.clear() else index.invalidate() }
+            .onFailure { Diagnostics.warn("Index", "Cannot invalidate local index") }.isSuccess
+    }
     internal suspend fun validateRoot() {
         // A warm authenticated site only needs a session check before presenting
         // its cached root. The browser revalidates the listing in the background.
-        if (token.isNotBlank() && directories.read("/") != null) {
+        if (token.isNotBlank() && (directories.read("/") != null || index.cached("/", 1) != null)) {
             val request = Request.Builder().url("$base/api/me").header("Authorization", token).build()
             client.newCall(request).execute().use { response ->
                 if (response.isSuccessful) {
@@ -519,7 +526,8 @@ class Drive(
         }
     }
 
-    suspend fun list(path: String, page: Int, refresh: Boolean): Batch = withContext(Dispatchers.IO) {
+    suspend fun list(path: String, page: Int, refresh: Boolean, indexing: Boolean = false): Batch = withContext(Dispatchers.IO) {
+        val version = index.generation
         val json = postJson("/api/fs/list", JSONObject()
             .put("path", path).put("page", page).put("per_page", 100)
             .put("password", "").put("refresh", refresh))
@@ -543,7 +551,11 @@ class Drive(
             }
         }
         val total = data.optInt("total", entries.size)
-        Batch(entries, if (entries.isEmpty() || page * 100 >= total) 0 else page + 1, total)
+        val batch = Batch(entries, if (entries.isEmpty() || page * 100 >= total) 0 else page + 1, total)
+        ensureActive()
+        if (!indexing) runCatching { index.record(path, page, batch, version) }
+            .onFailure { Diagnostics.warn("Index", "Page cache unavailable") }
+        batch
     }
 
     suspend fun search(parent: String, keywords: String): List<Entry> = withContext(Dispatchers.IO) {
@@ -563,22 +575,22 @@ class Drive(
 
     suspend fun copy(srcDir: String, dstDir: String, names: List<String>) = withContext(Dispatchers.IO) {
         postJson("/api/fs/copy", JSONObject().put("src_dir", srcDir).put("dst_dir", dstDir).put("names", JSONArray(names)))
-        directories.invalidate()
+        invalidateListings()
     }
 
     suspend fun move(srcDir: String, dstDir: String, names: List<String>) = withContext(Dispatchers.IO) {
         postJson("/api/fs/move", JSONObject().put("src_dir", srcDir).put("dst_dir", dstDir).put("names", JSONArray(names)))
-        directories.invalidate()
+        invalidateListings()
     }
 
     suspend fun remove(dir: String, names: List<String>) = withContext(Dispatchers.IO) {
         postJson("/api/fs/remove", JSONObject().put("dir", dir).put("names", JSONArray(names)))
-        directories.invalidate()
+        invalidateListings()
     }
 
     suspend fun makeDirectory(path: String) = withContext(Dispatchers.IO) {
         postJson("/api/fs/mkdir", JSONObject().put("path", path))
-        directories.invalidate()
+        invalidateListings()
     }
 
     /** Streams a remote file directly to cache storage (zero full-file RAM buffering!). */
@@ -658,7 +670,7 @@ class Drive(
             val json = JSONObject(raw)
             check(json.optInt("code") == 200) { json.optString("message", "上传失败") }
         }
-        directories.invalidate()
+        invalidateListings()
         onProgress(1f)
         fileName
     }

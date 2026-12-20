@@ -47,8 +47,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.*
 import org.json.JSONObject
 
@@ -298,7 +301,11 @@ private fun HomeScaffold(
     var showAdmin by remember { mutableStateOf(false) }
 
     var playingVideo by remember { mutableStateOf<Entry?>(null) }
-    var viewerLaunch by remember { mutableStateOf<Pair<List<Entry>, Int>?>(null) }
+    var viewerLaunch by remember { mutableStateOf<Pair<Gallery, Int>?>(null) }
+    val galleryState = rememberSaveableStateHolder()
+    DisposableEffect(drive) {
+        onDispose { drive.index.close() }
+    }
     var shareUploadStatus by remember { mutableStateOf<String?>(null) }
 
     // Incoming shared files upload destination picker
@@ -333,7 +340,7 @@ private fun HomeScaffold(
             onClose = {
                 scope.launch {
                     withContext(Dispatchers.IO) {
-                        drive.directories.invalidate()
+                        drive.invalidateListings(clear = true)
                         Core.flush()
                     }
                     showAdmin = false
@@ -343,23 +350,16 @@ private fun HomeScaffold(
         return
     }
 
+    // Use the activity's full window instead of an OEM-sized floating dialog.
     playingVideo?.let { vid ->
-        Dialog(onDismissRequest = { playingVideo = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            VideoPlayerOverlay(drive = drive, entry = vid, onClose = { playingVideo = null })
-        }
+        BackHandler { playingVideo = null }
+        VideoPlayerOverlay(drive, vid) { playingVideo = null }
+        return
     }
-
     viewerLaunch?.let { (list, startIdx) ->
-        Dialog(onDismissRequest = { viewerLaunch = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            PhotoPagerOverlay(
-                drive = drive,
-                items = list,
-                initialIndex = startIdx,
-                allowFull = allowFullThumb,
-                budgetMB = thumbBudgetMB,
-                onClose = { viewerLaunch = null }
-            )
-        }
+        BackHandler { viewerLaunch = null }
+        PhotoPagerOverlay(drive, list, startIdx, allowFullThumb, thumbBudgetMB) { viewerLaunch = null }
+        return
     }
 
     BackHandler(enabled = tab == 0 && currentPath != "/") {
@@ -404,16 +404,16 @@ private fun HomeScaffold(
                         prefs.edit().putString("source", dir).apply()
                     },
                     onPlayVideo = { playingVideo = it },
-                    onOpenPhotos = { list, idx -> viewerLaunch = list to idx }
+                    onOpenPhotos = { list, idx -> viewerLaunch = Gallery(list) to idx }
                 ) }
-                1 -> PhotosScreen(
+                1 -> galleryState.SaveableStateProvider("album") { PhotosScreen(
                     drive = drive,
                     albumRoot = albumRoot,
                     allowFull = allowFullThumb,
                     budgetMB = thumbBudgetMB,
                     onGoFiles = { tab = 0 },
                     onOpenViewer = { list, idx -> viewerLaunch = list to idx }
-                )
+                ) }
                 2 -> SettingsScreen(
                     drive = drive,
                     sites = sites,
@@ -513,12 +513,20 @@ private fun FileBrowserScreen(
         val epoch = cache.generation
         request = scope.launch {
             try {
-                if (opening && folder == null) folder = cache.read(path)
+                if (opening && folder == null) {
+                    val local = drive.index.cached(path, 1) ?: cache.read(path)
+                    if (local != null && cache.rememberFolder(path, local, epoch)) {
+                        folder = local
+                        if (local.fresh()) return@launch
+                    }
+                }
                 val old = folder
                 val append = !refresh && !opening && old != null && old.batch.next > 0
                 var firstPage: Folder? = null
                 val result = if (append && old != null) {
-                    old.append(drive.list(path, old.batch.next, false))
+                    val local = drive.index.cached(path, old.batch.next)
+                    if (local != null && local.fresh()) old.append(local.batch)
+                    else old.append(drive.list(path, old.batch.next, false))
                 } else {
                     // Keep the visible page set and scroll position until revalidation completes.
                     var updated = Folder(drive.list(path, 1, refresh), 1)
@@ -1039,7 +1047,7 @@ private fun PhotosScreen(
     allowFull: Boolean,
     budgetMB: Int,
     onGoFiles: () -> Unit,
-    onOpenViewer: (List<Entry>, Int) -> Unit
+    onOpenViewer: (Gallery, Int) -> Unit
 ) {
     if (albumRoot.isEmpty()) {
         Box(Modifier.fillMaxSize().padding(28.dp), contentAlignment = Alignment.Center) {
@@ -1055,96 +1063,148 @@ private fun PhotosScreen(
         return
     }
 
-    var all by remember(drive, albumRoot) { mutableStateOf<List<Entry>>(emptyList()) }
+    var timeline by remember(drive, albumRoot) { mutableStateOf<Timeline?>(null) }
     var problem by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
-    var columns by rememberSaveable { mutableIntStateOf(2) }
-    var filterMode by rememberSaveable { mutableIntStateOf(0) } // 0=all, 1=photo, 2=video
-    var run by remember { mutableIntStateOf(0) }
+    var columns by rememberSaveable { mutableIntStateOf(3) }
+    var filterMode by rememberSaveable { mutableIntStateOf(0) }
+    var paused by rememberSaveable { mutableStateOf(false) }
+    var restart by remember { mutableIntStateOf(0) }
+    var refreshRequested by remember { mutableStateOf(false) }
+    var retryRequested by remember { mutableStateOf(false) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val db = drive.index
+    val grid = rememberLazyGridState()
+    var revision by remember { mutableIntStateOf(0) }
+    var loaded by remember { mutableStateOf(false) }
 
-    LaunchedEffect(drive, albumRoot, run) {
-        busy = true
-        problem = null
-        val queue = ArrayDeque(listOf(albumRoot))
-        val seen = mutableSetOf(albumRoot)
-        val found = linkedMapOf<String, Entry>()
-        var page = 1
-        try {
-            var steps = 0
-            while (queue.isNotEmpty() && steps < 30) {
-                val dir = queue.first()
-                val batch = drive.list(dir, page, run > 0 && page == 1)
-                steps++
-                for (e in batch.entries) {
-                    if (e.dir && !e.name.startsWith(".") && !e.name.startsWith("@") && seen.add(e.path)) {
-                        queue.addLast(e.path)
-                    } else if (e.photo || e.video) {
-                        found[e.path] = e
+    LaunchedEffect(drive, albumRoot, filterMode, revision, loaded) {
+        if (loaded) try {
+            timeline = withContext(Dispatchers.IO) { db.timeline(filterMode) }
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { problem = "索引读取失败，可在设置中清理后重建" }
+    }
+    LaunchedEffect(drive, albumRoot, paused, restart, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            problem = null
+            try {
+                val forceRefresh = refreshRequested
+                val retry = retryRequested
+                withContext(Dispatchers.IO) { db.begin(albumRoot, forceRefresh, retry) }
+                refreshRequested = false
+                retryRequested = false
+                loaded = true
+                revision++
+                if (paused) return@repeatOnLifecycle
+                busy = true
+                var last = android.os.SystemClock.elapsedRealtime()
+                var sinceUpdate = 0
+                var consecutiveErrors = 0
+                while (isActive) {
+                    val job = withContext(Dispatchers.IO) { db.next() } ?: break
+                    val batch = try {
+                        drive.list(job.path, job.page, forceRefresh && job.page == 1, indexing = true)
+                    } catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { null }
+                    withContext(Dispatchers.IO) { db.accept(job, batch) }
+                    consecutiveErrors = if (batch == null) consecutiveErrors + 1 else 0
+                    if (consecutiveErrors >= 3) {
+                        problem = "连续读取失败，已暂停。检查网络和挂载后重试"
+                        break
                     }
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (++sinceUpdate >= 24 || now - last > 2200) {
+                        revision++
+                        last = now
+                        sinceUpdate = 0
+                    }
+                    // One network request at a time. Yield to scrolling and thumbnail requests.
+                    delay(if (grid.isScrollInProgress) 350L else 40L)
                 }
-                if (batch.next == 0) { queue.removeFirst(); page = 1 } else page = batch.next
-                if (run == 0 && steps % 4 == 1) all = found.values.sortedByDescending { it.day + it.modified }
+                withContext(Dispatchers.IO) { db.finish() }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                problem = "索引写入失败，请检查剩余空间或清理索引"
+                Diagnostics.warn("Index", e.javaClass.simpleName)
+            } finally {
+                busy = false
+                revision++
             }
-            all = found.values.sortedByDescending { it.day + it.modified }
-            if (queue.isNotEmpty()) problem = "已读取前 30 页，可选择更小的相册目录"
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            problem = "相册读取中断，请刷新重试"
-        } finally {
-            busy = false
         }
     }
 
-    val filtered = remember(all, filterMode) {
-        when (filterMode) {
-            1 -> all.filter { it.photo }
-            2 -> all.filter { it.video }
-            else -> all.toList()
-        }
-    }
-    val groups = remember(filtered) { filtered.groupBy { it.day }.toSortedMap(reverseOrder()) }
-
+    val data = timeline
+    val gallery = remember(data) { Gallery(slots = data?.slots ?: LongArray(0)) }
     Column(Modifier.fillMaxSize()) {
-        Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp) {
-            Row(
-                Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 14.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("时光相册", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                TextButton(onClick = { columns = if (columns >= 4) 2 else columns + 1 }) { Text("${columns}列") }
-                IconButton(onClick = { run++ }, modifier = Modifier.size(40.dp)) { Icon(Icons.Default.Refresh, "刷新") }
+        Row(Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("时光相册", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            TextButton(onClick = { columns = if (columns >= 5) 2 else columns + 1 }) { Text("${columns}列") }
+            if (busy || paused) {
+                TextButton(onClick = { paused = !paused }) { Text(if (paused) "继续" else "暂停") }
+            }
+            IconButton(onClick = { paused = false; refreshRequested = true; restart++ }) {
+                Icon(Icons.Default.Refresh, "重新扫描")
             }
         }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("全部", "照片", "视频").forEachIndexed { idx, label ->
                 FilterChip(selected = filterMode == idx, onClick = { filterMode = idx }, label = { Text(label) })
             }
         }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-
+        val status = when {
+            paused -> "已暂停"
+            busy -> "正在索引"
+            data == null -> "读取本地索引"
+            data.failed > 0 || data.more -> "尚未读完"
+            else -> "索引完成"
+        }
+        Row(Modifier.padding(horizontal = 12.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("$status · ${gallery.size} 项 · ${data?.pages ?: 0} 页", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
+            if ((data?.failed ?: 0) > 0 || problem != null) TextButton(onClick = {
+                paused = false; retryRequested = true; restart++
+            }) { Text("重试 ${data?.failed ?: 0} 个目录") }
+        }
         problem?.let { Text(it, Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.labelMedium) }
         LazyVerticalGrid(
+            state = grid,
             columns = GridCells.Fixed(columns),
             contentPadding = PaddingValues(4.dp),
             verticalArrangement = Arrangement.spacedBy(3.dp),
             horizontalArrangement = Arrangement.spacedBy(3.dp)
         ) {
-            groups.forEach { (date, group) ->
-                item(key = "hdr_$date", span = { GridItemSpan(maxLineSpan) }) {
-                    Text(date, Modifier.padding(horizontal = 10.dp, vertical = 8.dp), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            data?.days?.forEach { group ->
+                item(key = "hdr_${group.date}", span = { GridItemSpan(maxLineSpan) }) {
+                    Text(group.date, Modifier.padding(horizontal = 10.dp, vertical = 8.dp), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 }
-                items(group, key = { it.path }) { e ->
+                items(count = group.count, key = { data.slots[group.start + it] }) { offset ->
+                    val idx = group.start + offset
+                    val e = gallery.at(drive, idx)
                     Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(6.dp))
-                        .clickable { onOpenViewer(filtered, filtered.indexOfFirst { it.path == e.path }.coerceAtLeast(0)) }
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                        .clickable(enabled = e != null) { onOpenViewer(gallery, idx) }, contentAlignment = Alignment.Center
                     ) {
-                        if (e.photo) ThumbImage(drive, e, allowFull, budgetMB)
-                        else Box(Modifier.fillMaxSize().background(Color(0xFF281F3D)), contentAlignment = Alignment.Center) {
-                            Icon(Icons.Default.PlayCircleOutline, null, tint = Color.White, modifier = Modifier.size(30.dp))
-                        }
+                        if (e?.photo == true) ThumbImage(drive, e, allowFull, budgetMB)
+                        else if (e != null) Icon(Icons.Default.PlayCircleOutline, "视频", modifier = Modifier.size(32.dp))
                     }
                 }
             }
+        }
+    }
+}
+
+private class Gallery(val local: List<Entry>? = null, val slots: LongArray = LongArray(0)) {
+    val size get() = local?.size ?: slots.size
+    @Composable fun at(drive: Drive, idx: Int): Entry? {
+        if (local != null) return local.getOrNull(idx)
+        val pos = slots.getOrNull(idx) ?: return null
+        return key(drive, pos) {
+            val entry by produceState<Entry?>(null, drive, pos) {
+                try { value = drive.index.media(pos) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { Diagnostics.warn("Index", "Cannot decode album page") }
+            }
+            entry
         }
     }
 }
@@ -1154,7 +1214,7 @@ private fun PhotosScreen(
 @Composable
 private fun PhotoPagerOverlay(
     drive: Drive,
-    items: List<Entry>,
+    items: Gallery,
     initialIndex: Int,
     allowFull: Boolean,
     budgetMB: Int,
@@ -1167,15 +1227,16 @@ private fun PhotoPagerOverlay(
     var showInfo by remember { mutableStateOf(false) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
 
-    val current = items.getOrNull(pagerState.currentPage)
+    val current = items.at(drive, pagerState.currentPage)
+    val wide = LocalConfiguration.current.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE && current?.video == true
 
     LaunchedEffect(pagerState.currentPage) {
         stripState.animateScrollToItem(pagerState.currentPage)
     }
 
-    Column(Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding()) {
+    Column(Modifier.fillMaxSize().background(Color.Black).then(if (wide) Modifier else Modifier.safeDrawingPadding())) {
         // Uniform Top Header Bar
-        Row(
+        if (!wide) Row(
             Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -1204,11 +1265,11 @@ private fun PhotoPagerOverlay(
 
         // Swipeable Stage
         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-            HorizontalPager(state = pagerState, key = { items[it].path }, modifier = Modifier.fillMaxSize()) { idx ->
-                val e = items[idx]
+            HorizontalPager(state = pagerState, key = { it }, modifier = Modifier.fillMaxSize()) { idx ->
+                val e = items.at(drive, idx) ?: return@HorizontalPager
                 val active = pagerState.settledPage == idx
                 if (e.video) {
-                    if (active) VideoPlayerStage(drive, e)
+                    if (active) VideoPlayerStage(drive, e, onClose)
                     else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Icon(Icons.Default.PlayCircleOutline, "视频", tint = Color.White, modifier = Modifier.size(48.dp))
                     }
@@ -1257,14 +1318,15 @@ private fun PhotoPagerOverlay(
         }
 
         // OneDrive-style Bottom Scrollable Thumbnail Filmstrip
-        if (items.size > 1) {
+        if (!wide && items.size > 1) {
             LazyRow(
                 state = stripState,
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier.fillMaxWidth().height(68.dp).background(Color.Black)
             ) {
-                itemsIndexed(items, key = { _, e -> e.path }) { idx, e ->
+                items(count = items.size, key = { it }) { idx ->
+                    val e = items.at(drive, idx)
                     val selected = idx == pagerState.currentPage
                     Box(
                         Modifier.size(width = if (selected) 52.dp else 44.dp, height = 48.dp)
@@ -1272,7 +1334,8 @@ private fun PhotoPagerOverlay(
                             .border(if (selected) 2.dp else 0.dp, Color.White, RoundedCornerShape(6.dp))
                             .clickable { scope.launch { pagerState.scrollToPage(idx) } }
                     ) {
-                        if (e.photo) ThumbImage(drive, e, allowFull = allowFull, budgetMB = budgetMB)
+                        if (e == null) Spacer(Modifier.fillMaxSize())
+                        else if (e.photo) ThumbImage(drive, e, allowFull = allowFull, budgetMB = budgetMB)
                         else Box(Modifier.fillMaxSize().background(Color(0xFF281F3D)), contentAlignment = Alignment.Center) {
                             Icon(Icons.Default.PlayArrow, null, tint = Color.White, modifier = Modifier.size(16.dp))
                         }
@@ -1314,8 +1377,9 @@ private fun VideoPlayerOverlay(drive: Drive, entry: Entry, onClose: () -> Unit) 
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var msg by remember { mutableStateOf<String?>(null) }
-    Column(Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding()) {
-        Row(
+    val wide = LocalConfiguration.current.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+    Column(Modifier.fillMaxSize().background(Color.Black).then(if (wide) Modifier else Modifier.safeDrawingPadding())) {
+        if (!wide) Row(
             Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -1338,7 +1402,7 @@ private fun VideoPlayerOverlay(drive: Drive, entry: Entry, onClose: () -> Unit) 
             }
         }
         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-            VideoPlayerStage(drive, entry)
+            VideoPlayerStage(drive, entry, onClose)
             msg?.let {
                 Surface(shape = RoundedCornerShape(999.dp), color = Color.White.copy(alpha = 0.2f), modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp)) {
                     Text(it, color = Color.White, modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp))
@@ -1368,6 +1432,8 @@ private fun SettingsScreen(
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var thumbBytes by remember { mutableLongStateOf(drive.thumbCacheBytes()) }
+    fun indexBytes() = drive.index.databaseName?.let { ctx.getDatabasePath(it).length() } ?: 0L
+    var indexSize by remember(drive) { mutableLongStateOf(indexBytes()) }
     var dlBytes by remember { mutableLongStateOf(drive.downloadsCacheBytes()) }
     val coreBytes = remember { drive.coreDataBytes() }
     var toast by remember { mutableStateOf<String?>(null) }
@@ -1432,14 +1498,16 @@ private fun SettingsScreen(
             ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("本地存储占用", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text("本机索引：${formatBytes(indexSize)} / 256 MiB", style = MaterialTheme.typography.bodySmall)
                     Text("缩略图缓存：${formatBytes(thumbBytes)}", style = MaterialTheme.typography.bodySmall)
                     Text("临时下载文件：${formatBytes(dlBytes)}", style = MaterialTheme.typography.bodySmall)
                     TextButton(onClick = {
                         scope.launch {
-                            withContext(Dispatchers.IO) { drive.directories.invalidate() }
-                            toast = "已清理当前站点目录缓存"
+                            val done = withContext(Dispatchers.IO) { drive.invalidateListings(clear = true) }
+                            indexSize = indexBytes()
+                            toast = if (done) "已清理当前站点目录与相册索引" else "索引清理失败，请重试"
                         }
-                    }) { Text("清理当前站点目录缓存") }
+                    }) { Text("清理当前站点目录与相册索引") }
                     Text("本机内核数据：${formatBytes(coreBytes)}", style = MaterialTheme.typography.bodySmall)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = { drive.clearDiskThumbCache(); thumbBytes = drive.thumbCacheBytes(); toast = "已清理缩略图缓存" }, modifier = Modifier.weight(1f)) { Text("清缩略图") }
