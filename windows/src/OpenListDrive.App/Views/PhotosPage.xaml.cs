@@ -23,13 +23,15 @@ public sealed class PhotoTileViewModel : INotifyPropertyChanged
 
     public double TileWidth { get; private set; }
     public double TileHeight { get; private set; }
+    private double? _measuredAspect;
     public double Aspect
     {
         get
         {
-            var ratio = ThumbnailSource is { PixelWidth: > 0, PixelHeight: > 0 } image
-                ? (double)image.PixelWidth / image.PixelHeight
-                : Asset.PixelWidth > 0 && Asset.PixelHeight > 0 ? (double)Asset.PixelWidth / Asset.PixelHeight : 1;
+            if (ThumbnailSource is { PixelWidth: > 0, PixelHeight: > 0 } image)
+                _measuredAspect = (double)image.PixelWidth / image.PixelHeight;
+            var ratio = _measuredAspect ?? (Asset.PixelWidth > 0 && Asset.PixelHeight > 0
+                ? (double)Asset.PixelWidth / Asset.PixelHeight : 1);
             return Math.Clamp(ratio, 0.42, 2.5);
         }
     }
@@ -48,7 +50,6 @@ public sealed class PhotoTileViewModel : INotifyPropertyChanged
     }
 
     public int Position { get; init; }
-    public bool LoadRequested { get; set; }
     public event PropertyChangedEventHandler? PropertyChanged;
     private void OnPropertyChanged([CallerMemberName] string? n = null) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(n));
 
@@ -114,12 +115,15 @@ public sealed partial class PhotosPage : Page
     private List<PhotoAssetItem> _lightboxItems = [];
     private int _lightboxIndex = -1;
     private string? _selectedFolder;
-    private CancellationTokenSource? _thumbCts;
+    private readonly Dictionary<DependencyObject, (object Item, CancellationTokenSource Lifetime)> _realized = new();
+    private readonly SemaphoreSlim _thumbnailSlots = new(4);
+    private int _searchRevision;
     private CancellationTokenSource? _lightboxCts;
 
     public PhotosPage()
     {
         InitializeComponent();
+        FoldersGridView.ContainerContentChanging += PhotosGridView_ContainerContentChanging;
         Loaded += (_, _) =>
         {
             _coordinator.PhotoLibrary.Changed += OnLibraryChanged;
@@ -129,7 +133,8 @@ public sealed partial class PhotosPage : Page
         {
             if (_dateScroll != null) _dateScroll.ViewChanged -= DateScrolled;
             _coordinator.PhotoLibrary.Changed -= OnLibraryChanged;
-            _thumbCts?.Cancel();
+            ++_searchRevision;
+            ResetRealized();
             _lightboxCts?.Cancel();
         };
     }
@@ -215,6 +220,8 @@ public sealed partial class PhotosPage : Page
     private void RefreshUi()
     {
         if (CountBadgeText is null || PhotosGridView is null || BrowseModeCombo is null) return;
+        ++_searchRevision;
+        ResetRealized();
         var lib = _coordinator.PhotoLibrary;
         ScanRing.IsActive = lib.IsScanning;
         ScanStatusText.Text = lib.ScanStatus;
@@ -271,8 +278,6 @@ public sealed partial class PhotosPage : Page
                 .Select(g => new PhotoFolderViewModel(g.Key, g.Count(), g.First()))
                 .ToList();
             FoldersGridView.ItemsSource = groups;
-            foreach (var g in groups)
-                _ = LoadFolderCoverAsync(g);
             return;
         }
 
@@ -282,13 +287,6 @@ public sealed partial class PhotosPage : Page
 
         FoldersGridView.Visibility = Visibility.Collapsed;
         PhotosGridView.Visibility = Visibility.Visible;
-
-        var prevThumbs = _tiles.Where(t => t.ThumbnailSource is not null)
-            .GroupBy(t => t.Asset.Id)
-            .ToDictionary(g => g.Key, g => g.First().ThumbnailSource!);
-
-        _thumbCts?.Cancel();
-        _thumbCts = new CancellationTokenSource();
 
         string? previousTag = null;
         _tiles = filtered.OrderByDescending(a => a.TakenAt).Select((a, index) =>
@@ -301,11 +299,6 @@ public sealed partial class PhotosPage : Page
             };
             var vm = new PhotoTileViewModel(a, previousTag == tag ? "" : tag) { Position = index };
             previousTag = tag;
-            if (prevThumbs.TryGetValue(a.Id, out var bmp))
-            {
-                vm.ThumbnailSource = bmp;
-                vm.LoadRequested = true;
-            }
             return vm;
         }).ToList();
 
@@ -314,58 +307,73 @@ public sealed partial class PhotosPage : Page
         DispatcherQueue.TryEnqueue(BindDateScroll);
     }
 
-    private async Task LoadFolderCoverAsync(PhotoFolderViewModel vm)
+    private void ReleaseContainer(DependencyObject container)
     {
-        var client = _coordinator.GetClient(vm.CoverAsset.SiteId);
-        if (client is null) return;
-        var bytes = vm.CoverAsset.IsVideo
-            ? (await ThumbnailLoaderService.Shared.LoadVideoSnapshotAsync(vm.CoverAsset.SiteId, client, vm.CoverAsset.ToRemoteFileItem(), CancellationToken.None))?.ImageBytes
-            : await ThumbnailLoaderService.Shared.LoadImageBytesAsync(vm.CoverAsset.SiteId, client, vm.CoverAsset.ToRemoteFileItem(), preferFullImageOverSmallThumb: false, CancellationToken.None);
-        if (bytes is null) return;
-        DispatcherQueue.TryEnqueue(async () =>
-        {
-            vm.CoverSource = await UiHelpers.CreateBitmapFromBytesAsync(bytes, decodePixelWidth: 320);
-        });
+        // Recycle notifications can have a null Item. Keep the original mapping.
+        if (!_realized.Remove(container, out var active)) return;
+        active.Lifetime.Cancel();
+        active.Lifetime.Dispose();
+        if (active.Item is PhotoFolderViewModel folder) folder.CoverSource = null;
+        if (active.Item is AlbumRow row)
+            foreach (var tile in row.Tiles) tile.ThumbnailSource = null;
+    }
+
+    private void ResetRealized()
+    {
+        foreach (var container in _realized.Keys.ToArray()) ReleaseContainer(container);
     }
 
     private void PhotosGridView_ContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
     {
-        if (args.InRecycleQueue || args.Item is not AlbumRow row) return;
-        foreach (var vm in row.Tiles) RequestThumbnail(vm);
+        var container = args.ItemContainer;
+        if (container is null) return;
+        ReleaseContainer(container);
+        if (args.InRecycleQueue || args.Item is not (AlbumRow or PhotoFolderViewModel)) return;
+        var lifetime = new CancellationTokenSource();
+        _realized[container] = (args.Item, lifetime);
+        if (args.Item is PhotoFolderViewModel folder)
+            _ = LoadVisibleAsync(folder.CoverAsset, lifetime.Token, image => folder.CoverSource = image);
+        else if (args.Item is AlbumRow row)
+            foreach (var tile in row.Tiles)
+                _ = LoadVisibleAsync(tile.Asset, lifetime.Token, image =>
+                {
+                    tile.ThumbnailSource = image;
+                    row.Layout(_albumWidth, _density);
+                });
     }
 
-    private void RequestThumbnail(PhotoTileViewModel vm)
+    private async Task LoadVisibleAsync(PhotoAssetItem asset, CancellationToken ct, Action<BitmapImage> display)
     {
-        if (vm.LoadRequested || vm.ThumbnailSource is not null) return;
-        var client = _coordinator.GetClient(vm.Asset.SiteId);
-        if (client is null) return;
-
-        vm.LoadRequested = true;
-        var ct = _thumbCts?.Token ?? CancellationToken.None;
-        _ = Task.Run(async () =>
+        try
         {
+            await _thumbnailSlots.WaitAsync(ct);
             try
             {
-                byte[]? bytes = vm.Asset.IsVideo
-                    ? (await ThumbnailLoaderService.Shared.LoadVideoSnapshotAsync(vm.Asset.SiteId, client, vm.Asset.ToRemoteFileItem(), ct))?.ImageBytes
-                    : await ThumbnailLoaderService.Shared.LoadImageBytesAsync(vm.Asset.SiteId, client, vm.Asset.ToRemoteFileItem(), preferFullImageOverSmallThumb: false, ct);
-                if (bytes is null || ct.IsCancellationRequested) return;
-                DispatcherQueue.TryEnqueue(async () =>
+                var client = _coordinator.GetClient(asset.SiteId);
+                if (client is null) return;
+                for (int attempt = 0; attempt < 2; attempt++)
                 {
-                    if (ct.IsCancellationRequested) return;
                     try
                     {
-                        var bitmap = await UiHelpers.CreateBitmapFromBytesAsync(bytes, decodePixelWidth: 320);
-                        if (ct.IsCancellationRequested) return;
-                        vm.ThumbnailSource = bitmap;
-                        int row = vm.Position / _density;
-                        if (row < _rows.Length) _rows[row].Layout(_albumWidth, _density);
+                        ct.ThrowIfCancellationRequested();
+                        var bytes = asset.IsVideo
+                            ? (await ThumbnailLoaderService.Shared.LoadVideoSnapshotAsync(asset.SiteId, client, asset.ToRemoteFileItem(), ct))?.ImageBytes
+                            : await ThumbnailLoaderService.Shared.LoadImageBytesAsync(asset.SiteId, client, asset.ToRemoteFileItem(), preferFullImageOverSmallThumb: false, ct);
+                        if (bytes is null || ct.IsCancellationRequested) return;
+                        var image = await UiHelpers.CreateBitmapFromBytesAsync(bytes, decodePixelWidth: 320);
+                        if (!ct.IsCancellationRequested && image is not null) display(image);
+                        return;
                     }
-                    catch { vm.LoadRequested = false; }
-                });
+                    catch (Exception) when (attempt == 0 && !ct.IsCancellationRequested)
+                    {
+                        await Task.Delay(350, ct);
+                    }
+                }
             }
-            catch { }
-        }, ct);
+            finally { _thumbnailSlots.Release(); }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex.GetType().Name); }
     }
 
     private void Filter_Changed(object sender, SelectionChangedEventArgs e)
@@ -375,7 +383,12 @@ public sealed partial class PhotosPage : Page
         RefreshUi();
     }
 
-    private void SearchBox_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args) => RefreshUi();
+    private async void SearchBox_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
+    {
+        var revision = ++_searchRevision;
+        if (!string.IsNullOrEmpty(sender.Text)) await Task.Delay(180);
+        if (revision == _searchRevision && IsLoaded) RefreshUi();
+    }
 
     private void TileSizeSlider_ValueChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
     {

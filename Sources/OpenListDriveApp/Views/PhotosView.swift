@@ -26,6 +26,7 @@ struct PhotosView: View {
 
     private var filteredAssets: [PhotoAsset] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty && mediaFilter == .all { return photoService.assets }
         return photoService.assets.filter { a in
             switch mediaFilter {
             case .all: break
@@ -45,21 +46,31 @@ struct PhotosView: View {
     private struct TimelineBucket: Identifiable {
         let id: String
         let title: String
-        let yearKey: String
-        let assets: [PhotoAsset]
+        var indices: [Int]
     }
 
-    private var timelineBuckets: [TimelineBucket] {
+    private func timelineBuckets(_ assets: [PhotoAsset]) -> [TimelineBucket] {
         let cal = Calendar.current
-        var order: [String] = []
-        var grouped: [String: (title: String, year: String, items: [PhotoAsset])] = [:]
-
-        for asset in filteredAssets {
-            let comps = cal.dateComponents([.year, .month, .day], from: asset.takenAt)
-            let y = comps.year ?? 1970
-            let m = comps.month ?? 1
-            let d = comps.day ?? 1
-            let yearStr = "\(y)"
+        let unit: Calendar.Component
+        switch granularity {
+        case .day: unit = .day
+        case .month: unit = .month
+        case .year: unit = .year
+        }
+        var result: [TimelineBucket] = []
+        var positions: [String: Int] = [:]
+        var previous: DateInterval?
+        var position = 0
+        for (i, asset) in assets.enumerated() {
+            // Consecutive shots share a calendar interval, even across DST.
+            let date = asset.takenAt
+            if let span = previous, date >= span.start && date < span.end {
+                result[position].indices.append(i)
+                continue
+            }
+            previous = cal.dateInterval(of: unit, for: date)
+            let comps = cal.dateComponents([.year, .month, .day], from: date)
+            let y = comps.year ?? 1970, m = comps.month ?? 1, d = comps.day ?? 1
             let key: String
             let title: String
             switch granularity {
@@ -70,21 +81,19 @@ struct PhotosView: View {
                 key = String(format: "%04d-%02d", y, m)
                 title = "\(y)年\(m)月"
             case .year:
-                key = yearStr
+                key = String(y)
                 title = "\(y)年"
             }
-            if grouped[key] == nil {
-                order.append(key)
-                grouped[key] = (title, yearStr, [asset])
+            if let existing = positions[key] {
+                position = existing
             } else {
-                grouped[key]?.items.append(asset)
+                position = result.count
+                positions[key] = position
+                result.append(TimelineBucket(id: key, title: title, indices: []))
             }
+            result[position].indices.append(i)
         }
-
-        return order.compactMap { k in
-            guard let g = grouped[k] else { return nil }
-            return TimelineBucket(id: k, title: g.title, yearKey: g.year, assets: g.items)
-        }
+        return result
     }
 
     private struct FolderGroup: Identifiable {
@@ -92,32 +101,29 @@ struct PhotosView: View {
         let title: String
         let path: String
         let cover: PhotoAsset?
-        let count: Int
-        let videoCount: Int
+        var count: Int
+        var videoCount: Int
     }
 
-    private var folderGroups: [FolderGroup] {
-        var byDir: [String: [PhotoAsset]] = [:]
-        for a in filteredAssets {
-            byDir[a.parentDir, default: []].append(a)
+    private func folderGroups(_ assets: [PhotoAsset]) -> [FolderGroup] {
+        var groups: [String: FolderGroup] = [:]
+        for a in assets {
+            let dir = a.parentDir
+            if groups[dir] == nil {
+                groups[dir] = FolderGroup(id: dir,
+                    title: dir == "/" ? "根目录" : OpenListPath.basename(of: dir),
+                    path: dir, cover: a, count: 0, videoCount: 0)
+            }
+            groups[dir]?.count += 1
+            if a.mediaType == .video { groups[dir]?.videoCount += 1 }
         }
-        return byDir.keys.sorted().map { dir in
-            let list = byDir[dir] ?? []
-            let vids = list.filter { $0.mediaType == .video }.count
-            return FolderGroup(
-                id: dir,
-                title: dir == "/" ? "根目录" : OpenListPath.basename(of: dir),
-                path: dir,
-                cover: list.first,
-                count: list.count,
-                videoCount: vids
-            )
-        }
+        return groups.values.sorted { $0.path < $1.path }
     }
 
     var body: some View {
+        let matches = filteredAssets
         VStack(spacing: 0) {
-            headerBar
+            headerBar(count: matches.count)
                 .padding(.horizontal, 18)
                 .padding(.top, 14)
                 .padding(.bottom, 10)
@@ -132,12 +138,12 @@ struct PhotosView: View {
 
             if photoService.sources.isEmpty {
                 emptyOnboardingView
-            } else if filteredAssets.isEmpty {
+            } else if matches.isEmpty {
                 emptyFilteredView
             } else if browseMode == .timeline {
-                timelineContent
+                timelineContent(matches)
             } else {
-                folderContent
+                folderContent(matches)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -152,7 +158,7 @@ struct PhotosView: View {
         }
         .sheet(isPresented: Binding(
             get: { lightboxIndex != nil },
-            set: { if !$0 { lightboxIndex = nil } }
+            set: { if !$0 { lightboxIndex = nil; lightboxList = [] } }
         )) {
             if let idx = lightboxIndex, !lightboxList.isEmpty {
                 PhotoLightboxSheet(
@@ -166,14 +172,14 @@ struct PhotosView: View {
 
     // MARK: - Top Header & Filters
 
-    private var headerBar: some View {
+    private func headerBar(count: Int) -> some View {
         VStack(spacing: 10) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 8) {
                         Text("时光相册")
                             .font(.title2.weight(.bold))
-                        StatusBadge("\(filteredAssets.count) 项", color: .accentColor)
+                        StatusBadge("\(count) 项", color: .accentColor)
                         if !photoService.sources.isEmpty {
                             Text("· \(photoService.sources.count) 个相册目录")
                                 .font(.caption)
@@ -244,22 +250,7 @@ struct PhotosView: View {
 
                 Spacer()
 
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                    TextField("搜索文件名、相机型号、年份、目录…", text: $searchQuery)
-                        .textFieldStyle(.plain)
-                    if !searchQuery.isEmpty {
-                        Button { searchQuery = "" } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .frame(width: 260)
-                .background(.quaternary.opacity(0.5), in: Capsule())
+                AlbumSearchField(query: $searchQuery)
             }
         }
     }
@@ -283,29 +274,30 @@ struct PhotosView: View {
 
     // MARK: - ① Timeline View with Right-Side Year Scrubber
 
-    private func photoRows(_ assets: [PhotoAsset], open: @escaping (PhotoAsset) -> Void) -> some View {
+    private func photoRows(_ assets: [PhotoAsset], indices: [Int]? = nil, open: @escaping (PhotoAsset) -> Void) -> some View {
         let density = max(1, Int((albumWidth / 172).rounded()))
-        let count = (assets.count + density - 1) / density
+        let size = indices?.count ?? assets.count
+        let count = (size + density - 1) / density
         return LazyVStack(alignment: .leading, spacing: 3) {
             ForEach(0..<count, id: \.self) { row in
                 let start = row * density
-                let items = Array(assets[start..<min(assets.count, start + density)])
+                let items = (start..<min(size, start + density)).map { assets[indices?[$0] ?? $0] }
                 PhotoStrip(items: items, width: albumWidth, density: density, coordinator: coordinator, open: open)
                     .id(items.first?.id)
             }
         }
     }
 
-    private var timelineContent: some View {
-        let buckets = timelineBuckets
+    private func timelineContent(_ matches: [PhotoAsset]) -> some View {
+        let buckets = timelineBuckets(matches)
         return ScrollViewReader { proxy in
             ZStack(alignment: .trailing) {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 18, pinnedViews: [.sectionHeaders]) {
                         ForEach(buckets) { bucket in
                             Section {
-                                photoRows(bucket.assets) { asset in
-                                    openLightbox(asset: asset, in: filteredAssets)
+                                photoRows(matches, indices: bucket.indices) { asset in
+                                    openLightbox(asset: asset, in: matches)
                                 }
                                 .padding(.horizontal, 18)
 
@@ -313,7 +305,7 @@ struct PhotosView: View {
                                 HStack(spacing: 8) {
                                     Text(bucket.title)
                                         .font(.headline.weight(.semibold))
-                                    Text("\(bucket.assets.count) 项")
+                                    Text("\(bucket.indices.count) 项")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                     Spacer()
@@ -341,7 +333,7 @@ struct PhotosView: View {
 
     // MARK: - ② Folder View with Cover Tiles & Drill-Down
 
-    private var folderContent: some View {
+    private func folderContent(_ matches: [PhotoAsset]) -> some View {
         VStack(spacing: 0) {
             if let dir = currentFolderDir {
                 HStack(spacing: 8) {
@@ -362,7 +354,7 @@ struct PhotosView: View {
                 .padding(.vertical, 8)
                 .background(.quaternary.opacity(0.25))
 
-                let items = filteredAssets.filter { $0.parentDir == dir }
+                let items = matches.filter { $0.parentDir == dir }
                 ScrollView {
                     photoRows(items) { asset in
                         openLightbox(asset: asset, in: items)
@@ -372,7 +364,7 @@ struct PhotosView: View {
             } else {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 210, maximum: 260), spacing: 14)], spacing: 14) {
-                        ForEach(folderGroups) { group in
+                        ForEach(folderGroups(matches)) { group in
                             Button {
                                 currentFolderDir = group.path
                             } label: {
@@ -471,6 +463,35 @@ struct PhotosView: View {
 
     private static func yearString(_ date: Date) -> String {
         String(Calendar.current.component(.year, from: date))
+    }
+}
+
+private struct AlbumSearchField: View {
+    @Binding var query: String
+    @ViewState private var draft = ""
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+            TextField("搜索文件名、相机型号、年份、目录…", text: $draft)
+                .textFieldStyle(.plain)
+            if !draft.isEmpty {
+                Button { draft = "" } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .frame(width: 260)
+        .background(.quaternary.opacity(0.5), in: Capsule())
+        .onAppear { draft = query }
+        .task(id: draft) {
+            if !draft.isEmpty { try? await Task.sleep(for: .milliseconds(160)) }
+            if !Task.isCancelled && query != draft { query = draft }
+        }
     }
 }
 
