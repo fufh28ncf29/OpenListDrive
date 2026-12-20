@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Diagnostics;
 using System.Globalization;
 using Microsoft.UI.Windowing;
@@ -35,6 +36,31 @@ public sealed partial class VideoPlayerWindow : Window
     private bool _isDraggingSeek;
     private bool _updatingSlider;
     private bool _isFullscreen;
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", ExactSpelling = true)]
+    private static extern nint SetWindowLongPtr(nint hwnd, int index, nint value);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(nint hwnd);
+
+    public void ShowForOwner()
+    {
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        if (App.MainAppWindow is { } owner)
+        {
+            // GWLP_HWNDPARENT establishes ownership, keeping playback above this app only.
+            SetWindowLongPtr(hwnd, -8, WinRT.Interop.WindowNative.GetWindowHandle(owner));
+            var parent = owner.AppWindow;
+            var area = DisplayArea.GetFromWindowId(parent.Id, DisplayAreaFallback.Primary).WorkArea;
+            int w = Math.Min(AppWindow.Size.Width, area.Width);
+            int h = Math.Min(AppWindow.Size.Height, area.Height);
+            int x = Math.Clamp(parent.Position.X + (parent.Size.Width - w) / 2, area.X, area.X + area.Width - w);
+            int y = Math.Clamp(parent.Position.Y + (parent.Size.Height - h) / 2, area.Y, area.Y + area.Height - h);
+            AppWindow.MoveAndResize(new Windows.Graphics.RectInt32(x, y, w, h));
+        }
+        Activate();
+        SetForegroundWindow(hwnd);
+    }
 
     public VideoPlayerWindow(
         OpenListClient client,

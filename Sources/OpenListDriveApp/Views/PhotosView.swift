@@ -12,6 +12,7 @@ import SwiftUI
 struct PhotosView: View {
     @Bindable var coordinator: AppCoordinator
 
+    @ViewState private var albumWidth: CGFloat = 800
     @ViewState private var browseMode: PhotoBrowseMode = .timeline
     @ViewState private var granularity: PhotoTimelineGranularity = .day
     @ViewState private var mediaFilter: PhotoMediaFilter = .all
@@ -140,6 +141,9 @@ struct PhotosView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+            albumWidth = max(1, width - 36)
+        }
         .task(id: coordinator.selectedSiteID) {
             await photoService.reload(siteID: coordinator.selectedSiteID)
         }
@@ -279,6 +283,19 @@ struct PhotosView: View {
 
     // MARK: - ① Timeline View with Right-Side Year Scrubber
 
+    private func photoRows(_ assets: [PhotoAsset], open: @escaping (PhotoAsset) -> Void) -> some View {
+        let density = max(1, Int((albumWidth / 172).rounded()))
+        let count = (assets.count + density - 1) / density
+        return LazyVStack(alignment: .leading, spacing: 3) {
+            ForEach(0..<count, id: \.self) { row in
+                let start = row * density
+                let items = Array(assets[start..<min(assets.count, start + density)])
+                PhotoStrip(items: items, width: albumWidth, density: density, coordinator: coordinator, open: open)
+                    .id(items.first?.id)
+            }
+        }
+    }
+
     private var timelineContent: some View {
         let buckets = timelineBuckets
         return ScrollViewReader { proxy in
@@ -287,21 +304,8 @@ struct PhotosView: View {
                     LazyVStack(alignment: .leading, spacing: 18, pinnedViews: [.sectionHeaders]) {
                         ForEach(buckets) { bucket in
                             Section {
-                                LazyVGrid(
-                                    columns: [GridItem(.adaptive(minimum: 150, maximum: 200), spacing: 10)],
-                                    spacing: 10
-                                ) {
-                                    ForEach(bucket.assets) { asset in
-                                        PhotoGridTile(
-                                            asset: asset,
-                                            photoService: photoService,
-                                            client: coordinator.activeOpenListClient(for: asset.siteID)
-                                        ) {
-                                            openLightbox(asset: asset, in: filteredAssets)
-                                        } onToggleFavorite: {
-                                            Task { await photoService.toggleFavorite(asset) }
-                                        }
-                                    }
+                                photoRows(bucket.assets) { asset in
+                                    openLightbox(asset: asset, in: filteredAssets)
                                 }
                                 .padding(.horizontal, 18)
 
@@ -360,18 +364,8 @@ struct PhotosView: View {
 
                 let items = filteredAssets.filter { $0.parentDir == dir }
                 ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 155, maximum: 205), spacing: 10)], spacing: 10) {
-                        ForEach(items) { asset in
-                            PhotoGridTile(
-                                asset: asset,
-                                photoService: photoService,
-                                client: coordinator.activeOpenListClient(for: asset.siteID)
-                            ) {
-                                openLightbox(asset: asset, in: items)
-                            } onToggleFavorite: {
-                                Task { await photoService.toggleFavorite(asset) }
-                            }
-                        }
+                    photoRows(items) { asset in
+                        openLightbox(asset: asset, in: items)
                     }
                     .padding(18)
                 }
@@ -482,10 +476,50 @@ struct PhotosView: View {
 
 // MARK: - Thumbnail Tile & Image Loader
 
+private struct PhotoStrip: View {
+    let items: [PhotoAsset]
+    let width: CGFloat
+    let density: Int
+    let coordinator: AppCoordinator
+    let open: (PhotoAsset) -> Void
+    @ViewState private var measured: [String: CGFloat] = [:]
+
+    private func aspect(_ asset: PhotoAsset) -> CGFloat {
+        let fallback = asset.width > 0 && asset.height > 0 ? CGFloat(asset.width) / CGFloat(asset.height) : 1
+        return min(2.5, max(0.42, measured[asset.thumbCacheKey] ?? fallback))
+    }
+
+    var body: some View {
+        let available = max(1, width - 3 * CGFloat(items.count - 1))
+        let fitted = available / max(0.1, items.map(aspect).reduce(0, +))
+        let height = items.count < density ? min(fitted, width * 1.28 / CGFloat(density)) : fitted
+        HStack(spacing: 3) {
+            ForEach(items) { asset in
+                PhotoGridTile(
+                    asset: asset,
+                    photoService: coordinator.photoLibrary,
+                    client: coordinator.activeOpenListClient(for: asset.siteID),
+                    onRatio: { ratio in
+                        if abs(ratio - 1) > 0.02 || asset.width == 0 {
+                            measured[asset.thumbCacheKey] = ratio
+                        }
+                    },
+                    onOpen: { open(asset) },
+                    onToggleFavorite: { Task { await coordinator.photoLibrary.toggleFavorite(asset) } }
+                )
+                .frame(width: height * aspect(asset), height: height)
+                .clipped()
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 private struct PhotoThumbImageView: View {
     let asset: PhotoAsset
     let photoService: PhotoLibraryService
     let client: OpenListClient?
+    var onRatio: ((CGFloat) -> Void)? = nil
     @ViewState private var image: NSImage?
 
     var body: some View {
@@ -502,10 +536,16 @@ private struct PhotoThumbImageView: View {
             }
         }
         .task(id: asset.thumbCacheKey) {
+            image = nil
             if let hit = photoService.cachedThumbnail(for: asset) {
                 image = hit
             } else {
-                image = await photoService.loadThumbnail(for: asset, client: client)
+                let thumb = await photoService.loadThumbnail(for: asset, client: client)
+                guard !Task.isCancelled else { return }
+                image = thumb
+            }
+            if let size = image?.size, size.width > 0, size.height > 0 {
+                onRatio?(size.width / size.height)
             }
         }
     }
@@ -515,14 +555,15 @@ private struct PhotoGridTile: View {
     let asset: PhotoAsset
     let photoService: PhotoLibraryService
     let client: OpenListClient?
+    let onRatio: (CGFloat) -> Void
     let onOpen: () -> Void
     let onToggleFavorite: () -> Void
     @ViewState private var hovering = false
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
-            PhotoThumbImageView(asset: asset, photoService: photoService, client: client)
-                .frame(minWidth: 150, maxWidth: .infinity, minHeight: 150, maxHeight: 150)
+            PhotoThumbImageView(asset: asset, photoService: photoService, client: client, onRatio: onRatio)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
 
             // Top-right Favorite & Media Type Badges
@@ -572,9 +613,9 @@ private struct PhotoGridTile: View {
                 .background(.linearGradient(colors: [.clear, .black.opacity(0.75)], startPoint: .top, endPoint: .bottom))
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
                 .strokeBorder(hovering ? Color.accentColor : Color.primary.opacity(0.08), lineWidth: hovering ? 2 : 0.7)
         }
         .contentShape(Rectangle())

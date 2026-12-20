@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Diagnostics;
 using OpenListDrive.Core.Models;
 using OpenListDrive.SDK;
@@ -122,12 +123,52 @@ internal static class CinemaPlayerLauncher
             psi.ArgumentList.Add("--");
             psi.ArgumentList.Add(streamUri.AbsoluteUri);
 
-            Process.Start(psi);
+            var previous = GetForegroundWindow();
+            var process = Process.Start(psi);
+            if (process == null) return false;
+            GetWindowThreadProcessId(previous, out uint foregroundPid);
+            if (foregroundPid == Environment.ProcessId)
+            {
+                AllowSetForegroundWindow((uint)process.Id);
+                _ = FocusOnStartupAsync(process, previous);
+            }
+            else process.Dispose();
             return true;
         }
         catch
         {
             return false;
+        }
+    }
+
+    [DllImport("user32.dll")]
+    private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(nint hwnd, out uint pid);
+    [DllImport("user32.dll")]
+    private static extern bool AllowSetForegroundWindow(uint pid);
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(nint hwnd);
+
+    private static async Task FocusOnStartupAsync(Process process, nint previous)
+    {
+        using (process)
+        {
+            try
+            {
+                for (int attempt = 0; attempt < 50; attempt++)
+                {
+                    await Task.Delay(100).ConfigureAwait(false);
+                    process.Refresh();
+                    if (process.HasExited || GetForegroundWindow() != previous) return;
+                    var window = process.MainWindowHandle;
+                    if (window == 0) continue;
+                    SetForegroundWindow(window);
+                    return;
+                }
+            }
+            catch (InvalidOperationException) { } // Closed before the window appeared.
+            catch (System.ComponentModel.Win32Exception) { }
         }
     }
 }

@@ -643,7 +643,7 @@ public sealed partial class FileBrowserPage : Page
             if (!CinemaPlayerLauncher.TryLaunchMpv(streamUri, tile.Item.Name, subs))
             {
                 var win = new VideoPlayerWindow(client, tile.Item, _coordinator.DirectoryItems, item => _ = DownloadItemsAsync([item]));
-                win.Activate();
+                win.ShowForOwner();
             }
         }
         catch (Exception ex)
@@ -693,7 +693,7 @@ public sealed partial class FileBrowserPage : Page
                 }
 
                 var playerWindow = new VideoPlayerWindow(client, tile.Item, _coordinator.DirectoryItems, item => _ = DownloadItemsAsync([item]));
-                playerWindow.Activate();
+                playerWindow.ShowForOwner();
                 return;
             }
         }

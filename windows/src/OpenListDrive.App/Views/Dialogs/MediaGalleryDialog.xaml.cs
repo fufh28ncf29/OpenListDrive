@@ -24,7 +24,34 @@ public sealed partial class MediaGalleryDialog : ContentDialog
         _images = images;
         _currentIndex = Math.Clamp(initialIndex, 0, Math.Max(0, images.Count - 1));
         InitializeComponent();
-        Loaded += (_, _) => _ = LoadCurrentAsync();
+        Opened += (_, _) =>
+        {
+            ResizeGallery(XamlRoot, null);
+            XamlRoot.Changed += ResizeGallery;
+            _ = LoadCurrentAsync();
+        };
+        Closed += (_, _) =>
+        {
+            XamlRoot.Changed -= ResizeGallery;
+            _loadCts?.Cancel();
+        };
+    }
+
+    private void CloseGallery(object sender, RoutedEventArgs e) => Hide();
+
+    private void ResizeGallery(XamlRoot root, XamlRootChangedEventArgs? args)
+    {
+        GalleryBody.Width = Math.Clamp(root.Size.Width - 112, 1, 1120);
+        GalleryBody.Height = Math.Clamp(root.Size.Height - 180, 1, 710);
+    }
+
+    private void FitPhoto(object sender, SizeChangedEventArgs e)
+    {
+        // A zoomable scroll viewer measures its child with unbounded space.
+        if (PreviewImage == null || e.NewSize.Width <= 0 || e.NewSize.Height <= 0) return;
+        PreviewImage.Width = Math.Floor(e.NewSize.Width);
+        PreviewImage.Height = Math.Floor(e.NewSize.Height);
+        ImageZoomViewer.ChangeView(0, 0, 1f, true);
     }
 
     private void PrevButton_Click(object sender, RoutedEventArgs e) => Step(-1);
@@ -46,7 +73,7 @@ public sealed partial class MediaGalleryDialog : ContentDialog
         => ImageZoomViewer.ChangeView(0, 0, 1.0f);
 
     private void ImageZoomViewer_ViewChanged(object sender, ScrollViewerViewChangedEventArgs e)
-        => ZoomResetBtn.Content = $"{Math.Round(ImageZoomViewer.ZoomFactor * 100)}%";
+        => ZoomResetBtn.Content = ImageZoomViewer.ZoomFactor <= 1.001f ? "适应" : $"{Math.Round(ImageZoomViewer.ZoomFactor * 100)}%";
 
     private void ImageZoomViewer_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
     {
@@ -100,12 +127,12 @@ public sealed partial class MediaGalleryDialog : ContentDialog
         var item = _images[_currentIndex];
         FileNameText.Text = item.Name;
         CounterText.Text = $"{_currentIndex + 1} / {_images.Count}";
-        MetaInfoText.Text = $"{UiHelpers.FormatBytes(item.Size)}  •  {item.Path}  •  双击或滚轮缩放";
+        MetaInfoText.Text = $"{UiHelpers.FormatBytes(item.Size)}  •  {item.Path}  •  双击或 Ctrl + 滚轮缩放";
         PrevButton.IsEnabled = _images.Count > 1;
         NextButton.IsEnabled = _images.Count > 1;
 
         ImageZoomViewer.ChangeView(0, 0, 1.0f, true);
-        ZoomResetBtn.Content = "100%";
+        ZoomResetBtn.Content = "适应";
 
         PreviewImage.Source = null;
         ErrorText.Visibility = Visibility.Collapsed;
@@ -123,17 +150,21 @@ public sealed partial class MediaGalleryDialog : ContentDialog
             resp.EnsureSuccessStatusCode();
             var bytes = await resp.Content.ReadAsByteArrayAsync(ct);
             if (ct.IsCancellationRequested) return;
-            PreviewImage.Source = await UiHelpers.CreateBitmapFromBytesAsync(bytes);
+            var bitmap = await UiHelpers.CreateBitmapFromBytesAsync(bytes);
+            if (ct.IsCancellationRequested) return;
+            PreviewImage.Source = bitmap;
+            ImageZoomViewer.ChangeView(0, 0, 1f, true);
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex)
         {
+            if (ct.IsCancellationRequested) return;
             ErrorText.Text = $"无法加载图片：{ex.Message}";
             ErrorText.Visibility = Visibility.Visible;
         }
         finally
         {
-            LoadingRing.IsActive = false;
+            if (!ct.IsCancellationRequested) LoadingRing.IsActive = false;
         }
     }
 }

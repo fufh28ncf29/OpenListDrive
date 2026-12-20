@@ -21,11 +21,23 @@ public sealed class PhotoTileViewModel : INotifyPropertyChanged
     public Visibility VideoBadgeVisibility => (Asset.IsVideo || Asset.IsLivePhoto) ? Visibility.Visible : Visibility.Collapsed;
     public Visibility FavoriteVisibility => Asset.IsFavorite ? Visibility.Visible : Visibility.Collapsed;
 
-    private double _tileSize;
-    public double TileSize
+    public double TileWidth { get; private set; }
+    public double TileHeight { get; private set; }
+    public double Aspect
     {
-        get => _tileSize;
-        set { _tileSize = value; OnPropertyChanged(); }
+        get
+        {
+            var ratio = ThumbnailSource is { PixelWidth: > 0, PixelHeight: > 0 } image
+                ? (double)image.PixelWidth / image.PixelHeight
+                : Asset.PixelWidth > 0 && Asset.PixelHeight > 0 ? (double)Asset.PixelWidth / Asset.PixelHeight : 1;
+            return Math.Clamp(ratio, 0.42, 2.5);
+        }
+    }
+
+    public void Resize(double width, double height)
+    {
+        if (TileWidth != width) { TileWidth = width; OnPropertyChanged(nameof(TileWidth)); }
+        if (TileHeight != height) { TileHeight = height; OnPropertyChanged(nameof(TileHeight)); }
     }
 
     private BitmapImage? _thumbnailSource;
@@ -35,15 +47,34 @@ public sealed class PhotoTileViewModel : INotifyPropertyChanged
         set { _thumbnailSource = value; OnPropertyChanged(); }
     }
 
+    public int Position { get; init; }
     public bool LoadRequested { get; set; }
     public event PropertyChangedEventHandler? PropertyChanged;
     private void OnPropertyChanged([CallerMemberName] string? n = null) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(n));
 
-    public PhotoTileViewModel(PhotoAssetItem asset, string dateTag, double tileSize)
+    public PhotoTileViewModel(PhotoAssetItem asset, string dateTag)
     {
         Asset = asset;
         DateTag = dateTag;
-        _tileSize = tileSize;
+    }
+}
+
+public sealed class AlbumRow(PhotoTileViewModel[] tiles)
+{
+    public PhotoTileViewModel[] Tiles { get; } = tiles;
+
+    public void Layout(double width, int density)
+    {
+        double available = Math.Max(1, width - (Tiles.Length - 1) * 3);
+        double height = available / Tiles.Sum(t => t.Aspect);
+        if (Tiles.Length < density) height = Math.Min(height, 1.28 * width / density);
+        double x = 0;
+        foreach (var tile in Tiles)
+        {
+            double next = x + height * tile.Aspect;
+            tile.Resize(Math.Floor(next) - Math.Floor(x), Math.Max(1, Math.Floor(height)));
+            x = next;
+        }
     }
 }
 
@@ -77,6 +108,9 @@ public sealed partial class PhotosPage : Page
 {
     private readonly AppCoordinator _coordinator = App.Coordinator;
     private List<PhotoTileViewModel> _tiles = [];
+    private AlbumRow[] _rows = [];
+    private int _density = 1;
+    private double _albumWidth;
     private List<PhotoAssetItem> _lightboxItems = [];
     private int _lightboxIndex = -1;
     private string? _selectedFolder;
@@ -146,7 +180,7 @@ public sealed partial class PhotosPage : Page
         DatePill.Margin = new Thickness(0, top + 16, 62, 0);
         var index = (int)Math.Round(_dateRatio * (_tiles.Count - 1));
         DateLabel.Text = _tiles[index].Asset.TakenAt.ToLocalTime().ToString("yyyy年M月");
-        if (_draggingDate) PhotosGridView.ScrollIntoView(_tiles[index], ScrollIntoViewAlignment.Leading);
+        if (_draggingDate && index / _density < _rows.Length) PhotosGridView.ScrollIntoView(_rows[index / _density], ScrollIntoViewAlignment.Leading);
     }
 
     private void DateDragStart(object sender, ManipulationStartedRoutedEventArgs e)
@@ -249,7 +283,6 @@ public sealed partial class PhotosPage : Page
         FoldersGridView.Visibility = Visibility.Collapsed;
         PhotosGridView.Visibility = Visibility.Visible;
 
-        var tileSize = TileSizeSlider.Value;
         var prevThumbs = _tiles.Where(t => t.ThumbnailSource is not null)
             .GroupBy(t => t.Asset.Id)
             .ToDictionary(g => g.Key, g => g.First().ThumbnailSource!);
@@ -258,7 +291,7 @@ public sealed partial class PhotosPage : Page
         _thumbCts = new CancellationTokenSource();
 
         string? previousTag = null;
-        _tiles = filtered.OrderByDescending(a => a.TakenAt).Select(a =>
+        _tiles = filtered.OrderByDescending(a => a.TakenAt).Select((a, index) =>
         {
             string tag = granularity switch
             {
@@ -266,7 +299,7 @@ public sealed partial class PhotosPage : Page
                 2 => a.TakenAt.ToLocalTime().ToString("yyyy"),
                 _ => a.TakenAt.ToLocalTime().ToString("yyyy-MM-dd")
             };
-            var vm = new PhotoTileViewModel(a, previousTag == tag ? "" : tag, tileSize);
+            var vm = new PhotoTileViewModel(a, previousTag == tag ? "" : tag) { Position = index };
             previousTag = tag;
             if (prevThumbs.TryGetValue(a.Id, out var bmp))
             {
@@ -276,7 +309,7 @@ public sealed partial class PhotosPage : Page
             return vm;
         }).ToList();
 
-        PhotosGridView.ItemsSource = _tiles;
+        LayoutAlbum(true);
         DateRail.Visibility = mode == 0 && _tiles.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
         DispatcherQueue.TryEnqueue(BindDateScroll);
     }
@@ -297,7 +330,12 @@ public sealed partial class PhotosPage : Page
 
     private void PhotosGridView_ContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
     {
-        if (args.InRecycleQueue || args.Item is not PhotoTileViewModel vm) return;
+        if (args.InRecycleQueue || args.Item is not AlbumRow row) return;
+        foreach (var vm in row.Tiles) RequestThumbnail(vm);
+    }
+
+    private void RequestThumbnail(PhotoTileViewModel vm)
+    {
         if (vm.LoadRequested || vm.ThumbnailSource is not null) return;
         var client = _coordinator.GetClient(vm.Asset.SiteId);
         if (client is null) return;
@@ -315,7 +353,15 @@ public sealed partial class PhotosPage : Page
                 DispatcherQueue.TryEnqueue(async () =>
                 {
                     if (ct.IsCancellationRequested) return;
-                    vm.ThumbnailSource = await UiHelpers.CreateBitmapFromBytesAsync(bytes, decodePixelWidth: 320);
+                    try
+                    {
+                        var bitmap = await UiHelpers.CreateBitmapFromBytesAsync(bytes, decodePixelWidth: 320);
+                        if (ct.IsCancellationRequested) return;
+                        vm.ThumbnailSource = bitmap;
+                        int row = vm.Position / _density;
+                        if (row < _rows.Length) _rows[row].Layout(_albumWidth, _density);
+                    }
+                    catch { vm.LoadRequested = false; }
                 });
             }
             catch { }
@@ -333,7 +379,28 @@ public sealed partial class PhotosPage : Page
 
     private void TileSizeSlider_ValueChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
     {
-        foreach (var t in _tiles) t.TileSize = e.NewValue;
+        LayoutAlbum(false);
+    }
+
+    private void AlbumSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (e.NewSize.Width != e.PreviousSize.Width) LayoutAlbum(false);
+    }
+
+    private void LayoutAlbum(bool reset)
+    {
+        if (PhotosGridView == null || TileSizeSlider == null) return;
+        _albumWidth = Math.Max(1, Math.Floor(PhotosGridView.ActualWidth) - 16);
+        int density = Math.Max(1, (int)Math.Round(_albumWidth / Math.Max(1, TileSizeSlider.Value)));
+        int anchor = Math.Max(0, (PhotosGridView.ItemsPanelRoot as ItemsStackPanel)?.FirstVisibleIndex ?? 0) * _density;
+        bool regroup = reset || density != _density;
+        _density = density;
+        if (regroup) _rows = _tiles.Chunk(density).Select(chunk => new AlbumRow(chunk)).ToArray();
+        foreach (var row in _rows) row.Layout(_albumWidth, density);
+        if (!regroup) return;
+        PhotosGridView.ItemsSource = _rows;
+        if (!reset && anchor > 0 && anchor / density < _rows.Length)
+            PhotosGridView.ScrollIntoView(_rows[anchor / density], ScrollIntoViewAlignment.Leading);
     }
 
     private void BackFolder_Click(object sender, RoutedEventArgs e)
@@ -433,9 +500,9 @@ public sealed partial class PhotosPage : Page
 
     // MARK: - Lightbox Overlay (Zoomable Image + EXIF Inspector + Instant Video Player)
 
-    private void PhotosGridView_ItemClick(object sender, ItemClickEventArgs e)
+    private void PhotosGridView_ItemClick(object sender, RoutedEventArgs e)
     {
-        if (e.ClickedItem is not PhotoTileViewModel vm) return;
+        if ((sender as FrameworkElement)?.DataContext is not PhotoTileViewModel vm) return;
         _lightboxItems = _tiles.Select(t => t.Asset).ToList();
         _lightboxIndex = _lightboxItems.FindIndex(a => a.Id == vm.Asset.Id);
         if (_lightboxIndex < 0) return;
@@ -462,7 +529,7 @@ public sealed partial class PhotosPage : Page
             var uri = _coordinator.MediaStreamProxy.RegisterPlaybackUri(client, remote);
             if (CinemaPlayerLauncher.TryLaunchMpv(uri, remote.Name)) return;
         }
-        new VideoPlayerWindow(client, remote, onDownloadRequested: item => _ = DownloadPhotoAsync(asset)).Activate();
+        new VideoPlayerWindow(client, remote, onDownloadRequested: item => _ = DownloadPhotoAsync(asset)).ShowForOwner();
     }
 
     private async Task LoadLightboxCurrentAsync()
