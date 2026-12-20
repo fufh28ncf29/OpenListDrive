@@ -60,6 +60,10 @@ private fun CompatiblePlayer(drive: Drive, entry: Entry, close: () -> Unit, nati
         media.release()
         player.setEventListener { event ->
             when (event.type) {
+                MediaPlayer.Event.TimeChanged -> if (event.timeChanged > 500 && layout.contentDescription == null) {
+                    layout.contentDescription = "VLC 视频播放中"
+                    layout.importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                }
                 MediaPlayer.Event.Playing -> { playing = true; ended = false; failed = false }
                 MediaPlayer.Event.Paused -> { playing = false; visible = true }
                 MediaPlayer.Event.EndReached -> { ended = true; playing = false; visible = true }

@@ -130,6 +130,54 @@ class DeviceTest {
         fail(last)
     }
 
+    private fun hasPlayingSurface(view: View): Boolean {
+        if (view.contentDescription == "VLC 视频播放中") return true
+        if (view is ViewGroup) for (i in 0 until view.childCount) if (hasPlayingSurface(view.getChildAt(i))) return true
+        return false
+    }
+
+    private fun waitForVlc() {
+        repeat(150) {
+            var advanced = false
+            instrumentation.runOnMainSync {
+                val player = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+                    .filterIsInstance<PlaybackActivity>().firstOrNull()
+                advanced = player != null && hasPlayingSurface(player.window.decorView)
+            }
+            if (advanced) return
+            Thread.sleep(200)
+        }
+        fail("VLC did not advance MKV")
+    }
+
+    private fun waitForFilePage() {
+        repeat(100) {
+            var ready = false
+            instrumentation.runOnMainSync {
+                val activity = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+                    .filterIsInstance<MainActivity>().firstOrNull()
+                val decor = activity?.window?.decorView
+                ready = decor != null && decor.hasWindowFocus() && decor.height > decor.width
+            }
+            if (ready && device.hasObject(By.textContains("other.mkv"))) {
+                device.waitForIdle(1200)
+                instrumentation.waitForIdleSync()
+                return
+            }
+            Thread.sleep(180)
+        }
+        fail("drive not focused in portrait")
+    }
+
+    private fun openPlayback(text: String) {
+        repeat(3) {
+            waitForFilePage()
+            device.findObject(By.textContains(text))?.click()
+            if (device.wait(Until.gone(By.textContains("Fixture")), 3500)) return
+        }
+        fail("file card did not open: $text")
+    }
+
     @Test fun playAndScan() {
         // Only run in a disposable emulator with a new app installation.
         check(android.os.Build.FINGERPRINT.contains("generic") || android.os.Build.MODEL.contains("sdk") || android.os.Build.HARDWARE == "ranchu")
@@ -145,20 +193,28 @@ class DeviceTest {
             device.setOrientationNatural()
             ActivityScenario.launch(MainActivity::class.java).use {
               try {
-                device.wait(Until.findObject(By.textContains("demo.mp4")), 20000)?.click() ?: fail("root listing absent")
+                openPlayback("demo.mp4")
                 device.wait(Until.findObject(By.desc("横屏全屏")), 20000)?.click() ?: fail("fullscreen control absent")
                 checkFullscreen()
                 device.wait(Until.findObject(By.desc("关闭")),5000)?.click() ?: device.pressBack()
-                device.wait(Until.findObject(By.textContains("other.mkv")), 20000)?.click() ?: fail("MKV absent")
-                assertTrue("VLC did not advance MKV", device.wait(Until.hasObject(By.text(java.util.regex.Pattern.compile("00:0[1-9]"))), 30000))
+                openPlayback("other.mkv")
+                waitForVlc()
                 android.util.Log.i("DriveCheck","MKV advanced on VLC")
                 device.wait(Until.findObject(By.desc("关闭")),5000)?.click() ?: device.pressBack()
-                (device.wait(Until.findObject(By.descContains("时光")), 6000) ?: device.wait(Until.findObject(By.textContains("时光")), 6000))?.click() ?: fail("album tab absent")
-                assertTrue("requests=${requests.get()}", device.wait(Until.hasObject(By.textContains("索引完成 · 187 项")), 60000))
+                waitForFilePage()
+                for (attempt in 1..3) {
+                    val tab = device.findObject(By.descContains("时光")) ?: device.findObject(By.textContains("时光"))
+                    tab?.click()
+                    if (device.wait(Until.hasObject(By.text("时光相册")), 3000)) break
+                }
+                val finished = device.wait(Until.hasObject(By.textContains("索引完成 · 187 项")), 45000)
+                assertTrue("requests=${requests.get()}", finished)
                 assertEquals(41, requests.get())
                 android.util.Log.i("DriveCheck", "Read 41 pages, 187 images in actual album UI")
-                device.wait(Until.findObject(By.desc("photo-0.jpg")), 10000)?.click() ?: fail("no album preview")
+                device.waitForIdle(1200)
+                device.wait(Until.findObject(By.descContains("photo-0.jpg")), 10000)?.click() ?: fail("no album preview")
                 assertTrue(device.wait(Until.hasObject(By.textContains(" / 187")), 8000))
+                device.waitForIdle(1200)
                 val w = device.displayWidth
                 val y = device.displayHeight / 2
                 device.swipe(w * 9 / 10, y, w / 10, y, 20)
