@@ -150,6 +150,30 @@ class DeviceTest {
         fail("VLC did not advance MKV")
     }
 
+    // A fresh emulator may show the Android full-screen tutorial over the app.
+    private fun dismissTutorial() {
+        if (device.hasObject(By.textContains("Viewing full screen"))) {
+            device.findObject(By.text(java.util.regex.Pattern.compile("(?i)got it")))?.click()
+            device.waitForIdle(1000)
+        }
+    }
+
+    private fun leavePlayback() {
+        repeat(6) {
+            dismissTutorial()
+            var stillPlaying = false
+            instrumentation.runOnMainSync {
+                stillPlaying = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+                    .any { it is PlaybackActivity }
+            }
+            if (!stillPlaying) return
+            device.pressBack()
+            device.waitForIdle(1200)
+            Thread.sleep(450)
+        }
+        fail("playback did not close")
+    }
+
     private fun waitForFilePage() {
         repeat(100) {
             var ready = false
@@ -196,11 +220,11 @@ class DeviceTest {
                 openPlayback("demo.mp4")
                 device.wait(Until.findObject(By.desc("横屏全屏")), 20000)?.click() ?: fail("fullscreen control absent")
                 checkFullscreen()
-                device.wait(Until.findObject(By.desc("关闭")),5000)?.click() ?: device.pressBack()
+                leavePlayback()
                 openPlayback("other.mkv")
                 waitForVlc()
                 android.util.Log.i("DriveCheck","MKV advanced on VLC")
-                device.wait(Until.findObject(By.desc("关闭")),5000)?.click() ?: device.pressBack()
+                leavePlayback()
                 waitForFilePage()
                 for (attempt in 1..3) {
                     val tab = device.findObject(By.descContains("时光")) ?: device.findObject(By.textContains("时光"))
@@ -217,8 +241,10 @@ class DeviceTest {
                 device.waitForIdle(1200)
                 val w = device.displayWidth
                 val y = device.displayHeight / 2
+                dismissTutorial()
                 device.swipe(w * 9 / 10, y, w / 10, y, 20)
-                assertTrue("swipe failed", device.wait(Until.hasObject(By.text("2 / 187")), 5000))
+                assertTrue("swipe failed", device.wait(Until.hasObject(By.text("2 / 187")), 10000))
+                android.util.Log.i("DriveCheck", "Horizontal swipe reached 2 / 187")
                 device.pressBack()
               } catch (error: Throwable) {
                 val xml = ByteArrayOutputStream()

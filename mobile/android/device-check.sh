@@ -3,6 +3,8 @@ set -euo pipefail
 adb shell getprop ro.product.cpu.abilist
 adb shell input keyevent KEYCODE_WAKEUP
 adb shell wm dismiss-keyguard
+# Test emulator only. The one-time tutorial steals focus from the test activity.
+adb shell settings put secure immersive_mode_confirmations confirmed
 adb shell cmd overlay list | grep 'cutout.emulation' || true
 if adb shell cmd overlay list | grep -q 'com.android.internal.display.cutout.emulation.hole'; then
   adb shell cmd overlay enable --user 0 com.android.internal.display.cutout.emulation.hole
