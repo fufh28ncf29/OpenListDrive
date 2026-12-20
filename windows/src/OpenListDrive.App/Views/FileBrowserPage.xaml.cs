@@ -542,7 +542,7 @@ public sealed partial class FileBrowserPage : Page
         }
         MediaSidecarGeneratorService.Shared.GenerateForSingleVideo(
             site, _coordinator.CurrentPath, tile.Item, client, _coordinator.Database,
-            _ => DispatcherQueue.TryEnqueue(() => _ = _coordinator.LoadDirectoryAsync(_coordinator.CurrentPath, recordHistory: false, refresh: true)));
+            updatedDir => DispatcherQueue.TryEnqueue(() => _ = _coordinator.LoadDirectoryAsync(_coordinator.CurrentPath, recordHistory: false, refresh: true)));
     }
 
     private void SidecarAutoCheck_Changed(object sender, RoutedEventArgs e)
