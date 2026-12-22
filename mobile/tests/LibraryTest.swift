@@ -9,6 +9,11 @@ import Foundation
 
         let entry = make("IMG_20231215_123456.HEIC")
         precondition(entry.day == "2023-12-15")
+        let motion = make("img_20231215_123456.MOV", size: 22*1024*1024)
+        precondition(motion.liveMotion && entry.photo && entry.stem == motion.stem)
+        var foreignMotion = motion
+        foreignMotion.folder = "/other"
+        precondition(entry.stem != foreignMotion.stem)
         let url = entry.proxy(base)
         precondition(url.path == "/p" + entry.id && url.absoluteString.contains("a%2B:b"))
 
@@ -21,6 +26,16 @@ import Foundation
         }
 
         let matches = (0..<101).map { make("image-\($0).jpg") }
+        let later = [make("000", true), make("aaa.jpg")]
+        for option in FileSortOption.allCases {
+            for desc in [true, false] {
+                let ordered = MobileSidecarAnalysis.ordered(matches + later, visible: matches + later,
+                    ends: [101,103], by: option, descending: desc)
+                precondition(Array(ordered.prefix(101)) == MobileSidecarAnalysis.sort(matches, by: option, descending: desc))
+                precondition(Array(ordered.suffix(2)) == later)
+            }
+        }
+        print("Stable file pagination in both sort directions passed")
         let firstPage = SearchResults(previous: [], page: 1, received: Array(matches.prefix(100)), total: 101)
         precondition(firstPage.nextPage == 2 && firstPage.items.count == 100)
         let lastPage = SearchResults(previous: firstPage.items, page: 2, received: Array(matches.suffix(2)), total: 101)

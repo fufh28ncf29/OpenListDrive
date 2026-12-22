@@ -27,6 +27,7 @@ struct FileBrowserView: View {
     @AppStorage("allowFullThumb") private var allowFullThumb: Bool = true
 
     @State private var rawEntries: [Entry] = []
+    @State private var pageEnds: [Int] = []
     @State private var total = 0
     @State private var nextPage = 1
     @State private var isLoading = false
@@ -92,7 +93,11 @@ struct FileBrowserView: View {
             let q = searchText.lowercased()
             filtered = base.filter { $0.name.lowercased().contains(q) }
         }
-        return MobileSidecarAnalysis.sort(filtered, by: sortOption, descending: sortDescending)
+        if serverSearchResults != nil {
+            return MobileSidecarAnalysis.sort(filtered, by: sortOption, descending: sortDescending)
+        }
+        return MobileSidecarAnalysis.ordered(rawEntries, visible: filtered, ends: pageEnds,
+                                              by: sortOption, descending: sortDescending)
     }
 
     private var folderTitle: String {
@@ -261,6 +266,7 @@ struct FileBrowserView: View {
                         Section("排序方式") {
                             ForEach(FileSortOption.allCases) { opt in
                                 Button {
+                                    pageEnds = [rawEntries.count]
                                     if sortOption == opt {
                                         sortDescending.toggle()
                                     } else {
@@ -726,6 +732,12 @@ struct FileBrowserView: View {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
+    private func invalidate(_ parents: [String], names: [String]) async {
+        let folders = Set(rawEntries.filter(\.is_dir).map(\.name)).intersection(names)
+        let children = parents.flatMap { parent in folders.map { (parent == "/" ? "" : parent) + "/" + $0 } }
+        await MobileDatabase.shared.invalidateDirectories(siteID: drive.siteID, parents: parents, children: children)
+    }
+
     private func executeTransfer(mode: BatchTransferMode, names: [String], dstDir: String) {
         guard dstDir != path else {
             showToast("目标目录与当前目录相同")
@@ -739,6 +751,7 @@ struct FileBrowserView: View {
                 } else {
                     try await drive.move(srcDir: path, dstDir: dstDir, names: names)
                 }
+                await invalidate(mode == .move ? [path, dstDir] : [dstDir], names: names)
                 await MainActor.run {
                     isMutating = false
                     isSelecting = false
@@ -763,6 +776,7 @@ struct FileBrowserView: View {
         Task {
             do {
                 try await drive.remove(dir: path, names: names)
+                await invalidate([path], names: names)
                 await MainActor.run {
                     isMutating = false
                     isSelecting = false
@@ -782,6 +796,7 @@ struct FileBrowserView: View {
     private func initialLoad() async {
         if let cached = await MobileDatabase.shared.cachedListing(siteID: drive.siteID, path: path) {
             rawEntries = cached.entries
+            pageEnds = cached.pageEnds.last == rawEntries.count ? cached.pageEnds : [rawEntries.count]
             total = cached.total
             nextPage = cached.nextPage
             if cached.fresh && path != "/" { return }
@@ -797,15 +812,23 @@ struct FileBrowserView: View {
         do {
             let page = try await drive.list(path, page: targetPage, refresh: refresh)
             let items = page.content ?? []
+            try Task.checkCancellation()
+            var seen = refresh ? Set<String>() : Set(rawEntries.map(\.id))
+            let added = items.filter { seen.insert($0.id).inserted }
             if refresh {
-                rawEntries = items
+                rawEntries = added
+                pageEnds = [added.count]
             } else {
-                let existing = Set(rawEntries.map(\.id))
-                rawEntries.append(contentsOf: items.filter { !existing.contains($0.id) })
+                guard !added.isEmpty else {
+                    total = rawEntries.count
+                    throw DriveError("服务端未返回新项目，请刷新目录")
+                }
+                rawEntries.append(contentsOf: added)
+                pageEnds.append(rawEntries.count)
             }
             total = page.total
             nextPage = targetPage + 1
-            await MobileDatabase.shared.saveDirectory(siteID: drive.siteID, path: path, entries: rawEntries, total: total, nextPage: nextPage)
+            await MobileDatabase.shared.saveDirectory(siteID: drive.siteID, path: path, entries: rawEntries, total: total, nextPage: nextPage, pageEnds: pageEnds)
         } catch {
             if !Task.isCancelled {
                 MobileDiagnostics.shared.error("Files", "List failed for \(path): \(error.localizedDescription)")
@@ -845,8 +868,13 @@ struct FileBrowserView: View {
         }
         if entry.photo {
             let folderPhotos = displayedEntries.filter { !$0.is_dir && $0.photo }
+            var motion: [String: Entry] = [:]
+            for candidate in activeSourceEntries + rawEntries where candidate.liveMotion {
+                motion[candidate.stem] = candidate
+            }
             let records = folderPhotos.map { e in
-                PhotoAssetRecord(
+                let mov = motion[e.stem]
+                return PhotoAssetRecord(
                     id: "\(drive.siteID)::\(e.id)",
                     siteID: drive.siteID,
                     sourcePath: path,
@@ -855,13 +883,13 @@ struct FileBrowserView: View {
                     name: e.name,
                     size: e.size,
                     isVideo: false,
-                    isLivePhoto: false,
+                    isLivePhoto: mov != nil,
                     takenAt: e.bestCaptureDate,
                     modified: e.modified,
                     sign: e.sign,
                     thumb: e.thumb,
-                    pairedVideoPath: nil,
-                    pairedVideoSign: nil,
+                    pairedVideoPath: mov?.id,
+                    pairedVideoSign: mov?.sign,
                     isFavorite: false,
                     exif: ExifInfo()
                 )
@@ -939,6 +967,7 @@ struct FileBrowserView: View {
                     MobileDiagnostics.shared.error("Upload", "Failed uploading \(url.lastPathComponent): \(error.localizedDescription)")
                 }
             }
+            if ok > 0 { await invalidate([path], names: []) }
             await MainActor.run {
                 uploadStatusText = nil
                 if ok > 0 {

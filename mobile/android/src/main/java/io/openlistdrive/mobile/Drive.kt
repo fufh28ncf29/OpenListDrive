@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -13,6 +14,8 @@ import androidx.core.content.FileProvider
 import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import okhttp3.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -168,9 +171,25 @@ object SiteStore {
     private const val KEY_SITES = "sites_json"
     private const val KEY_ACTIVE = "active_site_id"
 
+    private const val SEALED_SITES = "sites_encrypted_v1"
+    private const val SITE_KEY = "io.openlistdrive.sites.v1"
+
+    private fun decrypt(value: String): String {
+        val data = java.util.Base64.getDecoder().decode(value)
+        require(data.size >= 28)
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(javax.crypto.Cipher.DECRYPT_MODE, keystoreKey(SITE_KEY),
+            javax.crypto.spec.GCMParameterSpec(128, data, 0, 12))
+        cipher.updateAAD(SEALED_SITES.toByteArray())
+        return cipher.doFinal(data, 12, data.size - 12).decodeToString()
+    }
+
     fun loadSites(context: Context): List<SiteConfig> {
-        val raw = context.getSharedPreferences(PREFS, 0).getString(KEY_SITES, null) ?: return listOf(SiteConfig.localDefault)
+        val prefs = context.getSharedPreferences(PREFS, 0)
+        val encryptedSites = prefs.getString(SEALED_SITES, null)
         return runCatching {
+            val raw = if (encryptedSites != null) decrypt(encryptedSites) else prefs.getString(KEY_SITES, null)
+                ?: return listOf(SiteConfig.localDefault)
             val arr = JSONArray(raw)
             buildList {
                 for (i in 0 until arr.length()) {
@@ -185,8 +204,11 @@ object SiteStore {
                         token = o.optString("token", "")
                     ))
                 }
-            }.ifEmpty { listOf(SiteConfig.localDefault) }
-        }.getOrDefault(listOf(SiteConfig.localDefault))
+            }.ifEmpty { listOf(SiteConfig.localDefault) }.also {
+                if (encryptedSites == null && arr.length() > 0) saveSites(context, it)
+            }
+        }.onFailure { Diagnostics.warn("Sites", "Protected site configuration unavailable") }
+            .getOrDefault(listOf(SiteConfig.localDefault))
     }
 
     fun saveSites(context: Context, sites: List<SiteConfig>) {
@@ -198,7 +220,18 @@ object SiteStore {
                 put("password", s.password); put("token", s.token)
             })
         }
-        context.getSharedPreferences(PREFS, 0).edit().putString(KEY_SITES, arr.toString()).apply()
+        runCatching {
+            val prefs = context.getSharedPreferences(PREFS, 0)
+            // Do not overwrite an existing site collection if its key is inaccessible.
+            prefs.getString(SEALED_SITES, null)?.let { decrypt(it) }
+            val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, keystoreKey(SITE_KEY))
+            cipher.updateAAD(SEALED_SITES.toByteArray())
+            check(cipher.iv.size == 12)
+            val encoded = java.util.Base64.getEncoder().encodeToString(cipher.iv + cipher.doFinal(arr.toString().toByteArray()))
+            check(decrypt(encoded) == arr.toString())
+            prefs.edit().putString(SEALED_SITES, encoded).remove(KEY_SITES).apply()
+        }.onFailure { Diagnostics.warn("Sites", "Unable to save protected site configuration") }
     }
 
     fun activeId(context: Context): String =
@@ -232,6 +265,17 @@ object Core : Event, LogCallback {
             level == 3.toShort() -> Diagnostics.warn("OpenListCore", log)
             else -> Diagnostics.info("OpenListCore", log)
         }
+    }
+
+    @Synchronized
+    fun needsInitialPassword(): Boolean =
+        JSONObject(Openlistlib.runtimeStatus()).getBoolean("admin_password_generated")
+
+    @Synchronized
+    fun setInitialPassword(password: String) {
+        check(needsInitialPassword())
+        Openlistlib.setAdminPassword(password)
+        check(!needsInitialPassword())
     }
 
     @Synchronized
@@ -331,6 +375,9 @@ data class Entry(
     val nameStem = Normalizer.normalize(name.substringBeforeLast('.'), Normalizer.Form.NFC).lowercase(Locale.ROOT)
     val video = suffix in setOf("mp4", "mov", "m4v", "webm", "mkv", "3gp", "avi", "ts", "mts", "m2ts", "flv", "wmv", "asf", "mpg", "mpeg", "vob", "m2v", "mxf", "f4v", "rmvb", "rm", "ogv", "divx", "3g2", "mpe")
     val photo = suffix in setOf("jpg", "jpeg", "heif", "heic", "png", "webp", "gif", "avif", "dng", "bmp", "tif", "tiff")
+    val liveMotion = !dir && suffix == "mov" && size in 1L..(64L * 1024 * 1024)
+    val motionKey = path.substringBeforeLast('/', "") + "/" + nameStem
+    val heif = suffix == "heic" || suffix == "heif"
     val audio = suffix in setOf("mp3", "m4a", "aac", "flac", "wav", "ogg", "opus")
     val document = suffix in setOf("pdf", "txt", "md", "json", "xml", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "html", "nfo", "log")
     val archive = suffix in setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz")
@@ -438,9 +485,16 @@ class Drive(
     private val identity = if (isLocal) siteId else "$siteId|$base|$token"
     internal val directories = DirectoryCache(appContext.cacheDir, identity)
     internal val index = LocalIndex.open(appContext, identity)
-    internal fun invalidateListings(clear: Boolean = false): Boolean {
-        directories.invalidate()
-        return runCatching { if (clear) index.clear() else index.invalidate() }
+    // Hashed paths cannot enumerate descendants. Keep broad invalidation for folder mutations.
+    private fun filesOnly(src: String, names: List<String>, vararg affected: String): Set<String>? {
+        val entries = directories.memory[src]?.batch?.entries ?: return null
+        val files = entries.filterNot { it.dir }.mapTo(HashSet()) { it.name }
+        return if (names.all { it in files }) affected.toSet() else null
+    }
+
+    internal fun invalidateListings(clear: Boolean = false, paths: Set<String>? = null): Boolean {
+        directories.invalidate(if (clear) null else paths)
+        return runCatching { if (clear) index.clear() else index.invalidate(paths) }
             .onFailure { Diagnostics.warn("Index", "Cannot invalidate local index") }.isSuccess
     }
     internal suspend fun validateRoot() {
@@ -491,7 +545,39 @@ class Drive(
         }.build()
     }
 
+    // Foreground reads never queue behind the thumbnail or EXIF backlog.
     private val permits = Semaphore(2)
+    private val metadataReads = Semaphore(1)
+    private val thumbLocks = Array(64) { Mutex() }
+    private val headerLocks = Array(64) { Mutex() }
+    private val headerLimit = 96 * 1024
+    private val headers = object : LruCache<String, ByteArray>(2 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: ByteArray) = maxOf(1024, value.size)
+    }
+
+    private fun headerKey(e: Entry) = e.key + "\n" + e.sign
+
+    private suspend fun headerBytes(e: Entry): ByteArray? {
+        val key = headerKey(e)
+        headers.get(key)?.let { return it }
+        return headerLocks[key.hashCode() and 63].withLock {
+            headers.get(key) ?: fetchBytes(e, headerLimit, true)?.also {
+                currentCoroutineContext().ensureActive()
+                if (it.isNotEmpty() && (e.modified.isNotEmpty() || e.sign.isNotEmpty())) headers.put(key, it)
+            }
+        }
+    }
+
+    private suspend fun originalBytes(e: Entry, limit: Int): ByteArray? {
+        val key = headerKey(e)
+        headers.get(key)?.takeIf { it.size.toLong() == e.size }?.let { return it }
+        return fetchBytes(e, limit, false)?.also {
+            currentCoroutineContext().ensureActive()
+            if (it.isNotEmpty() && (e.modified.isNotEmpty() || e.sign.isNotEmpty())) {
+                headers.put(key, if (it.size <= headerLimit) it else it.copyOf(headerLimit))
+            }
+        }
+    }
     private val largeReads = Semaphore(1)
     private val failedUntil = ConcurrentHashMap<String, Long>()
     private val memCache = object : LruCache<String, Bitmap>(10 * 1024 * 1024) {
@@ -503,12 +589,13 @@ class Drive(
 
     fun clearMemCache() {
         memCache.evictAll()
+        headers.evictAll()
         failedUntil.clear()
     }
 
     fun clearDiskThumbCache() {
         ThumbnailBudget.clear(thumbsDir)
-        memCache.evictAll()
+        clearMemCache()
     }
 
     fun clearDownloadsCache() {
@@ -589,8 +676,8 @@ class Drive(
         val count = list?.length() ?: 0
         val total = if (reported > 0) reported else received + count
         val next = if (indexing) nextAlbumPage(page, received, count, reported)
-            else if (count == 0 || (reported > 0 && page * 100 >= reported) || (reported <= 0 && count < 100)) 0 else page + 1
-        val batch = Batch(entries, next, total)
+            else if (count == 0 || (reported > 0 && received + count >= reported) || (reported <= 0 && count < 100)) 0 else page + 1
+        val batch = Batch(if (indexing) entries else entries.distinctBy { it.path }, next, total)
         ensureActive()
         if (!indexing) runCatching { index.record(path, page, batch, version) }
             .onFailure { Diagnostics.warn("Index", "Page cache unavailable") }
@@ -614,22 +701,22 @@ class Drive(
 
     suspend fun copy(srcDir: String, dstDir: String, names: List<String>) = withContext(Dispatchers.IO) {
         postJson("/api/fs/copy", JSONObject().put("src_dir", srcDir).put("dst_dir", dstDir).put("names", JSONArray(names)))
-        invalidateListings()
+        invalidateListings(paths = filesOnly(srcDir, names, dstDir))
     }
 
     suspend fun move(srcDir: String, dstDir: String, names: List<String>) = withContext(Dispatchers.IO) {
         postJson("/api/fs/move", JSONObject().put("src_dir", srcDir).put("dst_dir", dstDir).put("names", JSONArray(names)))
-        invalidateListings()
+        invalidateListings(paths = filesOnly(srcDir, names, srcDir, dstDir))
     }
 
     suspend fun remove(dir: String, names: List<String>) = withContext(Dispatchers.IO) {
         postJson("/api/fs/remove", JSONObject().put("dir", dir).put("names", JSONArray(names)))
-        invalidateListings()
+        invalidateListings(paths = filesOnly(dir, names, dir))
     }
 
     suspend fun makeDirectory(path: String) = withContext(Dispatchers.IO) {
         postJson("/api/fs/mkdir", JSONObject().put("path", path))
-        invalidateListings()
+        invalidateListings(paths = setOf(path.trimEnd('/').substringBeforeLast('/').ifEmpty { "/" }, path))
     }
 
     /** Streams a remote file directly to cache storage (zero full-file RAM buffering!). */
@@ -643,19 +730,27 @@ class Drive(
             val safeName = e.name.replace('/', '_')
             val out = File(downloadsDir, safeName)
             val total = maxOf(e.size, body.contentLength())
-            var written = 0L
-            body.byteStream().use { input ->
-                FileOutputStream(out).use { fos ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val read = input.read(buf)
-                        if (read <= 0) break
-                        fos.write(buf, 0, read)
-                        written += read
-                        if (total > 0) onProgress(minOf(1f, written.toFloat() / total.toFloat()))
+            val temp = File.createTempFile(".download-", ".part", downloadsDir)
+            try {
+                var written = 0L
+                body.byteStream().use { input ->
+                    FileOutputStream(temp).use { fos ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            fos.write(buf, 0, read)
+                            written += read
+                            if (total > 0) onProgress(minOf(1f, written.toFloat() / total.toFloat()))
+                        }
                     }
                 }
+                currentCoroutineContext().ensureActive()
+                check(body.contentLength() < 0 || written == body.contentLength()) { "下载不完整" }
+                check(temp.renameTo(out)) { "保存文件失败" }
+            } finally {
+                temp.delete()
             }
             onProgress(1f)
             out
@@ -709,7 +804,7 @@ class Drive(
             val json = JSONObject(raw)
             check(json.optInt("code") == 200) { json.optString("message", "上传失败") }
         }
-        invalidateListings()
+        invalidateListings(paths = setOf(toDir))
         onProgress(1f)
         fileName
     }
@@ -760,7 +855,7 @@ class Drive(
 
     suspend fun fetchExif(e: Entry): ExifMeta? = withContext(Dispatchers.IO) {
         if (!e.photo) return@withContext null
-        val data = runCatching { fetchBytes(e, 96 * 1024, true) }.getOrNull() ?: return@withContext null
+        val data = metadataReads.withPermit { runCatching { headerBytes(e) }.getOrNull() } ?: return@withContext null
         runCatching {
             val ex = ExifInterface(ByteArrayInputStream(data))
             val latLon = ex.latLong
@@ -801,52 +896,78 @@ class Drive(
                 }
             }
         }
-        (if (large) largeReads else permits).withPermit {
-            val limit = if (large) 32 * 1024 * 1024 else 96 * 1024
-            val thumb = if (large) null else thumbnail(e)?.let { url ->
-                runCatching { fetchBytes(e, 256 * 1024, false, url) }.getOrNull()
+        if (large) return@withContext largeReads.withPermit { decodeBitmap(e, true, fill, budgetMB, fullKey) }
+        thumbLocks[fullKey.hashCode() and 63].withLock {
+            memCache.get(fullKey)?.let { return@withLock it }
+            if ((failedUntil[fullKey] ?: 0L) > System.currentTimeMillis()) return@withLock null
+            permits.withPermit { decodeBitmap(e, false, fill, budgetMB, fullKey) }
+        }
+    }
+
+    private suspend fun decodeBitmap(e: Entry, large: Boolean, fill: Boolean, budgetMB: Int, fullKey: String): Bitmap? {
+        val limit = if (large) 32 * 1024 * 1024 else 96 * 1024
+        val thumb = if (large) null else thumbnail(e)?.let { url ->
+            runCatching { fetchBytes(e, 256 * 1024, false, url) }.getOrNull()
+        }
+        if (thumb == null && !e.photo) {
+            failedUntil[fullKey] = System.currentTimeMillis() + 90_000L
+            return null
+        }
+        val data = thumb ?: runCatching { if (large) originalBytes(e, limit) else headerBytes(e) }.getOrNull()
+        currentCoroutineContext().ensureActive()
+        val preview = if (thumb == null && !large && data != null && data.size.toLong() != e.size) {
+            runCatching { ExifInterface(ByteArrayInputStream(data)).thumbnail }.getOrNull()
+        } else data
+        val fallbackLimit = (if (e.heif) 24 else 12) * 1024 * 1024
+        val payload = preview ?: if (fill && !large && e.size in (limit + 1L)..fallbackLimit.toLong()) {
+            runCatching { originalBytes(e, fallbackLimit) }.getOrNull()
+        } else null
+        currentCoroutineContext().ensureActive()
+        if (payload == null) {
+            if (!large && fill) failedUntil[fullKey] = System.currentTimeMillis() + 90_000L
+            return null
+        }
+        val edge = if (large) 2200 else 380
+        // ImageDecoder applies HEIF container rotation and mirrors itself. Never
+        // rotate twice. Older vendor decoders may only expose the embedded JPEG.
+        val native = if (e.heif && payload === data) runCatching {
+            ImageDecoder.decodeBitmap(ImageDecoder.createSource(java.nio.ByteBuffer.wrap(payload))) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                val ratio = maxOf(info.size.width, info.size.height).toDouble() / edge
+                if (ratio > 1) decoder.setTargetSize(maxOf(1, (info.size.width / ratio).toInt()),
+                    maxOf(1, (info.size.height / ratio).toInt()))
             }
-            if (thumb == null && !e.photo) {
-                failedUntil[fullKey] = System.currentTimeMillis() + 90_000L
-                return@withPermit null
-            }
-            val data = thumb ?: runCatching { fetchBytes(e, limit, !large) }.getOrNull()
-            val preview = if (thumb == null && !large && data != null && data.size.toLong() != e.size) {
-                runCatching { ExifInterface(ByteArrayInputStream(data)).thumbnail }.getOrNull()
-            } else data
-            val payload = preview ?: if (fill && !large && e.size in (limit + 1L)..(12L * 1024 * 1024)) {
-                runCatching { fetchBytes(e, 12 * 1024 * 1024, false) }.getOrNull()
-            } else null
-            if (payload == null) {
-                failedUntil[fullKey] = System.currentTimeMillis() + 90_000L
-                return@withPermit null
-            }
-            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(payload, 0, payload.size, opts)
-            opts.inJustDecodeBounds = false
-            opts.inSampleSize = 1
-            val edge = if (large) 2200 else 380
-            while (maxOf(opts.outWidth, opts.outHeight) / opts.inSampleSize > edge) opts.inSampleSize *= 2
-            val bmp = BitmapFactory.decodeByteArray(payload, 0, payload.size, opts) ?: return@withPermit null
-            val exif = runCatching { ExifInterface(ByteArrayInputStream(data ?: payload)) }.getOrNull()
-            val oriented = if (exif == null || (exif.rotationDegrees == 0 && !exif.isFlipped)) bmp else {
-                val matrix = Matrix()
-                if (exif.isFlipped) matrix.setScale(-1f, 1f)
-                matrix.postRotate(exif.rotationDegrees.toFloat())
-                Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
-            }
-            if (!large) {
-                memCache.put(fullKey, oriented)
-                runCatching {
-                    val encoded = java.io.ByteArrayOutputStream()
-                    if (oriented.compress(Bitmap.CompressFormat.JPEG, 80, encoded)) {
-                        ThumbnailBudget.write(diskFile(fullKey), budgetMB * 1024L * 1024L) {
-                            encoded.writeTo(it)
-                        }
+        }.getOrNull() else null
+        val oriented = native ?: decodeSampled(payload, data, edge, e.heif) ?: return null
+        if (!large) {
+            memCache.put(fullKey, oriented)
+            runCatching {
+                val encoded = java.io.ByteArrayOutputStream()
+                if (oriented.compress(Bitmap.CompressFormat.JPEG, 80, encoded)) {
+                    ThumbnailBudget.write(diskFile(fullKey), budgetMB * 1024L * 1024L) {
+                        encoded.writeTo(it)
                     }
                 }
             }
-            oriented
+        }
+        return oriented
+    }
+
+    private fun decodeSampled(payload: ByteArray, data: ByteArray?, edge: Int, heif: Boolean): Bitmap? {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(payload, 0, payload.size, opts)
+        opts.inJustDecodeBounds = false
+        opts.inSampleSize = 1
+        while (maxOf(opts.outWidth, opts.outHeight) / opts.inSampleSize > edge) opts.inSampleSize *= 2
+        val exif = runCatching { ExifInterface(ByteArrayInputStream(data ?: payload)) }.getOrNull()
+        val bmp = BitmapFactory.decodeByteArray(payload, 0, payload.size, opts)
+            ?: (if (heif) exif?.thumbnail?.let { BitmapFactory.decodeByteArray(it, 0, it.size) } else null)
+            ?: return null
+        return if (exif == null || (exif.rotationDegrees == 0 && !exif.isFlipped)) bmp else {
+            val matrix = Matrix()
+            if (exif.isFlipped) matrix.setScale(-1f, 1f)
+            matrix.postRotate(exif.rotationDegrees.toFloat())
+            Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
         }
     }
 

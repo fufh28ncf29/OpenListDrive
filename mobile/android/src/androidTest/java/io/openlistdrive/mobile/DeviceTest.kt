@@ -74,7 +74,11 @@ class DeviceTest {
             var total = 0
             if (path != "/") requests.incrementAndGet()
             when (path) {
-                "/" -> entries.put(file("demo.mp4")).put(file("other.mkv"))
+                "/" -> {
+                    total = 4
+                    if (page == 1) entries.put(file("demo.mp4")).put(file("other.mkv"))
+                    else entries.put(file("aaa.txt")).put(file("bbb.txt"))
+                }
                 "/album" -> {
                     repeat(35) { entries.put(file("folder-$it", true)) }
                     entries.put(file("large", true))
@@ -210,13 +214,34 @@ class DeviceTest {
         server.dispatcher = fixture()
         server.start(InetAddress.getByName("127.0.0.1"), 0)
         try {
+            kotlinx.coroutines.runBlocking {
+                val drive = Drive(context, "http://127.0.0.1:${server.port}", "", "probe", "Probe", false)
+                val item = Entry("/probe.jpg", false, image.size.toLong(), "", "v1", "")
+                val before = server.requestCount
+                assertNotNull(drive.bitmap(item, false, false))
+                drive.fetchExif(item)
+                assertNotNull(drive.bitmap(item, true, false))
+                assertEquals(before + 1, server.requestCount)
+                drive.fetchExif(item.copy(modified = "v2"))
+                assertEquals(before + 2, server.requestCount)
+                android.util.Log.i("DriveCheck", "One HTTP request for small preview, EXIF and original, invalidated on change")
+            }
             val site = SiteConfig("fixture", "Fixture", false, "http://127.0.0.1:${server.port}")
             SiteStore.saveSites(context, listOf(site))
+            assertEquals(site, SiteStore.loadSites(context).single())
+            assertFalse(context.getSharedPreferences("openlist_sites", 0).all.toString().contains(site.baseURL))
             SiteStore.setActiveId(context, site.id)
             context.getSharedPreferences("drive", 0).edit().putString("source", "/album").commit()
             device.setOrientationNatural()
             ActivityScenario.launch(MainActivity::class.java).use {
               try {
+                waitForFilePage()
+                device.wait(Until.findObject(By.textContains("2/4")), 8000)?.click() ?: fail("short page stopped early")
+                val added = device.wait(Until.findObject(By.textContains("aaa.txt")), 8000)
+                val first = device.findObject(By.textContains("demo.mp4"))
+                assertTrue("appended files displaced originals", first != null && added != null &&
+                    first.visibleBounds.top < added.visibleBounds.top)
+                android.util.Log.i("DriveCheck", "Short page appended below existing grid rows")
                 openPlayback("demo.mp4")
                 device.wait(Until.findObject(By.desc("横屏全屏")), 20000)?.click() ?: fail("fullscreen control absent")
                 checkFullscreen()

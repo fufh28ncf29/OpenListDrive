@@ -263,10 +263,21 @@ internal class LocalIndex private constructor(context: Context, private val scop
         } finally { reads.release() }
     }
 
-    fun invalidate() {
+    // Look up the companion by its existing site-scoped ID, even across listing
+    // pages. This also works with albums indexed before Live Photo support.
+    suspend fun motionFor(photo: Entry): Entry? = withContext(Dispatchers.IO) {
+        val base = photo.path.substringBeforeLast('.')
+        val keys = arrayOf("MOV", "mov", "Mov").map { id(base + "." + it) }.toTypedArray()
+        val pos = readableDatabase.rawQuery("SELECT pos FROM album WHERE k IN (?,?,?) AND kind=2 LIMIT 1", keys)
+            .use { if (it.moveToFirst()) it.getLong(0) else null } ?: return@withContext null
+        media(pos)?.takeIf { it.liveMotion && it.motionKey == photo.motionKey }
+    }
+
+    fun invalidate(paths: Set<String>? = null) {
         generation++
         transaction { db ->
-            db.execSQL("UPDATE listing SET saved=0 WHERE saved>0")
+            if (paths == null) db.execSQL("UPDATE listing SET saved=0 WHERE saved>0")
+            else for (path in paths) db.execSQL("UPDATE listing SET saved=0 WHERE folder=? AND saved>0", arrayOf(id(path)))
             db.execSQL("UPDATE scan SET finished=1")
         }
     }

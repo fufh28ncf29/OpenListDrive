@@ -52,7 +52,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.*
-import org.json.JSONObject
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 
 class MainActivity : ComponentActivity() {
     private var activeDrive: Drive? = null
@@ -208,6 +208,7 @@ private fun AppRoot(
     if (currentDrive != null) {
         HomeScaffold(
             drive = currentDrive,
+            reconnectLocal = { connect(activeSite) },
             sites = sites,
             activeSiteId = activeSiteId,
             sharedUris = sharedUris,
@@ -280,6 +281,7 @@ private fun AppRoot(
 @Composable
 private fun HomeScaffold(
     drive: Drive,
+    reconnectLocal: () -> Unit,
     sites: List<SiteConfig>,
     activeSiteId: String,
     sharedUris: List<Uri>,
@@ -341,6 +343,7 @@ private fun HomeScaffold(
                         Core.flush()
                     }
                     showAdmin = false
+                    if (drive.isLocal) reconnectLocal()
                 }
             }
         )
@@ -389,7 +392,7 @@ private fun HomeScaffold(
                         prefs.edit().putString("source", dir).apply()
                     },
                     onPlayVideo = { PlaybackActivity.video(ctx, drive, it) },
-                    onOpenPhotos = { list, idx -> PlaybackActivity.gallery(ctx, drive, Gallery(list), idx, allowFullThumb, thumbBudgetMB) }
+                    onOpenPhotos = { gallery, idx -> PlaybackActivity.gallery(ctx, drive, gallery, idx, allowFullThumb, thumbBudgetMB) }
                 ) }
                 1 -> galleryState.SaveableStateProvider("album") { PhotosScreen(
                     drive = drive,
@@ -446,7 +449,7 @@ private fun FileBrowserScreen(
     onNavigate: (String) -> Unit,
     onSetAlbum: (String) -> Unit,
     onPlayVideo: (Entry) -> Unit,
-    onOpenPhotos: (List<Entry>, Int) -> Unit
+    onOpenPhotos: (Gallery, Int) -> Unit
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -510,12 +513,12 @@ private fun FileBrowserScreen(
                 val result = if (append && old != null) {
                     val local = drive.index.cached(path, old.batch.next)
                     if (local != null && local.fresh()) old.append(local.batch)
-                    else old.append(drive.list(path, old.batch.next, false))
+                    else old.append(drive.list(path, old.batch.next, false, received = old.received))
                 } else {
                     // Keep the visible page set and scroll position until revalidation completes.
                     var updated = Folder(drive.list(path, 1, refresh), 1)
                     while (updated.pages < (old?.pages ?: 1) && updated.batch.next > 0) {
-                        updated = updated.append(drive.list(path, updated.batch.next, false))
+                        updated = updated.append(drive.list(path, updated.batch.next, false, received = updated.received))
                     }
                     updated
                 }
@@ -557,10 +560,11 @@ private fun FileBrowserScreen(
     }
 
     val analysis = remember(entries, hideSidecars) { SidecarAnalyzer.analyze(entries, hideSidecars) }
-    val displayed = remember(analysis, searchQuery, sortOption, sortDesc) {
-        val base = if (searchQuery.isBlank()) analysis.visible
-        else analysis.visible.filter { it.name.contains(searchQuery, ignoreCase = true) }
-        SidecarAnalyzer.sort(base, sortOption, sortDesc)
+    val ordered = remember(folder, analysis, sortOption, sortDesc) {
+        folder?.ordered(analysis.visible, sortOption, sortDesc).orEmpty()
+    }
+    val displayed = remember(ordered, searchQuery) {
+        if (searchQuery.isBlank()) ordered else ordered.filter { it.name.contains(searchQuery, ignoreCase = true) }
     }
 
     val title = if (path == "/") drive.siteName else path.substringAfterLast('/')
@@ -625,6 +629,12 @@ private fun FileBrowserScreen(
                                     DropdownMenuItem(
                                         text = { Text("排序：${opt.label}${if (sortOption == opt) (if (sortDesc) " ↓" else " ↑") else ""}") },
                                         onClick = {
+                                            // An explicit sort regroups all loaded rows once.
+                                            folder?.let { current ->
+                                                val regrouped = current.copy(pageEnds = listOf(current.batch.entries.size))
+                                                folder = regrouped
+                                                cache.memory.put(path, regrouped)
+                                            }
                                             if (sortOption == opt) sortDesc = !sortDesc else { sortOption = opt; sortDesc = opt == SortOption.SIZE || opt == SortOption.MODIFIED }
                                             showSortMenu = false
                                         }
@@ -711,7 +721,7 @@ private fun FileBrowserScreen(
                                     onPlayVideo(e)
                                 } else if (e.photo) {
                                     val photos = displayed.filter { !it.dir && it.photo }
-                                    onOpenPhotos(photos, photos.indexOfFirst { it.path == e.path }.coerceAtLeast(0))
+                                    onOpenPhotos(Gallery(photos, motions = entries.filter { it.liveMotion }.associateBy { it.motionKey }), photos.indexOfFirst { it.path == e.path }.coerceAtLeast(0))
                                 } else {
                                     actionMenuEntry = e
                                 }
@@ -721,8 +731,8 @@ private fun FileBrowserScreen(
                     }
                     if (nextPage > 0) {
                         item(span = { GridItemSpan(maxLineSpan) }) {
-                            OutlinedButton(onClick = { load(false) }, modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                                Text("加载更多（${entries.size}/$total）")
+                            OutlinedButton(onClick = { load(false) }, enabled = !loading, modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                                Text(if (loading) "加载中…" else "加载更多（${entries.size}/$total）")
                             }
                         }
                     }
@@ -745,7 +755,7 @@ private fun FileBrowserScreen(
                                     else if (e.video) onPlayVideo(e)
                                     else if (e.photo) {
                                         val photos = displayed.filter { !it.dir && it.photo }
-                                        onOpenPhotos(photos, photos.indexOfFirst { it.path == e.path }.coerceAtLeast(0))
+                                        onOpenPhotos(Gallery(photos, motions = entries.filter { it.liveMotion }.associateBy { it.motionKey }), photos.indexOfFirst { it.path == e.path }.coerceAtLeast(0))
                                     } else actionMenuEntry = e
                                 },
                                 onLongClick = { actionMenuEntry = e }
@@ -780,7 +790,7 @@ private fun FileBrowserScreen(
                     }
                     if (nextPage > 0) item {
                         OutlinedButton(onClick = { load(false) }, enabled = !loading, modifier = Modifier.fillMaxWidth()) {
-                            Text("加载更多（${entries.size}/$total）")
+                            Text(if (loading) "加载中…" else "加载更多（${entries.size}/$total）")
                         }
                     }
                 }
@@ -1283,7 +1293,8 @@ private fun PhotosScreen(
     }
 }
 
-internal class Gallery(val local: List<Entry>? = null, val slots: LongArray = LongArray(0)) {
+internal class Gallery(val local: List<Entry>? = null, val slots: LongArray = LongArray(0),
+                       val motions: Map<String, Entry> = emptyMap()) {
     val size get() = local?.size ?: slots.size
     @Composable fun at(drive: Drive, idx: Int): Entry? {
         if (local != null) return local.getOrNull(idx)
@@ -1318,7 +1329,17 @@ internal fun PhotoPagerOverlay(
     var statusMsg by remember { mutableStateOf<String?>(null) }
 
     val current = items.at(drive, pagerState.currentPage)
-    val wide = LocalPlayerWide.current && current?.video == true
+    val motion = key(current?.key) {
+        val candidate by produceState<Entry?>(null, current, drive) {
+            if (current?.photo == true) {
+                value = items.motions[current.motionKey] ?: runCatching { drive.index.motionFor(current) }.getOrNull()
+            }
+        }
+        candidate
+    }
+    var playingMotion by remember(current?.key) { mutableStateOf(false) }
+    BackHandler(enabled = playingMotion) { playingMotion = false }
+    val wide = LocalPlayerWide.current && (current?.video == true || playingMotion)
 
     LaunchedEffect(pagerState.currentPage) {
         stripState.animateScrollToItem(pagerState.currentPage)
@@ -1336,6 +1357,11 @@ internal fun PhotoPagerOverlay(
             Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(current?.day.orEmpty(), color = Color.White, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 Text("${pagerState.currentPage + 1} / ${items.size}", color = Color.White.copy(alpha = 0.65f), style = MaterialTheme.typography.labelSmall)
+            }
+            if (motion != null) {
+                TextButton(onClick = { playingMotion = !playingMotion }) {
+                    Text(if (playingMotion) "静态" else "实况", color = if (playingMotion) Color.Yellow else Color.White)
+                }
             }
             IconButton(onClick = {
                 val cur = current ?: return@IconButton
@@ -1358,7 +1384,9 @@ internal fun PhotoPagerOverlay(
             HorizontalPager(state = pagerState, key = { it }, modifier = Modifier.fillMaxSize()) { idx ->
                 val e = items.at(drive, idx) ?: return@HorizontalPager
                 val active = pagerState.settledPage == idx
-                if (e.video) {
+                if (active && playingMotion && motion != null && e.key == current?.key) {
+                    VideoPlayerStage(drive, motion, { playingMotion = false })
+                } else if (e.video) {
                     if (active) VideoPlayerStage(drive, e, onClose)
                     else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Icon(Icons.Default.PlayCircleOutline, "视频", tint = Color.White, modifier = Modifier.size(48.dp))
@@ -1745,6 +1773,50 @@ private fun AddRemoteSiteDialog(onDismiss: () -> Unit, onAdd: (String, String, S
 @Composable
 private fun AdminScreen(drive: Drive, onClose: () -> Unit) {
     val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var setup by remember { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(drive) {
+        setup = withContext(Dispatchers.IO) { drive.isLocal && runCatching { Core.needsInitialPassword() }.getOrDefault(false) }
+    }
+    if (setup == null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+        return
+    }
+    if (setup == true) {
+        var password by remember { mutableStateOf("") }
+        var confirmation by remember { mutableStateOf("") }
+        var busy by remember { mutableStateOf(false) }
+        var failed by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { if (!busy) onClose() },
+            title = { Text("首次管理本机 OpenList") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("本机服务仍使用随机密码。请设置管理密码，随后用 admin 和新密码登录管理页。")
+                    OutlinedTextField(password, { password = it }, singleLine = true, enabled = !busy,
+                        visualTransformation = PasswordVisualTransformation(), label = { Text("新密码") })
+                    OutlinedTextField(confirmation, { confirmation = it }, singleLine = true, enabled = !busy,
+                        visualTransformation = PasswordVisualTransformation(), label = { Text("确认密码") })
+                    if (failed) Text("设置未完成，请重新打开管理页。")
+                }
+            },
+            confirmButton = {
+                Button(enabled = !busy && password.isNotBlank() && password == confirmation, onClick = {
+                    busy = true
+                    scope.launch {
+                        val success = withContext(Dispatchers.IO) { runCatching { Core.setInitialPassword(password) }.isSuccess }
+                        password = ""
+                        confirmation = ""
+                        busy = false
+                        failed = !success
+                        if (success) setup = false
+                    }
+                }) { Text("设置并打开登录页") }
+            },
+            dismissButton = { TextButton(enabled = !busy, onClick = onClose) { Text("取消") } }
+        )
+        return
+    }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var filePathCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
     var pageProgress by remember { mutableIntStateOf(0) }
@@ -1785,12 +1857,10 @@ private fun AdminScreen(drive: Drive, onClose: () -> Unit) {
                     Icon(Icons.Default.Refresh, "刷新")
                 }
                 IconButton(onClick = {
-                    val clipboard = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                    clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("OpenList Token", drive.token))
-                    runCatching {
-                        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("${drive.base}/@manage/storages")))
-                    }
-                    toastMsg = "已复制 Token 并在系统浏览器打开"
+                    toastMsg = runCatching {
+                        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(drive.base + "/@manage/storages")))
+                        "请在浏览器中登录本机管理账号"
+                    }.getOrDefault("无法打开系统浏览器")
                 }, modifier = Modifier.size(40.dp)) {
                     Icon(Icons.Default.OpenInBrowser, "在系统浏览器打开")
                 }
@@ -1829,7 +1899,7 @@ private fun AdminScreen(drive: Drive, onClose: () -> Unit) {
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.databaseEnabled = true
-                        settings.allowFileAccess = true
+                        settings.allowFileAccess = false
                         settings.allowContentAccess = true
                         settings.useWideViewPort = true
                         settings.loadWithOverviewMode = true
@@ -1864,15 +1934,18 @@ private fun AdminScreen(drive: Drive, onClose: () -> Unit) {
 
                         webViewClient = object : WebViewClient() {
                             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                                val target = request.url.toString()
-                                if (target.startsWith(drive.base)) return false
-                                runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, request.url)) }
+                                val origin = Uri.parse(drive.base)
+                                val target = request.url
+                                if (target.scheme == origin.scheme && target.host == origin.host && target.port == origin.port) return false
+                                if (request.isForMainFrame && target.scheme == "https") {
+                                    runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, target)) }
+                                }
                                 return true
                             }
                         }
 
-                        val html = "<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head><body><script>localStorage.setItem('token'," + JSONObject.quote(drive.token) + ");location.replace('/@manage/storages');</script></body></html>"
-                        loadDataWithBaseURL(drive.base + "/", html, "text/html", "utf-8", null)
+                        // Use the web application's own login. Never export the native session.
+                        loadUrl(drive.base + "/@manage/storages")
                     }
                 },
                 modifier = Modifier.fillMaxSize(),

@@ -536,7 +536,9 @@ private struct NativePhotoPager: UIViewControllerRepresentable {
         context.coordinator.parent = self
         if let active = pager.viewControllers?.first as? PhotoSlideViewController {
             if active.index == currentIndex {
-                active.setLivePhotoPlaying(playLivePhoto)
+                active.setLivePhotoPlaying(playLivePhoto) { [weak active] in
+                    if active?.index == currentIndex { playLivePhoto = false }
+                }
             } else if items.indices.contains(currentIndex) {
                 let dir: UIPageViewController.NavigationDirection = currentIndex > active.index ? .forward : .reverse
                 let vc = context.coordinator.makePage(at: currentIndex)
@@ -592,6 +594,8 @@ private final class PhotoSlideViewController: UIViewController, UIScrollViewDele
     private var loadTask: Task<Void, Never>?
     private var livePlayerLayer: AVPlayerLayer?
     private var livePlayer: AVPlayer?
+    private var motionEnd: NSObjectProtocol?
+    private var motionFailure: NSKeyValueObservation?
 
     init(index: Int, record: PhotoAssetRecord, drive: Drive,
          onSingleTap: @escaping () -> Void, onPullDownDismiss: @escaping () -> Void) {
@@ -618,6 +622,7 @@ private final class PhotoSlideViewController: UIViewController, UIScrollViewDele
 
     deinit {
         loadTask?.cancel()
+        if let motionEnd { NotificationCenter.default.removeObserver(motionEnd) }
         livePlayer?.pause()
     }
 
@@ -715,7 +720,7 @@ private final class PhotoSlideViewController: UIViewController, UIScrollViewDele
         }
     }
 
-    func setLivePhotoPlaying(_ playing: Bool) {
+    func setLivePhotoPlaying(_ playing: Bool, finished: @escaping () -> Void) {
         guard !record.isVideo, let mov = record.pairedVideoEntry else { return }
         if playing {
             guard livePlayer == nil else { return }
@@ -726,6 +731,22 @@ private final class PhotoSlideViewController: UIViewController, UIScrollViewDele
             view.layer.addSublayer(layer)
             livePlayer = p
             livePlayerLayer = layer
+            motionEnd = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime,
+                                                               object: p.currentItem, queue: .main) { [weak self, weak p] _ in
+                Task { @MainActor in
+                    guard let self, let p, self.livePlayer === p else { return }
+                    self.stopLivePhoto()
+                    finished()
+                }
+            }
+            motionFailure = p.currentItem?.observe(\.status, options: [.initial, .new]) { [weak self, weak p] item, _ in
+                guard item.status == .failed else { return }
+                Task { @MainActor in
+                    guard let self, let p, self.livePlayer === p else { return }
+                    self.stopLivePhoto()
+                    finished()
+                }
+            }
             p.play()
         } else {
             stopLivePhoto()
@@ -733,6 +754,9 @@ private final class PhotoSlideViewController: UIViewController, UIScrollViewDele
     }
 
     private func stopLivePhoto() {
+        if let motionEnd { NotificationCenter.default.removeObserver(motionEnd) }
+        motionEnd = nil
+        motionFailure = nil
         livePlayer?.pause()
         livePlayer = nil
         livePlayerLayer?.removeFromSuperlayer()
@@ -845,15 +869,6 @@ private struct PhotoInspectorContent: View {
                     }
                     if let lat = exif.gpsLatitude, let lon = exif.gpsLongitude {
                         detailRow("GPS 坐标", String(format: "%.5f, %.5f", lat, lon))
-                        Button {
-                            if let url = URL(string: "https://maps.apple.com/?ll=\(lat),\(lon)&q=\(record.name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "Photo")") {
-                                UIApplication.shared.open(url)
-                            }
-                        } label: {
-                            Label("在 Apple 地图中查看位置", systemImage: "map.fill")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.cyan)
-                        }
                     }
                     VStack(alignment: .leading, spacing: 4) {
                         Text("云端路径").font(.caption).foregroundStyle(.white.opacity(0.55))

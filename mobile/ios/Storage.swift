@@ -106,6 +106,7 @@ actor MobileDatabase {
 
     private struct Listing: Codable {
         let rows: [DirectoryRow]
+        let pageEnds: [Int]?
         let total: Int
         let nextPage: Int
     }
@@ -115,9 +116,10 @@ actor MobileDatabase {
         let total: Int
         let nextPage: Int
         let fresh: Bool
+        var pageEnds: [Int] = []
     }
 
-    private func directoryPayload(site: String, entries: [Entry], total: Int, nextPage: Int) throws -> Data {
+    private func directoryPayload(site: String, entries: [Entry], total: Int, nextPage: Int, pageEnds: [Int]) throws -> Data {
         let query = try statement("SELECT size,modified FROM photo_assets WHERE id=? AND site_id=?")
         defer { sqlite3_finalize(query) }
         let rows = entries.map { item -> DirectoryRow in
@@ -133,11 +135,11 @@ actor MobileDatabase {
             }
             return DirectoryRow(photo: nil, provider: nil, entry: item)
         }
-        return try JSONEncoder().encode(Listing(rows: rows, total: total, nextPage: nextPage))
+        return try JSONEncoder().encode(Listing(rows: rows, pageEnds: pageEnds, total: total, nextPage: nextPage))
     }
 
-    func saveDirectory(siteID: String, path: String, entries: [Entry], total: Int = -1, nextPage: Int = 2) {
-        guard let db, let blob = try? directoryPayload(site: siteID, entries: entries, total: total, nextPage: nextPage) else { return }
+    func saveDirectory(siteID: String, path: String, entries: [Entry], total: Int = -1, nextPage: Int = 2, pageEnds: [Int] = []) {
+        guard let db, let blob = try? directoryPayload(site: siteID, entries: entries, total: total, nextPage: nextPage, pageEnds: pageEnds) else { return }
         let sql = "INSERT INTO dir_cache (site_id, dir_path, payload, updated_at) VALUES (?1,?2,?3,?4) ON CONFLICT(site_id, dir_path) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at;"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let s = stmt else { return }
@@ -149,6 +151,17 @@ actor MobileDatabase {
         }
         sqlite3_bind_double(s, 4, Date().timeIntervalSince1970)
         sqlite3_step(s)
+    }
+
+    func invalidateDirectories(siteID: String, parents: [String], children: [String] = []) {
+        for path in Set(parents) {
+            try? execute("DELETE FROM dir_cache WHERE site_id=? AND dir_path=?", [siteID, path])
+        }
+        // Literal path components, including SQL wildcards, must match exactly.
+        for child in Set(children) {
+            try? execute("DELETE FROM dir_cache WHERE site_id=? AND (dir_path=? OR instr(dir_path,?)=1)",
+                         [siteID, child, child + "/"])
+        }
     }
 
     func loadDirectory(siteID: String, path: String) -> [Entry]? {
@@ -191,7 +204,8 @@ actor MobileDatabase {
                 let total = listing?.total ?? -1
                 return CachedListing(entries: entries, total: max(total, entries.count),
                                      nextPage: listing?.nextPage ?? 2,
-                                     fresh: age >= 0 && age < 120 && total > 0 && !entries.isEmpty)
+                                     fresh: age >= 0 && age < 120 && total >= 0 && (total == 0 || !entries.isEmpty),
+                                     pageEnds: listing?.pageEnds ?? [])
             }
         }
         guard var list = try? JSONDecoder().decode([Entry].self, from: data) else { return nil }
@@ -297,7 +311,7 @@ actor MobileDatabase {
                     }
                 } else if entry.photo || entry.video {
                     let id = "\(site)::\(entry.id)"
-                    let kind = entry.photo ? "photo" : (entry.ext == "mov" && (1...18*1024*1024).contains(entry.size) ? "motion" : "video")
+                    let kind = entry.photo ? "photo" : (entry.liveMotion ? "motion" : "video")
                     try execute("INSERT OR REPLACE INTO photo_seen VALUES(?,?,?,?)",[job.run,id,entry.stem,kind])
                     records.append(PhotoAssetRecord(id:id,siteID:site,sourcePath:root,remotePath:entry.id,
                         parentDir:entry.folder,name:entry.name,size:entry.size,isVideo:entry.video,isLivePhoto:false,

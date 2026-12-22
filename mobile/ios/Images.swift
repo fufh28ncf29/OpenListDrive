@@ -71,17 +71,98 @@ actor Images {
     static let shared = Images()
 
     private let cache = NSCache<NSString, UIImage>()
-    private var active = 0
-    private var videoActive = 0
+    private enum Lane: Hashable {
+        case preview, thumbnail, video, metadata, header(String), tile(String)
+        var capacity: Int { self == .thumbnail ? 2 : 1 }
+    }
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Error>
+    }
+    private var active: [Lane: Int] = [:]
+    private var queues: [Lane: [Waiter]] = [:]
+    private let headers = NSCache<NSString, NSData>()
+    private let headerLimit = 96 * 1024
+
+    // Waiters sleep until admitted. Independent lanes reserve capacity for a tap
+    // even during rapid scrolling. Per-file lanes recheck memory after a handoff.
+    private func acquire(_ lane: Lane) async throws {
+        try Task.checkCancellation()
+        if active[lane, default: 0] < lane.capacity {
+            active[lane, default: 0] += 1
+            return
+        }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                queues[lane, default: []].append(Waiter(id: id, continuation: c))
+            }
+        } onCancel: {
+            Task { await self.cancelWait(lane, id) }
+        }
+    }
+
+    private func cancelWait(_ lane: Lane, _ id: UUID) {
+        guard let n = queues[lane]?.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = queues[lane]!.remove(at: n)
+        if queues[lane]?.isEmpty == true { queues[lane] = nil }
+        waiter.continuation.resume(throwing: CancellationError())
+    }
+
+    private func release(_ lane: Lane) {
+        if queues[lane]?.isEmpty == false {
+            let next = queues[lane]!.removeFirst()
+            if queues[lane]?.isEmpty == true { queues[lane] = nil }
+            next.continuation.resume()
+        } else {
+            let remaining = (active[lane] ?? 1) - 1
+            active[lane] = remaining > 0 ? remaining : nil
+        }
+    }
+
+    private func headerKey(_ item: Entry, _ drive: Drive) -> String {
+        diskKey(for: item, siteID: drive.siteID) + "|" + item.proxy(drive.base).absoluteString
+    }
+
+    private func rememberHeader(_ data: Data, item: Entry, key: String) {
+        guard !data.isEmpty, !(item.modified ?? "").isEmpty || !(item.sign ?? "").isEmpty else { return }
+        let bytes = NSData(data: Data(data.prefix(headerLimit)))
+        headers.setObject(bytes, forKey: key as NSString, cost: bytes.length)
+    }
+
+    private func header(_ item: Entry, _ drive: Drive) async throws -> Data {
+        let key = headerKey(item, drive)
+        try await acquire(.header(key))
+        defer { release(.header(key)) }
+        try Task.checkCancellation()
+        if let hit = headers.object(forKey: key as NSString) { return hit as Data }
+        let data = try await BoundedFetch(limit: headerLimit).fetch(item.proxy(drive.base), token: drive.token, prefix: true)
+        try Task.checkCancellation()
+        rememberHeader(data, item: item, key: key)
+        return data
+    }
+
+    private func original(_ item: Entry, _ drive: Drive, limit: Int) async throws -> Data {
+        let key = headerKey(item, drive)
+        if let hit = headers.object(forKey: key as NSString), Int64(hit.length) == item.size { return hit as Data }
+        let data = try await BoundedFetch(limit: limit).fetch(item.proxy(drive.base), token: drive.token, prefix: false)
+        try Task.checkCancellation()
+        rememberHeader(data, item: item, key: key)
+        return data
+    }
+
     private var failedUntil: [String: Date] = [:]
 
     init() {
         cache.totalCostLimit = 24 * 1024 * 1024
         cache.countLimit = 120
+        headers.countLimit = 64
+        headers.totalCostLimit = 2 * 1024 * 1024
     }
 
     func clear() {
         cache.removeAllObjects()
+        headers.removeAllObjects()
         failedUntil.removeAll()
     }
 
@@ -93,6 +174,10 @@ actor Images {
         let key = diskKey(for: item, siteID: drive.siteID)
         if let mem = cache.object(forKey: key as NSString) { return mem }
 
+        try await acquire(.tile(key))
+        defer { release(.tile(key)) }
+        try Task.checkCancellation()
+        if let mem = cache.object(forKey: key as NSString) { return mem }
         if let until = failedUntil[key], until > Date() {
             throw DriveError("缩略图暂时不可用")
         }
@@ -107,14 +192,13 @@ actor Images {
             do {
                 return try await loadVideoThumb(item, drive: drive, cacheKey: key, budgetMB: budgetMB)
             } catch {
-                failedUntil[key] = Date().addingTimeInterval(90)
+                if !Task.isCancelled { failedUntil[key] = Date().addingTimeInterval(90) }
                 throw error
             }
         }
 
-        while active >= 3 { try await Task.sleep(nanoseconds: 45_000_000) }
-        active += 1
-        defer { active -= 1 }
+        try await acquire(.thumbnail)
+        defer { release(.thumbnail) }
         try Task.checkCancellation()
 
         // 1. Server-provided thumbnail (same origin /d/ path)
@@ -129,16 +213,15 @@ actor Images {
         try Task.checkCancellation()
 
         // 2. 96 KiB HTTP Range EXIF embedded thumbnail
-        let proxyURL = item.proxy(drive.base)
-        let headerLimit = 96 * 1024
-        let headerData = try? await BoundedFetch(limit: headerLimit).fetch(proxyURL, token: drive.token, prefix: true)
+        let headerData = try? await header(item, drive)
         try Task.checkCancellation()
 
         var image = headerData.flatMap { decode($0, large: false, whole: Int64($0.count) == item.size) }
 
         // 3. Optional full-image downsample for PNG/HEIC without embedded EXIF thumb (<= 12 MiB)
-        if image == nil, allowFull, item.size > headerLimit, item.size <= 12 * 1024 * 1024 {
-            let body = try await BoundedFetch(limit: 12 * 1024 * 1024).fetch(proxyURL, token: drive.token, prefix: false)
+        let fallbackLimit = ["heic", "heif"].contains(item.ext) ? 24 * 1024 * 1024 : 12 * 1024 * 1024
+        if image == nil, allowFull, item.size > headerLimit, item.size <= fallbackLimit {
+            let body = try await original(item, drive, limit: fallbackLimit)
             try Task.checkCancellation()
             image = decode(body, large: false, whole: true)
         }
@@ -149,9 +232,8 @@ actor Images {
     }
 
     private func loadVideoThumb(_ item: Entry, drive: Drive, cacheKey: String, budgetMB: Int) async throws -> UIImage {
-        while videoActive >= 1 { try await Task.sleep(nanoseconds: 100_000_000) }
-        videoActive += 1
-        defer { videoActive -= 1 }
+        try await acquire(.video)
+        defer { release(.video) }
         try Task.checkCancellation()
 
         // Try OpenList server thumb first if available
@@ -217,13 +299,11 @@ actor Images {
 
     /// Loads high-resolution original (capped at 48 MiB, downsampled to max 2800px, NEVER persisted to disk).
     func loadFullImage(_ item: Entry, drive: Drive) async throws -> UIImage {
-        while active >= 3 { try await Task.sleep(nanoseconds: 45_000_000) }
-        active += 1
-        defer { active -= 1 }
+        try await acquire(.preview)
+        defer { release(.preview) }
         try Task.checkCancellation()
 
-        let url = item.proxy(drive.base)
-        let data = try await BoundedFetch(limit: 48 * 1024 * 1024).fetch(url, token: drive.token, prefix: false)
+        let data = try await original(item, drive, limit: 48 * 1024 * 1024)
         try Task.checkCancellation()
         guard let img = decode(data, large: true, whole: true) else {
             throw DriveError("无法解码图片，或原图体积超过 48 MiB 上限")
@@ -234,10 +314,9 @@ actor Images {
     /// Extracts full EXIF & GPS metadata from only the first 96 KiB HTTP Range of an image.
     func fetchExif(_ item: Entry, drive: Drive) async -> ExifInfo? {
         guard item.photo else { return nil }
-        let url = item.proxy(drive.base)
-        guard let data = try? await BoundedFetch(limit: 96 * 1024).fetch(url, token: drive.token, prefix: true) else {
-            return nil
-        }
+        do { try await acquire(.metadata) } catch { return nil }
+        defer { release(.metadata) }
+        guard let data = try? await header(item, drive), !Task.isCancelled else { return nil }
         return Self.parseExif(from: data)
     }
 
@@ -262,9 +341,15 @@ actor Images {
             kCGImageSourceCreateThumbnailFromImageIfAbsent: whole,
             kCGImageSourceThumbnailMaxPixelSize: large ? 2800 : 380
         ]
-        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
-              let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary) else { return nil }
-        return UIImage(cgImage: cg)
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let primary = CGImageSourceGetPrimaryImageIndex(src)
+        let index = primary < CGImageSourceGetCount(src) ? primary : 0
+        if let cg = CGImageSourceCreateThumbnailAtIndex(src, index, options as CFDictionary) {
+            return UIImage(cgImage: cg)
+        }
+        guard whole, let image = UIImage(data: data) else { return nil }
+        let edge: CGFloat = large ? 2800 : 380
+        return image.preparingThumbnail(of: CGSize(width: edge, height: edge))
     }
 
     static func parseExif(from data: Data) -> ExifInfo? {

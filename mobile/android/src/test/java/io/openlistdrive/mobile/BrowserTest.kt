@@ -44,6 +44,39 @@ class BrowserTest {
 
     private fun entry(name: String) = Entry(name, false, 1, "", "", "")
     private val first = Folder(Batch(listOf(entry("a")), 2, 2), 1, 1000)
+    @Test fun pagesAppendWithoutReorderingEvenWhenLaterFoldersSortFirst() {
+        val p1 = List(100) { entry("/Z-$it.txt").copy(size = (it+10).toLong()) }
+        val p2 = listOf(entry("/A").copy(dir = true)) + List(99) { entry("/A-$it.txt") }
+        val p3 = listOf(p2.last(), entry("/0.txt"), entry("/0.txt"))
+        val start = Folder(Batch(p1, 2, 201), 1)
+        val joined = start.append(Batch(p2, 3, 201)).append(Batch(p3, 0, 201))
+        assertEquals(listOf(100, 200, 201), joined.pageEnds)
+        val history = FolderHistory()
+        history.put("/", joined)
+        history.position("/", 98 to 7, 99 to 6)
+        val restored = history["/"]!!
+        for (by in SortOption.entries) for (desc in listOf(false, true)) {
+            val rows = restored.ordered(restored.batch.entries, by, desc)
+            assertEquals(SidecarAnalyzer.sort(p1, by, desc), rows.take(100))
+            assertEquals(SidecarAnalyzer.sort(p2, by, desc), rows.drop(100).take(100))
+            assertEquals("/0.txt", rows.last().path)
+        }
+        assertEquals("/A", restored.ordered(restored.batch.entries.drop(1), SortOption.NAME, false)[99].path)
+        assertTrue(runCatching { start.append(Batch(p1, 3, 201)) }.isFailure)
+        history.put("/other", start)
+        history.remove(setOf("/"))
+        assertNull(history["/"])
+        assertEquals(start, history["/other"])
+    }
+
+    @Test fun appleMotionIsFolderScoped() {
+        val still = entry("/a/IMG_1001.HEIC")
+        val mov = entry("/a/img_1001.MOV").copy(size = 20L * 1024 * 1024)
+        assertTrue(still.heif && still.photo && mov.liveMotion)
+        assertEquals(still.motionKey, mov.motionKey)
+        assertNotEquals(still.motionKey, entry("/b/IMG_1001.mov").motionKey)
+        assertFalse(mov.copy(size = 80L * 1024 * 1024).liveMotion)
+    }
     @Test fun returnToParentRestoresPagesAndPositions() {
         val h = FolderHistory()
         val merged = first.append(Batch(listOf(entry("a"), entry("b")), 0, 2))

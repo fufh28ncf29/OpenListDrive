@@ -14,13 +14,31 @@ import kotlinx.coroutines.withContext
 
 internal data class Folder(
     val batch: Batch, val pages: Int, val time: Long = System.currentTimeMillis(),
-    val grid: Pair<Int, Int> = 0 to 0, val list: Pair<Int, Int> = 0 to 0
+    val grid: Pair<Int, Int> = 0 to 0, val list: Pair<Int, Int> = 0 to 0,
+    val pageEnds: List<Int> = listOf(batch.entries.size),
+    val received: Int = batch.entries.size
 ) {
     fun fresh(now: Long = System.currentTimeMillis()) = now - time in 0L until 120_000L
-    fun append(page: Batch): Folder = copy(
-        batch = page.copy(entries = (batch.entries + page.entries).distinctBy { it.path }),
-        pages = pages + 1
-    )
+    fun append(page: Batch): Folder {
+        val merged = (batch.entries + page.entries).distinctBy { it.path }
+        check(merged.size > batch.entries.size || page.next == 0) { "服务端返回了重复页，请刷新目录" }
+        return copy(batch = page.copy(entries = merged), pages = pages + 1,
+            pageEnds = pageEnds + merged.size, received = received + page.entries.size)
+    }
+
+    // Keep boundaries in raw coordinates even when a later poster hides a sidecar.
+    fun ordered(visible: List<Entry>, by: SortOption, descending: Boolean): List<Entry> {
+        if (pageEnds.size == 1) return SidecarAnalyzer.sort(visible, by, descending)
+        val paths = if (visible.size == batch.entries.size) null else visible.mapTo(HashSet()) { it.path }
+        return buildList(visible.size) {
+            var start = 0
+            for (end in pageEnds) {
+                val page = batch.entries.subList(start, end)
+                addAll(SidecarAnalyzer.sort(if (paths == null) page else page.filter { it.path in paths }, by, descending))
+                start = end
+            }
+        }
+    }
 }
 
 internal class FolderHistory {
@@ -34,6 +52,7 @@ internal class FolderHistory {
     @Synchronized fun position(path: String, grid: Pair<Int, Int>, list: Pair<Int, Int>) {
         history[path]?.let { history[path] = it.copy(grid = grid, list = list) }
     }
+    @Synchronized fun remove(paths: Set<String>) { paths.forEach { history.remove(it) } }
     @Synchronized fun clear() = history.clear()
 }
 
@@ -124,15 +143,16 @@ internal class DirectoryCache(
         root.listFiles()?.filter { it.name.startsWith(prefix) }?.forEach { it.delete() }
     }
 
-    @Synchronized fun invalidate() {
+    @Synchronized fun invalidate(paths: Set<String>? = null) {
         generation++
-        memory.clear()
+        if (paths == null) memory.clear() else memory.remove(paths)
         root.listFiles()?.filter { it.name.startsWith(prefix) }?.forEach { it.delete() }
     }
 }
 
-@Synchronized internal fun directoryKey(): SecretKey {
-    val alias = "io.openlistdrive.directory.v1"
+internal fun directoryKey(): SecretKey = keystoreKey("io.openlistdrive.directory.v1")
+
+@Synchronized internal fun keystoreKey(alias: String): SecretKey {
     val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     return ks.getKey(alias, null) as? SecretKey ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").run {
         init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)

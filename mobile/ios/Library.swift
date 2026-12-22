@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 // MARK: - Site Configuration (Local On-Demand + Multi-Remote OpenList)
 
@@ -35,18 +36,78 @@ enum SiteStore {
         return dir.appendingPathComponent("sites.json")
     }
 
+    private struct Credentials: Codable, Equatable {
+        let password: String
+        let token: String
+    }
+
+    private static func query(_ site: SiteConfig) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "io.openlistdrive.sites.v1",
+         kSecAttrAccount as String: site.id + "\n" + site.baseURL + "\n" + site.username]
+    }
+
+    private static func read(_ site: SiteConfig) -> Credentials? {
+        var request = query(site)
+        request[kSecReturnData as String] = true
+        var value: CFTypeRef?
+        guard SecItemCopyMatching(request as CFDictionary, &value) == errSecSuccess,
+              let data = value as? Data else { return nil }
+        return try? JSONDecoder().decode(Credentials.self, from: data)
+    }
+
+    private static func store(_ site: SiteConfig) -> Bool {
+        let secrets = Credentials(password: site.password, token: site.token)
+        guard let data = try? JSONEncoder().encode(secrets) else { return false }
+        let key = query(site)
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        ]
+        let status = SecItemUpdate(key as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            guard SecItemAdd(key.merging(attributes) { _, new in new } as CFDictionary, nil) == errSecSuccess else { return false }
+        } else if status != errSecSuccess { return false }
+        return read(site) == secrets
+    }
+
+    private static func metadata() -> [SiteConfig] {
+        guard let data = try? Data(contentsOf: fileURL) else { return [] }
+        return (try? JSONDecoder().decode([SiteConfig].self, from: data)) ?? []
+    }
+
     static func loadSites() -> [SiteConfig] {
-        guard let data = try? Data(contentsOf: fileURL),
-              let list = try? JSONDecoder().decode([SiteConfig].self, from: data),
-              !list.isEmpty else {
-            return [.localDefault]
+        var list = metadata()
+        guard !list.isEmpty else { return [.localDefault] }
+        let migrate = list.contains { !$0.password.isEmpty || !$0.token.isEmpty }
+        for index in list.indices where !list[index].isLocal {
+            if list[index].password.isEmpty, list[index].token.isEmpty,
+               let credentials = read(list[index]) {
+                list[index].password = credentials.password
+                list[index].token = credentials.token
+            }
         }
+        if migrate { saveSites(list) }
         return list
     }
 
     static func saveSites(_ sites: [SiteConfig]) {
-        guard let data = try? JSONEncoder().encode(sites) else { return }
-        try? data.write(to: fileURL, options: .atomic)
+        let old = metadata()
+        var clean = sites
+        for index in sites.indices {
+            let site = sites[index]
+            if !site.isLocal && (!site.password.isEmpty || !site.token.isEmpty) {
+                // Never replace a legacy file before verifying all Keychain writes.
+                guard store(site) else { return }
+            }
+            clean[index].password = ""
+            clean[index].token = ""
+        }
+        guard let data = try? JSONEncoder().encode(clean) else { return }
+        do { try data.write(to: fileURL, options: .atomic) } catch { return }
+        for site in old where !site.isLocal && !sites.contains(where: { $0.id == site.id }) {
+            SecItemDelete(query(site) as CFDictionary)
+        }
     }
 }
 
@@ -131,7 +192,8 @@ struct Entry: Codable, Identifiable, Hashable, Sendable {
     var audio: Bool { ["mp3","m4a","aac","flac","wav","ogg","opus","aiff","alac"].contains(ext) }
     var document: Bool { ["pdf","txt","md","json","xml","doc","docx","xls","xlsx","ppt","pptx","pages","numbers","key","rtf","csv","html","nfo","log"].contains(ext) }
     var archive: Bool { ["zip","rar","7z","tar","gz","tgz","bz2","xz","dmg","iso"].contains(ext) }
-    var stem: String { (id as NSString).deletingPathExtension.lowercased() }
+    var stem: String { folder + "/" + (name as NSString).deletingPathExtension.lowercased() }
+    var liveMotion: Bool { !is_dir && ext == "mov" && (1...64*1024*1024).contains(size) }
     var nameStem: String { (name as NSString).deletingPathExtension.lowercased() }
 
     var category: MobileFileCategory {
@@ -321,8 +383,9 @@ struct MobileSidecarAnalysis: Sendable {
     }
 
     static func sort(_ items: [Entry], by option: FileSortOption, descending: Bool) -> [Entry] {
-        items.sorted { a, b in
-            if a.is_dir != b.is_dir { return a.is_dir && !b.is_dir }
+        items.sorted { left, right in
+            if left.is_dir != right.is_dir { return left.is_dir && !right.is_dir }
+            let (a, b) = descending ? (right, left) : (left, right)
             let asc: Bool
             switch option {
             case .name:
@@ -334,8 +397,28 @@ struct MobileSidecarAnalysis: Sendable {
             case .kind:
                 asc = (a.category.rawValue, a.ext, a.name) < (b.category.rawValue, b.ext, b.name)
             }
-            return descending ? !asc : asc
+            return asc
         }
+    }
+
+    static func ordered(_ raw: [Entry], visible: [Entry], ends: [Int],
+                        by option: FileSortOption, descending: Bool) -> [Entry] {
+        guard ends.count > 1, ends.last == raw.count else {
+            return sort(visible, by: option, descending: descending)
+        }
+        let ids = Set(visible.map(\.id))
+        var start = 0
+        var result = [Entry]()
+        result.reserveCapacity(visible.count)
+        for end in ends {
+            guard end >= start, end <= raw.count else {
+                return sort(visible, by: option, descending: descending)
+            }
+            let slice = raw[start..<end].filter { ids.contains($0.id) }
+            result += sort(slice, by: option, descending: descending)
+            start = end
+        }
+        return result
     }
 }
 
@@ -657,7 +740,7 @@ struct Cursor {
                 }
             } else if item.video || item.photo {
                 photos[item.id] = item
-                if item.ext == "mov" && (1...18*1024*1024).contains(item.size) { movies[item.stem] = item }
+                if item.liveMotion { movies[item.stem] = item }
             }
         }
         count += items.count
