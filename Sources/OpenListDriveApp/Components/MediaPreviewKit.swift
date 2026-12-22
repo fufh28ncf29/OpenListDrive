@@ -25,7 +25,7 @@ public enum MediaKind: String, Sendable {
         if MediaSidecarMatcher.videoExtensions.contains(ext) {
             return .video
         }
-        if MediaSidecarMatcher.imageExtensions.contains(ext) || ext == "gif" || ext == "svg" {
+        if MediaSidecarMatcher.imageExtensions.contains(ext) || ext == "heic" || ext == "heif" || ext == "gif" || ext == "svg" {
             return .photo
         }
         switch ext {
@@ -704,11 +704,15 @@ public final class MediaCoverCache {
         req.timeoutInterval = 14
         let (data, response) = try await URLSession.shared.data(for: req)
         try Task.checkCancellation()
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200, data.count <= maxBytes else {
+        guard let http = response as? HTTPURLResponse, [200, 206].contains(http.statusCode), data.count <= maxBytes else {
             throw OpenListError.networkError("缩略图下载失败")
         }
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            throw OpenListError.decodingError("无法读取图片")
+        }
+        let primary = CGImageSourceGetPrimaryImageIndex(source)
+        let index = primary < CGImageSourceGetCount(source) ? primary : 0
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, index, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: maxPixels,
@@ -1127,6 +1131,33 @@ struct OnlineMediaPreviewSheet: View {
         return items[currentIndex]
     }
 
+    private var motionItem: RemoteFileItem? {
+        let photo = currentItem
+        guard MediaKind.classify(photo) == .photo else { return nil }
+        let base = photo.path as NSString
+        let stem = (photo.name as NSString).deletingPathExtension.lowercased()
+        return allDirectoryItems.first { movie in
+            let name = movie.name as NSString
+            return !movie.isDir && name.pathExtension.lowercased() == "mov" &&
+                movie.size > 0 && movie.size <= 64 * 1024 * 1024 &&
+                (movie.path as NSString).deletingLastPathComponent == base.deletingLastPathComponent &&
+                name.deletingPathExtension.lowercased() == stem
+        }
+    }
+
+    private func toggleMotion(_ movie: RemoteFileItem) {
+        if player != nil { cleanupPlayer(); return }
+        guard let site = coordinator.selectedSite, let client = coordinator.client(for: site.id) else { return }
+        let path = currentItem.path
+        Task {
+            guard let url = try? await resolveStreamURL(for: movie, client: client),
+                  currentItem.path == path, hostWindow?.isVisible == true else { return }
+            let motion = AVPlayer(url: url)
+            player = motion
+            motion.play()
+        }
+    }
+
     private var hasPrevious: Bool { currentIndex > 0 }
     private var hasNext: Bool { currentIndex < items.count - 1 }
 
@@ -1176,6 +1207,11 @@ struct OnlineMediaPreviewSheet: View {
                 Spacer()
 
                 if kind == .photo {
+                    if let motionItem {
+                        theaterLabelButton(player == nil ? "实况" : "静态", systemImage: "livephoto") {
+                            toggleMotion(motionItem)
+                        }
+                    }
                     HStack(spacing: 4) {
                         theaterIconButton("minus.magnifyingglass", help: "缩小 (⌘-)") {
                             withAnimation(.easeOut(duration: 0.15)) {
@@ -1320,6 +1356,10 @@ struct OnlineMediaPreviewSheet: View {
             .onKeyPress("0") { if kind == .photo { zoomScale = 1.0; panOffset = .zero }; return .handled }
         }
         .preferredColorScheme(.dark)
+        .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.didPlayToEndTimeNotification)) { event in
+            if let ended = event.object as? AVPlayerItem, ended === player?.currentItem,
+               MediaKind.classify(currentItem) == .photo { cleanupPlayer() }
+        }
         .task(id: currentItem.path) {
             zoomScale = 1.0
             panOffset = .zero

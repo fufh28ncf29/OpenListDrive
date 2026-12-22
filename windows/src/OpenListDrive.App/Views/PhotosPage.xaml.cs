@@ -360,7 +360,7 @@ public sealed partial class PhotosPage : Page
                             ? (await ThumbnailLoaderService.Shared.LoadVideoSnapshotAsync(asset.SiteId, client, asset.ToRemoteFileItem(), ct))?.ImageBytes
                             : await ThumbnailLoaderService.Shared.LoadImageBytesAsync(asset.SiteId, client, asset.ToRemoteFileItem(), preferFullImageOverSmallThumb: false, ct);
                         if (bytes is null || ct.IsCancellationRequested) return;
-                        var image = await UiHelpers.CreateBitmapFromBytesAsync(bytes, decodePixelWidth: 320);
+                        var image = await UiHelpers.CreateBitmapFromBytesAsync(bytes, decodePixelWidth: 320, ct: ct);
                         if (!ct.IsCancellationRequested && image is not null) display(image);
                         return;
                     }
@@ -556,7 +556,8 @@ public sealed partial class PhotosPage : Page
         LightboxCounterText.Text = $"{_lightboxIndex + 1} / {_lightboxItems.Count}";
         LightboxTitleText.Text = asset.Name;
         FavIcon.Glyph = asset.IsFavorite ? "\uEB52" : "\uEB51";
-        PlayVideoBtn.Visibility = asset.IsVideo ? Visibility.Visible : Visibility.Collapsed;
+        PlayVideoBtn.Visibility = asset.IsVideo || asset.PairedVideoPath != null ? Visibility.Visible : Visibility.Collapsed;
+        PlayVideoBtn.Content = asset.IsVideo ? "播放" : "实况";
         LightboxPrevBtn.IsEnabled = _lightboxIndex > 0;
         LightboxNextBtn.IsEnabled = _lightboxIndex < _lightboxItems.Count - 1;
 
@@ -589,11 +590,15 @@ public sealed partial class PhotosPage : Page
                 : await ThumbnailLoaderService.Shared.LoadImageBytesAsync(asset.SiteId, client, asset.ToRemoteFileItem(), preferFullImageOverSmallThumb: true, ct);
             if (bytes is not null && !ct.IsCancellationRequested)
             {
-                var bitmap = await UiHelpers.CreateBitmapFromBytesAsync(bytes);
+                var bitmap = await UiHelpers.CreateBitmapFromBytesAsync(bytes, ct: ct);
                 if (!ct.IsCancellationRequested) LightboxImage.Source = bitmap;
             }
         }
-        catch { }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            _coordinator.PostError($"照片预览失败：{ex.Message}");
+        }
+        catch (Exception) when (ct.IsCancellationRequested) { }
         finally
         {
             if (!ct.IsCancellationRequested) LightboxLoadingRing.IsActive = false;
@@ -648,10 +653,24 @@ public sealed partial class PhotosPage : Page
         _ = LoadLightboxCurrentAsync();
     }
 
-    private void LightboxPlayVideo_Click(object sender, RoutedEventArgs e)
+    private async void LightboxPlayVideo_Click(object sender, RoutedEventArgs e)
     {
-        if (_lightboxIndex >= 0 && _lightboxIndex < _lightboxItems.Count)
-            LaunchVideoForAsset(_lightboxItems[_lightboxIndex]);
+        if (_lightboxIndex < 0 || _lightboxIndex >= _lightboxItems.Count) return;
+        var asset = _lightboxItems[_lightboxIndex];
+        if (asset.IsVideo) { LaunchVideoForAsset(asset); return; }
+        if (asset.PairedVideoPath is not { } path || _coordinator.GetClient(asset.SiteId) is not { } client) return;
+        var ct = _lightboxCts?.Token ?? CancellationToken.None;
+        try
+        {
+            var movie = await client.GetItemAsync(path, ct: ct);
+            if (ct.IsCancellationRequested) return;
+            new VideoPlayerWindow(client, movie, onDownloadRequested: item => _ = DownloadPhotoAsync(new PhotoAssetItem
+            {
+                SiteId = asset.SiteId, RemotePath = item.Path, Size = item.Size, Name = item.Name
+            })).ShowForOwner();
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex) { _coordinator.PostError($"实况视频无法播放：{ex.Message}"); }
     }
 
     private async void LightboxFav_Click(object sender, RoutedEventArgs e)

@@ -440,7 +440,7 @@ public sealed partial class FileBrowserPage : Page
                 if (ct.IsCancellationRequested) return;
                 try
                 {
-                    var bmp = await UiHelpers.CreateBitmapFromBytesAsync(bytes, decodePixelWidth: 360);
+                    var bmp = await UiHelpers.CreateBitmapFromBytesAsync(bytes, decodePixelWidth: 360, ct: ct);
                     if (bmp is not null && !ct.IsCancellationRequested)
                         tile.ThumbnailSource = bmp;
                 }
@@ -675,7 +675,9 @@ public sealed partial class FileBrowserPage : Page
                 var idx = images.FindIndex(i => i.Path == tile.Item.Path);
                 if (idx >= 0)
                 {
-                    var dlg = new MediaGalleryDialog(client, images, idx) { XamlRoot = XamlRoot };
+                    var dlg = new MediaGalleryDialog(client, images, idx, site.Id, _coordinator.DirectoryItems.ToArray(),
+                        movie => new VideoPlayerWindow(client, movie, _coordinator.DirectoryItems,
+                            item => _ = DownloadItemsAsync([item])).ShowForOwner()) { XamlRoot = XamlRoot };
                     await dlg.ShowAsync();
                     return;
                 }

@@ -246,7 +246,7 @@ public sealed class PhotoLibraryService
                         var isVideo = MediaSidecarMatcher.IsVideoFileName(item.Name);
                         if (!isPhoto && !isVideo) continue;
 
-                        if (isVideo && Path.GetExtension(item.Name).Equals(".mov", StringComparison.OrdinalIgnoreCase) && item.Size is > 0 and <= 18 * 1024 * 1024)
+                        if (MediaSidecarMatcher.IsLiveMotion(item))
                         {
                             var stemKey = $"{dir}|{Path.GetFileNameWithoutExtension(item.Name)}";
                             movByStem[stemKey] = item;
@@ -298,12 +298,12 @@ public sealed class PhotoLibraryService
             }
 
             ct.ThrowIfCancellationRequested();
-            // Pair Live Photos (same folder & stem .mov <= 18MB)
+            // Pair Live Photos (same folder & stem .mov <= 64 MiB)
             var pairedMovIds = new HashSet<string>(StringComparer.Ordinal);
             foreach (var asset in discovered.Values.Where(a => !a.IsVideo))
             {
                 var stemKey = $"{asset.ParentDir}|{Path.GetFileNameWithoutExtension(asset.Name)}";
-                if (movByStem.TryGetValue(stemKey, out var mov))
+                if (movByStem.TryGetValue(stemKey, out var mov) && MediaSidecarMatcher.IsLivePair(asset.ToRemoteFileItem(), mov))
                 {
                     asset.IsLivePhoto = true;
                     asset.PairedVideoPath = mov.Path;

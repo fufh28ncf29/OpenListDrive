@@ -6,6 +6,18 @@ namespace OpenListDrive.Core.Tests;
 public sealed class GalleryDirectoryTests
 {
     [Fact]
+    public void LivePhotoRespectsDirectoryAndExtension()
+    {
+        OpenListDrive.Core.Models.RemoteFileItem FileAt(string folder, string name) =>
+            new(Name: name, Path: folder + "/" + name, ParentPath: folder, Size: 23 * 1024 * 1024,
+                IsDir: false, Modified: null, Created: null, Sign: "", Thumb: "", Provider: "test");
+        var still = FileAt("/a", "IMG_001.HEIF");
+        Assert.True(OpenListDrive.Core.Media.MediaSidecarMatcher.IsLivePair(still, FileAt("/a","img_001.MOV")));
+        Assert.False(OpenListDrive.Core.Media.MediaSidecarMatcher.IsLivePair(still, FileAt("/b","IMG_001.mov")));
+        Assert.False(OpenListDrive.Core.Media.MediaSidecarMatcher.IsLivePair(still, FileAt("/a","IMG_001.mp4")));
+    }
+
+    [Fact]
     public async Task GalleryUsesSiteScopedDirectoryLinksAndSurvivesEvictionAndInterruptedRebuild()
     {
         var root = Directory.CreateTempSubdirectory();

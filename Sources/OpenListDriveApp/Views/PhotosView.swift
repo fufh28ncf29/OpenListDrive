@@ -687,7 +687,7 @@ private struct PhotoLightboxSheet: View {
             ZStack {
                 Color.black.ignoresSafeArea()
 
-                if current.mediaType == .video {
+                if current.mediaType == .video || player != nil {
                     if let player {
                         NativeFullscreenAVPlayerView(player: player)
                     } else {
@@ -730,6 +730,11 @@ private struct PhotoLightboxSheet: View {
                             .lineLimit(1)
                         Spacer()
 
+                        if let paired = current.pairedVideoPath {
+                            darkOverlayButton("livephoto", tint: player == nil ? .white : .yellow, help: "播放或停止实况照片") {
+                                Task { await playPairedLiveVideo(path: paired) }
+                            }
+                        }
                         if current.mediaType != .video {
                             darkOverlayButton("minus.magnifyingglass", help: "缩小图片") {
                                 withAnimation(.easeOut(duration: 0.15)) {
@@ -883,14 +888,6 @@ private struct PhotoLightboxSheet: View {
                             GroupBox("拍摄地点 (GPS)") {
                                 VStack(alignment: .leading, spacing: 8) {
                                     exifRow("坐标", String(format: "%.5f, %.5f", lat, lon))
-                                    Button {
-                                        if let mapURL = URL(string: "https://maps.apple.com/?ll=\(lat),\(lon)&q=\(current.name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "Photo")") {
-                                            NSWorkspace.shared.open(mapURL)
-                                        }
-                                    } label: {
-                                        Label("在 Apple 地图中查看", systemImage: "map")
-                                    }
-                                    .controlSize(.small)
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(4)
@@ -929,6 +926,11 @@ private struct PhotoLightboxSheet: View {
         .onKeyPress("-") { if current.mediaType != .video { zoomScale = max(1.0, zoomScale - 0.5); if zoomScale <= 1.01 { panOffset = .zero } }; return .handled }
         .onKeyPress("0") { if current.mediaType != .video { zoomScale = 1.0; panOffset = .zero }; return .handled }
         .onKeyPress(.escape) { dismiss(); return .handled }
+        .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.didPlayToEndTimeNotification)) { event in
+            if let ended = event.object as? AVPlayerItem, ended === player?.currentItem, current.mediaType != .video {
+                player = nil
+            }
+        }
         .task(id: currentIndex) {
             await loadCurrentMedia()
         }
@@ -975,17 +977,25 @@ private struct PhotoLightboxSheet: View {
 
         isLoadingMedia = true
         defer { isLoadingMedia = false }
-        if let item = try? await client.getItem(path: current.remotePath),
-           let data = try? await client.downloadRange(item: item, offset: 0, length: max(item.size, 64 * 1024 * 1024)),
-           let img = NSImage(data: data) {
-            fullImage = img
+        let target = current
+        if let item = try? await client.getItem(path: target.remotePath),
+           let url = try? await client.buildProxyStreamURL(remotePath: item.path, sign: item.sign),
+           let cg = try? await MediaCoverCache.loadImageThumbnail(from: url, maxPixels: 4096, maxBytes: 64 * 1024 * 1024),
+           !Task.isCancelled, current.id == target.id {
+            fullImage = NSImage(cgImage: cg, size: .zero)
+        } else if !Task.isCancelled, current.id == target.id {
+            let thumb = await coordinator.photoLibrary.loadThumbnail(for: target, client: client)
+            if !Task.isCancelled, current.id == target.id { fullImage = thumb }
         }
     }
 
     private func playPairedLiveVideo(path: String) async {
+        if let playing = player { playing.pause(); player = nil; return }
+        let id = current.id
         guard let client = coordinator.activeOpenListClient(for: current.siteID),
               let item = try? await client.getItem(path: path),
-              let url = try? await client.buildProxyStreamURL(remotePath: item.path, sign: item.sign) else { return }
+              let url = try? await client.buildProxyStreamURL(remotePath: item.path, sign: item.sign),
+              current.id == id, current.pairedVideoPath == path, !Task.isCancelled else { return }
         let p = AVPlayer(url: url)
         player = p
         p.play()

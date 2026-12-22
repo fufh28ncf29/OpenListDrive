@@ -24,6 +24,7 @@ public final class PhotoLibraryService {
     private let memThumbCache = NSCache<NSString, NSImage>()
     private var scanTask: Task<Void, Never>?
     @ObservationIgnored private var activeLoads = 0
+    @ObservationIgnored private var pendingThumbs: [String: [CheckedContinuation<Bool, Never>]] = [:]
     @ObservationIgnored private var waiters: [CheckedContinuation<Void, Never>] = []
 
     public init(database: MetadataDatabase?, thumbsDir: URL) {
@@ -124,11 +125,13 @@ public final class PhotoLibraryService {
         // Phase 1: Walk directory tree (reusing SQLite local index when fresh to keep API load minimal!)
         var queue: [String] = [source.remotePath]
         var visited: Set<String> = []
+        let pairedPaths = Dictionary(assets.filter { $0.siteID == source.siteID && $0.pairedVideoPath != nil }
+            .map { ($0.remotePath, $0.pairedVideoPath ?? "") }, uniquingKeysWith: { first, _ in first })
         var discovered = 0
         var toProcess: [(item: RemoteFileItem, mediaType: PhotoMediaType, pairedVideoPath: String?)] = []
         func consider(_ item: RemoteFileItem, _ kind: PhotoMediaType, _ pair: String? = nil) {
             discovered += 1
-            if let prev = existingSigs[item.path], prev.size == item.size {
+            if pairedPaths[item.path] == pair, let prev = existingSigs[item.path], prev.size == item.size {
                 switch (prev.modified, item.modified?.timeIntervalSince1970) {
                 case (.none, .none): return
                 case let (.some(old), .some(new)) where abs(old - new) <= 2: return
@@ -162,7 +165,7 @@ public final class PhotoLibraryService {
             var smallMovByStem: [String: RemoteFileItem] = [:]
             for item in items where !item.isDir {
                 let ext = (item.name as NSString).pathExtension.lowercased()
-                if ext == "mov" && item.size > 0 && item.size <= 18 * 1024 * 1024 {
+                if ext == "mov" && item.size > 0 && item.size <= 64 * 1024 * 1024 {
                     let stem = (item.name as NSString).deletingPathExtension.lowercased()
                     smallMovByStem[stem] = item
                 }
@@ -176,8 +179,8 @@ public final class PhotoLibraryService {
                     }
                     continue
                 }
-                guard let kind = PhotoMetadataExtractor.classifyExtension(item.name) else { continue }
-                if kind == .photo {
+                let ext = (item.name as NSString).pathExtension.lowercased()
+                if ext == "heif" || ext == "heic" || PhotoMetadataExtractor.classifyExtension(item.name) == .photo {
                     let stem = (item.name as NSString).deletingPathExtension.lowercased()
                     if let pairedMov = smallMovByStem[stem] {
                         consumedLiveMovPaths.insert(pairedMov.path)
@@ -325,6 +328,19 @@ public final class PhotoLibraryService {
     public func loadThumbnail(for asset: PhotoAsset, client: OpenListClient?) async -> NSImage? {
         if let hit = cachedThumbnail(for: asset) { return hit }
         guard let client, !Task.isCancelled else { return nil }
+        let requestKey = asset.thumbCacheKey
+        if pendingThumbs[requestKey] != nil {
+            let retry = await withCheckedContinuation { pendingThumbs[requestKey, default: []].append($0) }
+            guard !Task.isCancelled else { return nil }
+            if let hit = memThumbCache.object(forKey: requestKey as NSString) { return hit }
+            // A reused cell can cancel the owner. Hand the retry to one waiter.
+            guard retry else { return nil }
+            return await loadThumbnail(for: asset, client: client)
+        }
+        pendingThumbs[requestKey] = []
+        defer {
+            for waiter in pendingThumbs.removeValue(forKey: requestKey) ?? [] { waiter.resume(returning: Task.isCancelled) }
+        }
         // Re-check the cache after admission. Cancelled cells pass their permit on.
         if activeLoads < 4 { activeLoads += 1 }
         else { await withCheckedContinuation { waiters.append($0) } }

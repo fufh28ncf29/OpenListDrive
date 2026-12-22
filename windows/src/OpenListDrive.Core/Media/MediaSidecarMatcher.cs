@@ -49,10 +49,20 @@ public static class MediaSidecarMatcher
 
     public static readonly HashSet<string> ImageExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        "jpg", "jpeg", "png", "webp", "avif", "heic", "bmp", "tif", "tiff"
+        "jpg", "jpeg", "png", "webp", "avif", "heic", "heif", "bmp", "tif", "tiff"
     };
 
     private static readonly string[] ImagePriority = ["jpg", "jpeg", "webp", "png", "avif", "heic"];
+
+    public static bool IsLiveMotion(RemoteFileItem item) =>
+        !item.IsDir && item.Size is > 0 and <= 64 * 1024 * 1024 &&
+        Path.GetExtension(item.Name).Equals(".mov", StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsLivePair(RemoteFileItem image, RemoteFileItem other) =>
+        !image.IsDir && IsPosterImageFileName(image.Name) && IsLiveMotion(other) &&
+        string.Equals(image.ParentPath, other.ParentPath, StringComparison.Ordinal) &&
+        string.Equals(Path.GetFileNameWithoutExtension(image.Name),
+                      Path.GetFileNameWithoutExtension(other.Name), StringComparison.OrdinalIgnoreCase);
 
     public static bool IsVideoFileName(string name)
         => VideoExtensions.Contains(GetExtensionWithoutDot(name));

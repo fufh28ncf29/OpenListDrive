@@ -2,6 +2,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using OpenListDrive.Core.Models;
+using OpenListDrive.Core.Media;
 using OpenListDrive.SDK;
 using Windows.System;
 
@@ -18,8 +19,22 @@ public sealed partial class MediaGalleryDialog : ContentDialog
     private int _currentIndex;
     private CancellationTokenSource? _loadCts;
 
-    public MediaGalleryDialog(OpenListClient client, IReadOnlyList<RemoteFileItem> images, int initialIndex)
+    private readonly Guid? _siteId;
+    private readonly IReadOnlyList<RemoteFileItem> _siblings;
+    private readonly Action<RemoteFileItem>? _play;
+    private RemoteFileItem? _motion;
+
+    private void PlayMotion(object sender, RoutedEventArgs e)
     {
+        if (_motion != null) _play?.Invoke(_motion);
+    }
+
+    public MediaGalleryDialog(OpenListClient client, IReadOnlyList<RemoteFileItem> images, int initialIndex,
+        Guid? siteId = null, IReadOnlyList<RemoteFileItem>? siblings = null, Action<RemoteFileItem>? play = null)
+    {
+        _siteId = siteId;
+        _siblings = siblings ?? Array.Empty<RemoteFileItem>();
+        _play = play;
         _client = client;
         _images = images;
         _currentIndex = Math.Clamp(initialIndex, 0, Math.Max(0, images.Count - 1));
@@ -125,6 +140,8 @@ public sealed partial class MediaGalleryDialog : ContentDialog
         var ct = _loadCts.Token;
 
         var item = _images[_currentIndex];
+        _motion = _siblings.FirstOrDefault(other => MediaSidecarMatcher.IsLivePair(item, other));
+        MotionButton.Visibility = _motion != null && _play != null ? Visibility.Visible : Visibility.Collapsed;
         FileNameText.Text = item.Name;
         CounterText.Text = $"{_currentIndex + 1} / {_images.Count}";
         MetaInfoText.Text = $"{UiHelpers.FormatBytes(item.Size)}  •  {item.Path}  •  双击或 Ctrl + 滚轮缩放";
@@ -140,17 +157,11 @@ public sealed partial class MediaGalleryDialog : ContentDialog
 
         try
         {
-            var full = await _client.GetItemAsync(item.Path, ct: ct);
-            var uri = _client.ResolveDownloadUri(full);
-            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(45) };
-            using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-            if (uri.Host.Equals(_client.BaseUri.Host, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(_client.CurrentToken))
-                req.Headers.TryAddWithoutValidation("Authorization", _client.CurrentToken);
-            using var resp = await http.SendAsync(req, ct);
-            resp.EnsureSuccessStatusCode();
-            var bytes = await resp.Content.ReadAsByteArrayAsync(ct);
+            var siteId = _siteId ?? App.Coordinator.SelectedSite?.Id ?? throw new InvalidOperationException("未连接站点");
+            var bytes = await ThumbnailLoaderService.Shared.LoadImageBytesAsync(siteId, _client, item, true, ct)
+                ?? throw new IOException("无法读取原图或超出预览上限");
             if (ct.IsCancellationRequested) return;
-            var bitmap = await UiHelpers.CreateBitmapFromBytesAsync(bytes);
+            var bitmap = await UiHelpers.CreateBitmapFromBytesAsync(bytes, ct: ct);
             if (ct.IsCancellationRequested) return;
             PreviewImage.Source = bitmap;
             ImageZoomViewer.ChangeView(0, 0, 1f, true);

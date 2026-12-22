@@ -41,7 +41,21 @@ internal sealed class ThumbnailLoaderService
 {
     public static ThumbnailLoaderService Shared { get; } = new();
 
-    private readonly SemaphoreSlim _concurrency = new(6, 6);
+    private readonly SemaphoreSlim _concurrency = new(4, 4);
+    private readonly SemaphoreSlim _detail = new(2, 2);
+    private readonly SemaphoreSlim[] _keys = Enumerable.Range(0, 128).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
+
+    private sealed class Lease(SemaphoreSlim gate) : IDisposable
+    {
+        public void Dispose() => gate.Release();
+    }
+
+    private async Task<Lease> AcquireAsync(string key, CancellationToken ct)
+    {
+        var gate = _keys[key.GetHashCode(StringComparison.Ordinal) & 127];
+        await gate.WaitAsync(ct);
+        return new Lease(gate);
+    }
     private readonly SemaphoreSlim _videoProbeConcurrency = new(2, 2);
     private readonly MemoryBudget<byte[]> _ramCache = new(96 * 1024 * 1024, 240);
     private readonly MemoryBudget<VideoSnapshotResult> _videoRamCache = new(32 * 1024 * 1024, 200);
@@ -77,6 +91,8 @@ internal sealed class ThumbnailLoaderService
         if (_ramCache.TryGetValue(cacheKey, out var cachedRam))
             return cachedRam;
 
+        using var lease = await AcquireAsync(cacheKey, ct);
+        if (_ramCache.TryGetValue(cacheKey, out cachedRam)) return cachedRam;
         var diskPath = GetDiskCachePath(siteId, cacheKey, ".img");
         if (File.Exists(diskPath))
         {
@@ -92,7 +108,8 @@ internal sealed class ThumbnailLoaderService
             catch { }
         }
 
-        await _concurrency.WaitAsync(ct);
+        var lane = preferFullImageOverSmallThumb ? _detail : _concurrency;
+        await lane.WaitAsync(ct);
         try
         {
             if (_ramCache.TryGetValue(cacheKey, out cachedRam))
@@ -107,7 +124,8 @@ internal sealed class ThumbnailLoaderService
 
             if (bytes is null || bytes.Length < 64)
             {
-                var maxDirect = preferFullImageOverSmallThumb ? 28 * 1024 * 1024 : 12 * 1024 * 1024;
+                var heif = Path.GetExtension(item.Name).ToLowerInvariant() is ".heic" or ".heif";
+                var maxDirect = (preferFullImageOverSmallThumb ? 64 : heif ? 24 : 12) * 1024 * 1024;
                 if (item.Size <= maxDirect)
                 {
                     var full = string.IsNullOrWhiteSpace(item.RawUrl)
@@ -153,7 +171,7 @@ internal sealed class ThumbnailLoaderService
         }
         finally
         {
-            _concurrency.Release();
+            lane.Release();
         }
     }
 
@@ -171,6 +189,8 @@ internal sealed class ThumbnailLoaderService
         if (_videoRamCache.TryGetValue(cacheKey, out var cached))
             return cached;
 
+        using var lease = await AcquireAsync(cacheKey, ct);
+        if (_videoRamCache.TryGetValue(cacheKey, out cached)) return cached;
         if (_videoFailCooldown.TryGetValue(cacheKey, out var failedAt) && (DateTimeOffset.UtcNow - failedAt).TotalSeconds < 60)
             return null;
 
@@ -459,7 +479,8 @@ internal sealed class ThumbnailLoaderService
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-            if (uri.Host.Equals(client.BaseUri.Host, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(client.CurrentToken))
+            if (uri.Scheme == client.BaseUri.Scheme && uri.Port == client.BaseUri.Port &&
+                uri.Host.Equals(client.BaseUri.Host, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(client.CurrentToken))
                 req.Headers.TryAddWithoutValidation("Authorization", client.CurrentToken);
             using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
             if (!resp.IsSuccessStatusCode) return null;

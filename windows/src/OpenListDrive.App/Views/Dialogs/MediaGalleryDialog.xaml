@@ -26,6 +26,8 @@
             </Grid.ColumnDefinitions>
             <TextBlock x:Name="FileNameText" Style="{ThemeResource BodyStrongTextBlockStyle}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                <Button x:Name="MotionButton" Content="实况" Visibility="Collapsed" Height="34" MinHeight="34"
+                        Padding="10,0" VerticalAlignment="Center" VerticalContentAlignment="Center" Click="PlayMotion" />
                 <Button Height="34" MinHeight="34" Padding="10,0" VerticalAlignment="Center" VerticalContentAlignment="Center" Click="ZoomOut_Click" ToolTipService.ToolTip="缩小 (-)">
                     <FontIcon Glyph="&#xE71F;" FontSize="12" />
                 </Button>
