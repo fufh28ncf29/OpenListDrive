@@ -869,7 +869,7 @@ struct FileBrowserView: View {
         if entry.photo {
             let folderPhotos = displayedEntries.filter { !$0.is_dir && $0.photo }
             var motion: [String: Entry] = [:]
-            for candidate in activeSourceEntries + rawEntries where candidate.liveMotion {
+            for candidate in rawEntries + (serverSearchResults ?? []) where candidate.liveMotion {
                 motion[candidate.stem] = candidate
             }
             let records = folderPhotos.map { e in

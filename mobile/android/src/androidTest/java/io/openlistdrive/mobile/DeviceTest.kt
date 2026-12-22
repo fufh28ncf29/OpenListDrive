@@ -38,6 +38,8 @@ class DeviceTest {
     private val requests = AtomicInteger()
     private val movie by lazy { instrumentation.context.assets.open("fixture.mp4").use { it.readBytes() } }
     private val mkv by lazy { instrumentation.context.assets.open("fixture.mkv").use { it.readBytes() } }
+    // Synthetic 128x96 HEVC still in a HEIF container, no photo metadata.
+    private val heic = java.util.Base64.getDecoder().decode("AAAAGGZ0eXBoZWljAAAAAG1pZjFoZWljAAABPW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAHBpY3QAAAAAAAAAAAAAAAAAAAAADnBpdG0AAAAAAAEAAAAeaWxvYwAAAABEAAABAAEAAAABAAABXQAAAG8AAAAmaWluZgAAAAAAAQAAABhpbmZlAgAAAAABAABodmMxaW1nAAAAAL5pcHJwAAAAoGlwY28AAAB0aHZjQwEECAAAAJ+oAAAAAB7wAPz9+PgAAA8DoAABABdAAQwB//8ECAAAAwCfqAAAAwAAHroCQKEAAQAoQgEBBAgAAAMAn6gAAAMAAB6gECBhZbqSTK8BaAgAAAMACAAAAwDIQKIAAQAHRAHBcrAiQAAAABRpc3BlAAAAAAAAAIAAAABgAAAAEHBpeGkAAAAAAwgICAAAABZpcG1hAAAAAAAAAAEAAQOBAgMAAAB3bWRhdAAAABdAAQwB//8ECAAAAwCfqAAAAwAAHroCQAAAAChCAQEECAAAAwCfqAAAAwAAHqAQIGFlupJMrwFoCAAAAwAIAAADAMhAAAAAB0QBwXKwIkAAAAAZKAGveOsCAYXd4f/cKqXcJ1RUYR7klybHEg==")
     private val image by lazy {
         ByteArrayOutputStream().also { output ->
             Bitmap.createBitmap(120, 120, Bitmap.Config.ARGB_8888).apply {
@@ -55,6 +57,8 @@ class DeviceTest {
         override fun dispatch(request: RecordedRequest): MockResponse {
             val url = request.path.orEmpty()
             if (url.startsWith("/p/")) {
+                if (".HEIC" in url) return MockResponse().setHeader("Content-Type", "image/heic")
+                    .setBody(Buffer().write(heic))
                 if (".mkv" in url) {
                     val offset = request.getHeader("Range")?.substringAfter("bytes=")?.substringBefore("-")?.toIntOrNull() ?: 0
                     if (offset !in mkv.indices) return MockResponse().setResponseCode(416)
@@ -62,7 +66,7 @@ class DeviceTest {
                     if (request.getHeader("Range") != null) reply.setResponseCode(206).setHeader("Content-Range","bytes $offset-${mkv.size-1}/${mkv.size}")
                     return reply.setBody(Buffer().write(mkv,offset,mkv.size-offset))
                 }
-                val video = ".mp4" in url
+                val video = ".mp4" in url || ".MOV" in url
                 return MockResponse().setHeader("Content-Type", if (video) "video/mp4" else "image/jpeg")
                     .setBody(Buffer().write(if (video) movie else image))
             }
@@ -77,7 +81,7 @@ class DeviceTest {
                 "/" -> {
                     total = 4
                     if (page == 1) entries.put(file("demo.mp4")).put(file("other.mkv"))
-                    else entries.put(file("aaa.txt")).put(file("bbb.txt"))
+                    else entries.put(file("aaa.HEIC").put("size", heic.size)).put(file("aaa.MOV").put("size", movie.size))
                 }
                 "/album" -> {
                     repeat(35) { entries.put(file("folder-$it", true)) }
@@ -138,6 +142,21 @@ class DeviceTest {
         if (view.contentDescription == "VLC 视频播放中") return true
         if (view is ViewGroup) for (i in 0 until view.childCount) if (hasPlayingSurface(view.getChildAt(i))) return true
         return false
+    }
+
+    private fun waitForMotion() {
+        repeat(100) {
+            var running = false
+            instrumentation.runOnMainSync {
+                val activity = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+                    .filterIsInstance<PlaybackActivity>().firstOrNull()
+                val view = activity?.window?.decorView
+                running = view != null && (player(view)?.player?.isPlaying == true || hasPlayingSurface(view))
+            }
+            if (running) return
+            Thread.sleep(150)
+        }
+        fail("paired MOV did not start")
     }
 
     private fun waitForVlc() {
@@ -224,6 +243,11 @@ class DeviceTest {
                 assertEquals(before + 1, server.requestCount)
                 drive.fetchExif(item.copy(modified = "v2"))
                 assertEquals(before + 2, server.requestCount)
+                val still = item.copy(path = "/aaa.HEIC", size = heic.size.toLong())
+                val decoded = checkNotNull(drive.bitmap(still, true, false)) { "HEIC decode failed" }
+                assertEquals(128, decoded.width)
+                assertEquals(96, decoded.height)
+                android.util.Log.i("DriveCheck", "HEIC preview decoded at 128x96")
                 android.util.Log.i("DriveCheck", "One HTTP request for small preview, EXIF and original, invalidated on change")
             }
             val site = SiteConfig("fixture", "Fixture", false, "http://127.0.0.1:${server.port}")
@@ -237,11 +261,19 @@ class DeviceTest {
               try {
                 waitForFilePage()
                 device.wait(Until.findObject(By.textContains("2/4")), 8000)?.click() ?: fail("short page stopped early")
-                val added = device.wait(Until.findObject(By.textContains("aaa.txt")), 8000)
+                val added = device.wait(Until.findObject(By.textContains("aaa.HEIC")), 8000)
                 val first = device.findObject(By.textContains("demo.mp4"))
                 assertTrue("appended files displaced originals", first != null && added != null &&
                     first.visibleBounds.top < added.visibleBounds.top)
                 android.util.Log.i("DriveCheck", "Short page appended below existing grid rows")
+                added!!.click()
+                device.wait(Until.findObject(By.text("实况")), 10000)?.click() ?: fail("no paired MOV")
+                assertTrue("cannot switch back to still", device.wait(Until.hasObject(By.text("静态")), 10000))
+                waitForMotion()
+                device.findObject(By.text("静态"))?.click()
+                assertTrue(device.wait(Until.hasObject(By.text("实况")), 10000))
+                android.util.Log.i("DriveCheck", "HEIC and MOV switched in the gallery")
+                leavePlayback()
                 openPlayback("demo.mp4")
                 device.wait(Until.findObject(By.desc("横屏全屏")), 20000)?.click() ?: fail("fullscreen control absent")
                 checkFullscreen()

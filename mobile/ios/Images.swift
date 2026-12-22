@@ -334,17 +334,7 @@ actor Images {
     }
 
     private func decode(_ data: Data, large: Bool, whole: Bool) -> UIImage? {
-        let options: [CFString: Any] = [
-            kCGImageSourceShouldCache: false,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceCreateThumbnailFromImageAlways: large,
-            kCGImageSourceCreateThumbnailFromImageIfAbsent: whole,
-            kCGImageSourceThumbnailMaxPixelSize: large ? 2800 : 380
-        ]
-        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-        let primary = CGImageSourceGetPrimaryImageIndex(src)
-        let index = primary < CGImageSourceGetCount(src) ? primary : 0
-        if let cg = CGImageSourceCreateThumbnailAtIndex(src, index, options as CFDictionary) {
+        if let cg = DriveImage.decode(data, edge: large ? 2800 : 380, whole: whole, large: large) {
             return UIImage(cgImage: cg)
         }
         guard whole, let image = UIImage(data: data) else { return nil }

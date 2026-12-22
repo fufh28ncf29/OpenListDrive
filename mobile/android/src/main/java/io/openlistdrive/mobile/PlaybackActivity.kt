@@ -33,9 +33,10 @@ class PlaybackActivity : ComponentActivity() {
     )
     companion object {
         private val sessions = ConcurrentHashMap<String, Session>()
+        internal fun hasGallery(drive: Drive) = sessions.values.any { it.drive === drive && it.gallery != null }
         private fun open(ctx: Context, session: Session) {
             val key = UUID.randomUUID().toString()
-            session.drive.clearMemCache()
+            session.drive.clearMemCache(keepHeaders = session.gallery != null)
             sessions[key] = session
             try {
                 ctx.startActivity(Intent(ctx, PlaybackActivity::class.java).putExtra("session", key))

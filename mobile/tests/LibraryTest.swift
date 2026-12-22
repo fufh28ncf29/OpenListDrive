@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 
 @main struct Tests {
     static func main() throws {
@@ -7,6 +8,11 @@ import Foundation
             Entry(name: name, is_dir: dir, size: size, modified: mod, sign: "a+:b", folder: "/中文 #&%")
         }
 
+        // Synthetic 128x96 HEVC still with a primary image, no camera metadata.
+        let heic = Data(base64Encoded: "AAAAGGZ0eXBoZWljAAAAAG1pZjFoZWljAAABPW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAHBpY3QAAAAAAAAAAAAAAAAAAAAADnBpdG0AAAAAAAEAAAAeaWxvYwAAAABEAAABAAEAAAABAAABXQAAAG8AAAAmaWluZgAAAAAAAQAAABhpbmZlAgAAAAABAABodmMxaW1nAAAAAL5pcHJwAAAAoGlwY28AAAB0aHZjQwEECAAAAJ+oAAAAAB7wAPz9+PgAAA8DoAABABdAAQwB//8ECAAAAwCfqAAAAwAAHroCQKEAAQAoQgEBBAgAAAMAn6gAAAMAAB6gECBhZbqSTK8BaAgAAAMACAAAAwDIQKIAAQAHRAHBcrAiQAAAABRpc3BlAAAAAAAAAIAAAABgAAAAEHBpeGkAAAAAAwgICAAAABZpcG1hAAAAAAAAAAEAAQOBAgMAAAB3bWRhdAAAABdAAQwB//8ECAAAAwCfqAAAAwAAHroCQAAAAChCAQEECAAAAwCfqAAAAwAAHqAQIGFlupJMrwFoCAAAAwAIAAADAMhAAAAAB0QBwXKwIkAAAAAZKAGveOsCAYXd4f/cKqXcJ1RUYR7klybHEg==")!
+        let decoded = DriveImage.decode(heic, edge: 2800, whole: true, large: true)
+        precondition(decoded?.width == 128 && decoded?.height == 96)
+        print("HEIC primary image decoded at 128x96")
         let entry = make("IMG_20231215_123456.HEIC")
         precondition(entry.day == "2023-12-15")
         let motion = make("img_20231215_123456.MOV", size: 22*1024*1024)

@@ -129,7 +129,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        activeDrive?.clearMemCache()
+        activeDrive?.let { it.clearMemCache(keepHeaders = PlaybackActivity.hasGallery(it)) }
         if (activeDrive?.isLocal == true) Thread { Core.flush() }.start()
     }
 }

@@ -1,5 +1,25 @@
 import Foundation
 import Security
+import ImageIO
+
+enum DriveImage {
+    static func decode(_ data: Data, edge: Int, whole: Bool, large: Bool) -> CGImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceCreateThumbnailFromImageAlways: large,
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: whole,
+            kCGImageSourceThumbnailMaxPixelSize: edge
+        ]
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let primary = CGImageSourceGetPrimaryImageIndex(src)
+        let index = primary < CGImageSourceGetCount(src) ? primary : 0
+        if let cg = CGImageSourceCreateThumbnailAtIndex(src, index, options as CFDictionary) {
+            return cg
+        }
+        return nil
+    }
+}
 
 // MARK: - Site Configuration (Local On-Demand + Multi-Remote OpenList)
 

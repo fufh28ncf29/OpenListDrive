@@ -587,9 +587,9 @@ class Drive(
     private val thumbsDir = File(appContext.cacheDir, "thumbnails").apply { mkdirs() }
     val downloadsDir = File(appContext.cacheDir, "downloads").apply { mkdirs() }
 
-    fun clearMemCache() {
+    fun clearMemCache(keepHeaders: Boolean = false) {
         memCache.evictAll()
-        headers.evictAll()
+        if (!keepHeaders) headers.evictAll()
         failedUntil.clear()
     }
 
